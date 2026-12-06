@@ -137,6 +137,9 @@ The rest:
   `just workers=<n> full` sets the count of workers of the unit and build
   tiers; the MariaDB tier keeps its 2 files at one time by design (each
   file starts its own servers).
+- To stop a run of tests: a SIGINT to its process group (Ctrl+C), or a
+  SIGTERM to `just`. A SIGINT to the pid of `just` alone does not stop it:
+  `just` passes on SIGTERM only, by its design (the `justfile`'s head).
 - Full check of one file: `just alone`, with the file's path from the root
   as its one argument (`just alone packages/server/src/reads.test.ts`). It
   runs the tests of that file as `just full` runs them, with no check of

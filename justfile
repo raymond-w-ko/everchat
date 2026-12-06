@@ -11,6 +11,15 @@
 test_timeout := env("EVERCHAT_TEST_TIMEOUT", "20000")
 export EVERCHAT_TEST_TIMEOUT := test_timeout
 
+# To stop a run of tests (`test`, `test-build`, `test-mariadb` or `full`):
+# a SIGINT to its process group, as Ctrl+C sends it, or a SIGTERM
+# to `just`. Each ends the run's Bun processes and removes their scratches
+# (tools/recipes.test.ts). A SIGINT to the pid of `just` alone does not
+# stop it: by its design, `just` passes on SIGTERM only, and at SIGINT
+# waits for its recipe, which a terminal signals itself (measured on just
+# 1.59.0, also with `[continue("SIGINT")]`: ec-3.6). A caller that signals
+# one pid sends SIGTERM.
+
 # List the recipes.
 default:
     @just --list
@@ -154,10 +163,11 @@ mariadb-servers:
 # one tier after another, in this order: the first tier's lines come as it
 # runs, and each other tier's when the tiers before it have ended. All
 # three tiers run to their end; the code is the first tier's code that is
-# not 0, in that order. At SIGINT or SIGTERM, to `just` alone or to its
-# process group, the shell passes SIGTERM to the three tiers' `just`, which
-# pass it to their shells (tools/scratch.sh: each stops its Bun, waits for
-# it, and removes its scratch); it waits for the three, and then ends.
+# not 0, in that order. At a SIGINT to the run's process group or a
+# SIGTERM to `just` (see "To stop a run"), the shell passes SIGTERM to the
+# three tiers' `just`, which pass it to their shells (tools/scratch.sh:
+# each stops its Bun, waits for it, and removes its scratch); it waits for
+# the three, and then ends.
 full: check
     #!/usr/bin/env sh
     logs=$(mktemp -d "${TMPDIR:-/tmp}/everchat-full-XXXXXX") || exit 1
