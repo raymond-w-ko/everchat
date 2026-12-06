@@ -5,7 +5,11 @@
 # proves a time keeps its own `expect` or its own limit (the third argument
 # of `test`), which wins over this one. A caller's own `--timeout`, given
 # after the recipe's name, comes after this one and wins too.
-test_timeout := "20000"
+# `just test_timeout=<ms> <recipe>` sets another, for the recipes that
+# `full` and `land` call too: the value goes to them in the environment
+# (`EVERCHAT_TEST_TIMEOUT`), which a `just` that a recipe starts reads.
+test_timeout := env("EVERCHAT_TEST_TIMEOUT", "20000")
+export EVERCHAT_TEST_TIMEOUT := test_timeout
 
 # List the recipes.
 default:
@@ -14,9 +18,13 @@ default:
 # The count of Bun's worker processes for `test` and `test-build`: the files
 # run side by side, each in a worker of its own, isolated as with
 # `--isolate`. At 16 the unit tier's time is about that of its longest file
-# (ec-3: 38.7 s at 16, 42.4 s at 8, 299 s one file after another); at more,
-# the run waits on that file. A caller sets another: `just workers=4 test`.
-workers := "16"
+# (ec-3: 38.7 s at 16, 42.4 s at 8, 299 s one file after another), but it
+# held 3.2 GB at its peak, over the 3 GB cap of a test run. At 12 it took
+# 40.0 s and held 2.45 GB; at 14, 39.8 s and 2.78 GB (ec-3.3, at a load of
+# 1 to 6). A caller sets another, for the recipes that `full`
+# and `land` call too, as with `test_timeout`: `just workers=8 full`.
+workers := env("EVERCHAT_TEST_WORKERS", "12")
+export EVERCHAT_TEST_WORKERS := workers
 
 # Run the tests of the new code, each file isolated, `workers` at a time, in
 # the run's scratch (tools/scratch.sh: on /dev/shm, where the machine has
@@ -25,7 +33,7 @@ workers := "16"
 test *args:
     #!/usr/bin/env sh
     . {{quote(justfile_directory() / "tools/scratch.sh")}}
-    bun test --parallel={{workers}} --timeout {{test_timeout}} {{args}}
+    scratch_run bun test --parallel={{workers}} --timeout {{test_timeout}} {{args}}
 
 # Check the types, one program for each package: the core alone, with no Bun
 # and no Node types (its guard); the core's tests, with the Bun types; the
@@ -92,7 +100,8 @@ build_tests := "packages/local/tests/main.test.ts packages/local/tests/pipe.test
 test-build: build
     #!/usr/bin/env sh
     . {{quote(justfile_directory() / "tools/scratch.sh")}}
-    EVERCHAT_BIN=./everchat bun test --parallel={{workers}} --timeout {{test_timeout}} {{build_tests}}
+    export EVERCHAT_BIN=./everchat
+    scratch_run bun test --parallel={{workers}} --timeout {{test_timeout}} {{build_tests}}
 
 # The servers of the MariaDB checks: the output paths of `mariadb_1011.server`
 # (10.11.18) and `mariadb_118.server` (11.8.9) at nixpkgs
@@ -125,7 +134,8 @@ mariadb_118 := "/nix/store/dzxs9nkr6zyqi580gbcivncpz2n7bixl-mariadb-server-11.8.
 test-mariadb: mariadb-servers
     #!/usr/bin/env sh
     . {{quote(justfile_directory() / "tools/scratch.sh")}}
-    EVERCHAT_MARIADB="{{mariadb_1011}} {{mariadb_118}}" bun test --isolate --parallel=2 --timeout {{test_timeout}} packages/mariadb
+    export EVERCHAT_MARIADB="{{mariadb_1011}} {{mariadb_118}}"
+    scratch_run bun test --isolate --parallel=2 --timeout {{test_timeout}} packages/mariadb
 
 # The guards of the MariaDB servers, for `test-mariadb` and `alone`: `nix`
 # is there, the system is x86_64-linux, and both pinned paths are fetched.
@@ -142,22 +152,36 @@ mariadb-servers:
 # one tier after another, in this order: the first tier's lines come as it
 # runs, and each other tier's when the tiers before it have ended. All
 # three tiers run to their end; the code is the first tier's code that is
-# not 0, in that order. A signal to the run's process group (Ctrl+C, or
-# `timeout`) ends the three; with a SIGTERM to `just` alone, each tier's
-# Bun runs to its own end, as with `test-mariadb`: the tiers' shells wait
-# for their Bun.
+# not 0, in that order. At SIGINT or SIGTERM, to `just` alone or to its
+# process group, the shell passes SIGTERM to the three tiers' `just`, which
+# pass it to their shells (tools/scratch.sh: each stops its Bun, waits for
+# it, and removes its scratch); it waits for the three, and then ends.
 full: check
     #!/usr/bin/env sh
     logs=$(mktemp -d "${TMPDIR:-/tmp}/everchat-full-XXXXXX") || exit 1
+    tiers=
+    stop() {
+      kill -s TERM $tiers 2> /dev/null
+      for one in $tiers; do wait "$one"; done
+      exit "$1"
+    }
     trap 'rm -rf "$logs"' EXIT
-    trap 'kill $built $mariadb 2> /dev/null; exit 130' INT
-    trap 'kill $built $mariadb 2> /dev/null; exit 143' TERM
-    tier() { {{quote(just_executable())}} --justfile {{quote(justfile())}} --working-directory {{quote(justfile_directory())}} "$1"; }
+    trap 'stop 130' INT
+    trap 'stop 143' TERM
+    # Each tier runs in the background, and `exec` makes its pid that of its
+    # `just`, which the shell then signals (with no `exec`, that of a
+    # subshell, which would end and leave `just` on).
+    tier() { exec {{quote(just_executable())}} --justfile {{quote(justfile())}} --working-directory {{quote(justfile_directory())}} "$1"; }
+    tier test &
+    unit=$!
+    tiers=$unit
     tier test-build > "$logs/build" 2>&1 &
     built=$!
+    tiers="$tiers $built"
     tier test-mariadb > "$logs/mariadb" 2>&1 &
     mariadb=$!
-    tier test
+    tiers="$tiers $mariadb"
+    wait "$unit"
     code=$?
     wait "$built"
     built_code=$?

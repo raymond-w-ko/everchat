@@ -24,8 +24,10 @@
 #   and the names of the server's directory and socket are 11 bytes shorter
 #   than they were.
 #
-# The scratch is removed at the shell's exit, and at SIGINT and SIGTERM
-# (with the codes 130 and 143). A SIGKILL leaves it, and on /dev/shm it
+# The recipe runs its command by `scratch_run` (below). The scratch is
+# removed at the shell's exit, and at SIGINT and SIGTERM (with the codes
+# 130 and 143), once that command has ended: the shell passes it SIGTERM
+# and waits for it. A SIGKILL leaves the scratch, and on /dev/shm it
 # holds memory until the next boot. So a run's start removes the scratch
 # of each run that is gone, by a lock:
 #
@@ -81,10 +83,36 @@ if command -v flock > /dev/null 2>&1; then
   done
 fi
 
+# The command that `scratch_run` started and that has not yet ended. At
+# SIGINT or SIGTERM, the shell sends it SIGTERM, waits for its end, and
+# only then ends, so the scratch is removed after it. It gets SIGTERM for
+# both: a command that a shell with no job control starts in the
+# background ignores SIGINT.
+scratch_child=
+scratch_stop() {
+  if [ -n "$scratch_child" ]; then
+    kill -s TERM "$scratch_child" 2> /dev/null
+    wait "$scratch_child"
+  fi
+  exit "$1"
+}
+
+# Runs the command `$@`, in the background, and waits for it: a shell
+# runs a trap only once its command in front has ended, and the command
+# would not hear the signal. Its code is the command's.
+scratch_run() {
+  "$@" &
+  scratch_child=$!
+  wait "$scratch_child"
+  scratch_code=$?
+  scratch_child=
+  return "$scratch_code"
+}
+
 scratch=$(mktemp -d "$scratch_base/ecm-XXXXXX") || exit 1
 trap 'rm -rf "$scratch"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'scratch_stop 130' INT
+trap 'scratch_stop 143' TERM
 if command -v flock > /dev/null 2>&1; then
   exec 9> "$scratch/lock.new" || exit 1
   flock -n 9 || exit 1
