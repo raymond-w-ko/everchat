@@ -174,6 +174,15 @@ full: check
 scoped +tests: check
     bun test --isolate --timeout {{test_timeout}} {{tests}}
 
+# The landing check: only what the change since the base can break
+# (`just land main`, or `just land --base <commit>`; with no base, main).
+# tools/land.ts decides the scope, prints it on one line, and runs each tier
+# by its own recipe (check, test, test-build, test-mariadb, or full), so the
+# tiers' flags and guards are theirs. Its head says the rules.
+[positional-arguments]
+land *args:
+    bun tools/land.ts {{quote(just_executable())}} {{quote(justfile())}} "$@"
+
 # The full check of one test file, given by its path from the root: its
 # tests as `just full` runs them, with no check of the types. The landing's
 # sweep runs a file that failed in the full check by it, once, to tell a

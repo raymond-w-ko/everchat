@@ -151,6 +151,21 @@ The rest:
   `just scoped packages/core/src/memory.test.ts` or
   `just scoped packages/sqlite/src/store.test.ts`). It runs `just check`
   first.
+- Landing check: `just land main` (or `just land --base <commit>`), for a
+  change on a branch, before you ask for its landing. It finds the paths
+  that changed since the base (and the work tree's own), and runs
+  `just check` and only the tiers that they can break: the test files of
+  each changed package and of the packages that import it (their tests
+  too), with the tests of `tools/` that import one of them, `test-build`
+  when `packages/local` is among them, the MariaDB tier for a change of
+  `mariadb`, `sqlite`, the core's store or `schema/`. A change of
+  docs only runs `just check`; a change of what every tier depends on (the
+  root's manifests, `bun.lock`, `bunfig.toml`, `tsconfig*.json`, the
+  `justfile`, `tools/`) runs `just full`, and so does a symlink anywhere in
+  the tree (a tracked one, or an untracked one in the change): the script
+  does not follow links. Its first line says the scope and why. The rules
+  are in the head of `tools/land.ts`. It does not replace
+  the full check above.
 - One case again, or one file, in a fresh process (a loop of runs, a
   mutant): `bun test --isolate --timeout 20000 <path from the root> -t
   <name>`, started at the root of the tree or of its copy, never in a
