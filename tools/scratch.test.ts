@@ -1,5 +1,6 @@
-// Tests of the scratch of a run on MariaDB (scratch.sh): where it is made
-// and what it sets, on a directory in memory and with none; its lock, held
+// Tests of the scratch of a test run (scratch.sh): where it is made and
+// what it sets, on a directory in memory, on one mounted `noexec`, and with
+// none; its lock, held
 // by the run's shell and each process that it starts; its removal at the
 // shell's end; and, at a run's start, the removal of the scratches whose
 // lock can be taken, and no other. Each case sources the script in a child
@@ -118,6 +119,43 @@ test.skipIf(process.getuid?.() === 0)("with a read-only directory in place of /d
   } finally {
     fs.chmodSync(readOnly, 0o755)
   }
+})
+
+// A /dev/shm mounted `noexec` (ec-3.2): writable, but a program made there
+// cannot run, and packages/sqlite/tests/crash.test.ts runs a compiled child
+// from its temporary directory. The case mounts a file system in memory on
+// a directory of its own, with the options given, in a namespace of its
+// own (`unshare`, as root of that namespace only), and sources the script
+// there; it gives the scratch's path and what the directory holds then.
+const UNSHARE = (() => {
+  try {
+    return Bun.spawnSync(["unshare", "-rm", "true"]).exitCode === 0
+  } catch {
+    return false
+  }
+})()
+const mounted = (options: string) => {
+  const shm = place("shm")
+  const tmp = place("tmp")
+  const done = Bun.spawnSync(["unshare", "-rm", SH, "-c", `mount -t tmpfs -o ${options} none '${shm}' || exit 9\n. '${SCRIPT}'\nprintf '%s\\n' "$scratch"\nls -A '${shm}'`], {
+    env: { ...process.env, EVERCHAT_SCRATCH_SHM: shm, TMPDIR: tmp },
+    stdout: "pipe",
+    stderr: "pipe"
+  })
+  const [scratch, ...held] = done.stdout.toString().trim().split("\n")
+  return { code: done.exitCode, shm, tmp, scratch: scratch!, held, left: fs.readdirSync(tmp) }
+}
+
+test.skipIf(!UNSHARE)("a directory in place of /dev/shm mounted noexec (skipped with no unshare to a namespace of the user): the scratch is under TMPDIR, and the probe left nothing there; mounted with exec, the scratch is there", () => {
+  const noexec = mounted("noexec")
+  expect(noexec.code).toBe(0)
+  expect(path.dirname(noexec.scratch)).toBe(noexec.tmp)
+  expect(noexec.held).toEqual([])
+  expect(noexec.left).toEqual([])
+  const exec = mounted("exec")
+  expect(exec.code).toBe(0)
+  expect(path.dirname(exec.scratch)).toBe(exec.shm)
+  expect(exec.held).toEqual([path.basename(exec.scratch)])
 })
 
 test("SIGTERM and SIGINT: the scratch is removed, and the shell ends with 143 and 130", async () => {
