@@ -2010,7 +2010,8 @@ test("one event, interrupted: a commit interrupted between two of its writes lea
     const before = dump(file)
     const reached = yield* Deferred.make<void>()
     // The commit waits, for ever, before the insert of its node: its
-    // message and its event are written, in its open transaction.
+    // message is written, in its open transaction; its event comes after
+    // the node, so it is not.
     const held: Statement.Transformer = (statement) =>
       statement.compile()[0].startsWith("insert into everchat_node")
         ? Effect.andThen(Deferred.succeed(reached, undefined), Effect.as(Effect.never, statement))

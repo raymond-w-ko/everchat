@@ -413,13 +413,22 @@ test("the measure of the reads under load: 16 clients' first reads at one time o
   try {
     const chat = await s.chat()
     const token = await s.token([chat])
-    // 5,000 messages and their `message` events, written in one commit by a
-    // launch of the chat that ends before the host loads it.
+    // 5,000 messages and their events as the program writes them (a
+    // person's message `accepted`, the model's `message`), each a commit of
+    // a launch of the chat that ends before the host loads it: about 4 s of
+    // the case's limit.
     await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
       const store = yield* s.chats.store(TENANT, chat, { ...LAUNCH, runTag: "fill" })
       const messages: Array<NewMessage> = Array.from({ length: 5_000 }, (_, k) => ({ kind: k % 2 === 0 ? "user" : "asst", text: `message ${k} ` + "x".repeat(200) }))
-      yield* store.commit({ messages, key: null, nodes: [], views: [], usage: [], event: { _tag: "logged", then: [] } })
+      for (const message of messages) {
+        const event = message.kind === "user" ? { _tag: "accepted" as const, turn: null } : { _tag: "logged" as const, then: [] }
+        yield* store.commit({ messages: [message], key: null, nodes: [], views: [], usage: [], event })
+      }
     })))
+    expect(rows<{ type: string; n: number }>(s.file, "select type, count(*) as n from everchat_event group by type order by type")).toEqual([
+      { type: "accepted", n: 2_500 },
+      { type: "message", n: 2_500 }
+    ])
     expect(rows<{ n: number }>(s.file, "select count(*) as n from everchat_event")[0]!.n).toBe(5_000)
     Bun.gc(true)
     const before = rss()
@@ -448,5 +457,5 @@ test("the measure of the reads under load: 16 clients' first reads at one time o
   } finally {
     await s.close()
   }
-}, 15_000)
+}, 30_000)
 
