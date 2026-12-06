@@ -44,12 +44,13 @@ const FILES: ReadonlyArray<Source> = Object.entries({
   "tools/scratch.test.ts": ["@everchat/mariadb/testing"]
 }).map(([file, imports]) => ({ file, imports }))
 
-const TREE: Tree = { members: MEMBERS, files: FILES }
+const TREE: Tree = { members: MEMBERS, files: FILES, links: [] }
 
 // The tree with `files` beside its own.
 const withFiles = (files: Record<string, ReadonlyArray<string> | null>): Tree => ({
   members: MEMBERS,
-  files: [...FILES, ...Object.entries(files).map(([file, imports]) => ({ file, imports }))]
+  files: [...FILES, ...Object.entries(files).map(([file, imports]) => ({ file, imports }))],
+  links: []
 })
 
 const ALL = ["packages/codemode/", "packages/core/", "packages/local/", "packages/mariadb/", "packages/mcp/", "packages/openai/", "packages/server/", "packages/sqlite/", "packages/wakeups/", "./tools/scratch.test.ts"]
@@ -125,7 +126,8 @@ const TABLE: ReadonlyArray<Row> = [
           ? member("codemode", ["core"], ["mcp", "sqlite"], { "./thread": "src/thread.ts" })
           : one
       ),
-      files: FILES
+      files: FILES,
+      links: []
     },
     paths: ["packages/openai/src/openai.ts"],
     line: "land: check, test (changed openai; importers codemode core local mcp server wakeups), test-build (local reached)",
@@ -133,7 +135,7 @@ const TABLE: ReadonlyArray<Row> = [
   },
   {
     name: "a development package with no test's file reaches no further",
-    tree: { members: MEMBERS.map((one) => (one.dir === "mcp" ? member("mcp", ["core"], ["mariadb"], { ".": "src/client.ts" }) : one)), files: FILES },
+    tree: { members: MEMBERS.map((one) => (one.dir === "mcp" ? member("mcp", ["core"], ["mariadb"], { ".": "src/client.ts" }) : one)), files: FILES, links: [] },
     paths: ["packages/mariadb/src/mariadb.ts"],
     line: "land: check, test (changed mariadb; importers mcp; tools tools/scratch.test.ts), test-mariadb (packages/mariadb/src/mariadb.ts)",
     steps: [["check"], ["test", "packages/mariadb/", "packages/mcp/", "./tools/scratch.test.ts"], ["test-mariadb"]]
@@ -158,7 +160,7 @@ const TABLE: ReadonlyArray<Row> = [
   },
   {
     name: "with no entry ./store, each path of the core is the store's",
-    tree: { members: MEMBERS.map((one) => (one.dir === "core" ? { ...one, exports: { "./memory": "packages/core/src/memory.ts" } } : one)), files: FILES },
+    tree: { members: MEMBERS.map((one) => (one.dir === "core" ? { ...one, exports: { "./memory": "packages/core/src/memory.ts" } } : one)), files: FILES, links: [] },
     paths: ["packages/core/src/memory.ts"],
     line: "land: check, test (" + ALL_LINE + "), test-build (local reached), test-mariadb (packages/core/src/memory.ts)",
     steps: [["check"], ["test", ...ALL], ["test-build"], ["test-mariadb"]]
@@ -224,14 +226,16 @@ for (const row of TABLE) {
   })
 }
 
-// A small workspace in a temporary directory: `files`, paths from the root
-// and their text.
+// A small workspace in a temporary directory, an empty git repository:
+// `files`, paths from the root and their text.
 const workspace = (files: Record<string, string>) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "everchat-land-"))
   for (const [file, text] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
     fs.writeFileSync(path.join(root, file), text)
   }
+  const done = Bun.spawnSync(["git", "init", "-q", "-b", "main"], { cwd: root, stdout: "pipe", stderr: "pipe" })
+  if (done.exitCode !== 0) throw new Error("git init: " + done.stderr.toString())
   return root
 }
 
@@ -328,14 +332,15 @@ test("the store: an import that the walk cannot follow makes each path of the co
 })
 
 // A git repository in a temporary directory, with one commit.
-const repository = (files: Record<string, string>) => {
-  const root = workspace(files)
+const repository = (files: Record<string, string>) => repositoryAt(workspace(files))
+
+// The workspace at `root`, with its files in one commit.
+const repositoryAt = (root: string) => {
   const git = (...args: Array<string>) => {
     const done = Bun.spawnSync(["git", "-c", "user.name=land", "-c", "user.email=land@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd: root, stdout: "pipe", stderr: "pipe" })
     if (done.exitCode !== 0) throw new Error("git " + args.join(" ") + ": " + done.stderr.toString())
     return done.stdout.toString()
   }
-  git("init", "-q", "-b", "main")
   git("add", "--", ".")
   git("commit", "-q", "--no-verify", "-m", "one")
   return { root, git }
@@ -363,6 +368,45 @@ test("changes: the commits since the base, the index, the work tree, and the unt
   fs.writeFileSync(path.join(root, "ignored.ts"), "i\n")
   expect(changes(root, "HEAD~1")).toEqual(["a.ts", "b.ts", "c.ts", "d e.ts"])
   expect(changes(root, "HEAD")).toEqual(["b.ts", "c.ts", "d e.ts"])
+})
+
+// A workspace with one package, mcp, in a git repository; `link`, a
+// symlink to make before the commit (tracked) or after it (untracked).
+const linked = (link: { readonly at: string; readonly tracked: boolean } | null) => {
+  const files = {
+    "packages/mcp/package.json": JSON.stringify({ name: "@everchat/mcp", exports: { ".": "./src/a.ts" } }),
+    "packages/mcp/src/a.ts": `export const a = 1\n`,
+    "tools/a.ts": `export const a = 1\n`
+  }
+  const make = (root: string) => fs.symlinkSync("a.ts", path.join(root, link!.at))
+  const root = workspace(files)
+  if (link?.tracked) make(root)
+  repositoryAt(root)
+  if (link !== null && !link.tracked) make(root)
+  fs.writeFileSync(path.join(root, "packages/mcp/src/a.ts"), `export const a = 2\n`)
+  const paths = changes(root, "HEAD")
+  return { paths, plan: scope(paths, read(root, paths)) }
+}
+
+test("a tracked symlink: the full check", () => {
+  expect(linked({ at: "packages/mcp/src/link.ts", tracked: true })).toEqual({
+    paths: ["packages/mcp/src/a.ts"],
+    plan: { line: "land: full: a symlink in the tree (packages/mcp/src/link.ts)", steps: [["full"]] }
+  })
+})
+
+test("an untracked symlink in the change: the full check", () => {
+  expect(linked({ at: "packages/mcp/src/b.ts", tracked: false })).toEqual({
+    paths: ["packages/mcp/src/a.ts", "packages/mcp/src/b.ts"],
+    plan: { line: "land: full: a symlink in the tree (packages/mcp/src/b.ts)", steps: [["full"]] }
+  })
+})
+
+test("no symlink: the selection of the change", () => {
+  expect(linked(null)).toEqual({
+    paths: ["packages/mcp/src/a.ts"],
+    plan: { line: "land: check, test (changed mcp)", steps: [["check"], ["test", "packages/mcp/"]] }
+  })
 })
 
 test("the base: one argument, or --base and one", () => {

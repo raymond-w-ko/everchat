@@ -13,6 +13,13 @@
 // diffs, not one against HEAD: an edit that is staged and then undone in
 // the work tree only is in no diff against HEAD, and yet it is a change.
 //
+// A symlink anywhere in the tree runs `just full` ("full: a symlink in
+// the tree (<the first path>)"), whatever changed: a tracked one (mode
+// 120000 in `git ls-files -s`), or a path of the change that is a symlink
+// on disk (an untracked one). The script does not follow links: the store's
+// walk and the reach read a link's path, not the file it points to, and so
+// would miss a change of that file.
+//
 // The rules, decided on each changed path, in this order:
 //
 // - full: the root's `package.json`, `bun.lock`, `bunfig.toml`, a root
@@ -109,6 +116,8 @@ export interface Source {
 export interface Tree {
   readonly members: ReadonlyArray<Member>
   readonly files: ReadonlyArray<Source>
+  // The symlinks of the tree: paths from the root, in order.
+  readonly links: ReadonlyArray<string>
 }
 
 // What to run: one recipe call for each step, its name and its arguments.
@@ -198,6 +207,7 @@ const classify = (file: string, tree: Tree, store: ReadonlyArray<string>): Verdi
 
 // The scope of a change: the changed paths, from the root.
 export const scope = (paths: ReadonlyArray<string>, tree: Tree): Scope => {
+  if (tree.links.length > 0) return { line: "land: full: a symlink in the tree (" + tree.links[0] + ")", steps: [["full"]] }
   const store = storeOf(tree)
   const verdicts = paths.map((file) => ({ file, verdict: classify(file, tree, store) }))
   const full = verdicts.find((one) => one.verdict.kind === "full")
@@ -358,10 +368,27 @@ const sourceOf = (root: string, file: string): Source => {
   }
 }
 
-export const read = (root: string): Tree => {
+// `paths`: the change, whose paths the symlinks' search looks at on disk.
+export const read = (root: string, paths: ReadonlyArray<string> = []): Tree => {
   const all = members(root)
   const files = [...all.flatMap((one) => tsFiles(root, "packages/" + one.dir)), ...tsFiles(root, "tools")]
-  return { members: all, files: files.map((file) => sourceOf(root, file)) }
+  return { members: all, files: files.map((file) => sourceOf(root, file)), links: links(root, paths) }
+}
+
+// The symlinks of the tree: the tracked ones (mode 120000), and the paths
+// of the change that are symlinks on disk.
+export const links = (root: string, paths: ReadonlyArray<string>): Array<string> => {
+  const tracked = git(root, ["ls-files", "-s", "-z", "--full-name", "--", "."])
+    .filter((line) => line.startsWith("120000 "))
+    .map((line) => line.slice(line.indexOf("\t") + 1))
+  const isLink = (file: string) => {
+    try {
+      return fs.lstatSync(path.join(root, file)).isSymbolicLink()
+    } catch {
+      return false
+    }
+  }
+  return sorted(new Set([...tracked, ...paths.filter(isLink)]))
 }
 
 // The changed paths since `base`, with the index's and the work tree's own.
@@ -399,7 +426,8 @@ if (import.meta.main) {
     process.exit(2)
   }
   const root = path.dirname(path.resolve(justfile))
-  const plan = scope(changes(root, base), read(root))
+  const paths = changes(root, base)
+  const plan = scope(paths, read(root, paths))
   console.log(plan.line)
   const start = Date.now()
   for (const step of plan.steps) {

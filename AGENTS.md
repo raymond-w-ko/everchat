@@ -160,8 +160,10 @@ The rest:
   `mariadb`, `sqlite`, the core's store or `schema/`. A change of
   docs only runs `just check`; a change of what every tier depends on (the
   root's manifests, `bun.lock`, `bunfig.toml`, `tsconfig*.json`, the
-  `justfile`, `tools/`) runs `just full`. Its first line says the scope and
-  why. The rules are in the head of `tools/land.ts`. It does not replace
+  `justfile`, `tools/`) runs `just full`, and so does a symlink anywhere in
+  the tree (a tracked one, or an untracked one in the change): the script
+  does not follow links. Its first line says the scope and why. The rules
+  are in the head of `tools/land.ts`. It does not replace
   the full check above.
 - One case again, or one file, in a fresh process (a loop of runs, a
   mutant): `bun test --isolate --timeout 20000 <path from the root> -t
