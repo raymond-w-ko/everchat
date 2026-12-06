@@ -199,8 +199,9 @@ mariadb-servers:
 
 # The full check: the types, then the three tiers side by side: the tests
 # from source, the tests of the whole program on the executable, and the
-# tests on MariaDB (ec-3: about 125 s side by side, where one after another
-# took about 170 s; the MariaDB tier is the longest). The output is that of
+# tests on MariaDB (ec-7: about 55 s side by side at the depth `full`, the
+# unit tier the longest; about 135 s at `deep`, the MariaDB tier the
+# longest). The output is that of
 # one tier after another, in this order: the first tier's lines come as it
 # runs, and each other tier's when the tiers before it have ended. All
 # three tiers run to their end; the code is the first tier's code that is
