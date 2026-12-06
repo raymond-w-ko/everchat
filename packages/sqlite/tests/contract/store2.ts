@@ -6,8 +6,8 @@
 // the same harness (the helpers of part 1 that these cases use, `owners`
 // and `launches`, read the harness that `storeCases1` set), and keeps the
 // cases that need SQLite itself (the local layers, a second connection,
-// the reads over a file, a trigger's refusal, a change of the schema, the
-// driver's own text). The model of the comparison (`SEEDS`, `STEPS`,
+// the reads over a file, a trigger's refusal, a change of the schema). The
+// model of the comparison (`SEEDS`, `STEPS`,
 // `seeded`, `compareSeed` and the model's functions) and the helpers that
 // the test file's own cases use too are exported here: one text of each.
 

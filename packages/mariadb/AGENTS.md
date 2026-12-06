@@ -274,8 +274,11 @@ change of:
 - the unique keys and the plain indexes, by name and columns in order;
 - the references, with their columns and their rules (`on delete`,
   `on update`);
-- the checks' expressions, in a normal form, in their order;
-- the generated column's expression, as the page writes it.
+- the checks' expressions, in their order: each check of a file is pinned
+  whole beside SQLite's check of its place (`CHECK_TEXTS`), so a change of
+  either side fails until the pair is written again, which a person checks
+  by eye (one meaning);
+- the generated column's expression, pinned in the same way.
 
 The differences that the comparisons name (in `src/tables.test.ts`, each
 with its reason) are not compared: the `not null` of a rowid's column, the

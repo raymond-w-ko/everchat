@@ -51,9 +51,6 @@ storeCases1(harness)
 storeCases2(harness)
 readsCases(harness)
 
-// SQLite's own text of a refusal: the driver's error (`reason`) holds it.
-const sqliteText = (error: StoreError) => String((error.cause as { readonly reason?: { readonly cause?: unknown } }).reason?.cause)
-
 // The launch
 // ----------
 
@@ -183,75 +180,8 @@ test("the reads' connection cannot write", async () => {
 // Wake-ups
 // --------
 
-test("SQLite's text: makeWake's refusals by the schema (a turn with no call, a call with no turn, a routine with a time, a wake-up with neither, a reminder whose first slot is not its time, a turn that the chat has not) are SQLite's CHECK and FOREIGN KEY texts in the driver's cause", async () => {
-  const file = newFile()
-  const errors = await withClock(file, Effect.gen(function*() {
-    const store = yield* Store
-    const [call] = yield* functions(store, 1)
-    const tries = [
-      { ...REMINDER, turn: 1 },
-      { ...REMINDER, call: call! },
-      { ...ROUTINE, at: ROUTINE.first },
-      { text: "neither", zone: "UTC", first: 1 },
-      { ...REMINDER, first: REMINDER.first + 1 },
-      { ...REMINDER, turn: 99, call: call! }
-    ]
-    const errors = []
-    for (const wake of tries) errors.push(yield* Effect.flip(store.makeWake(wake, 20)))
-    return errors
-  }))
-  expect(errors.map((error) => [error instanceof StoreError, error.op, sqliteText(error)])).toEqual([
-    [true, "makeWake", expect.stringContaining("CHECK constraint failed: (turn is null) = (call is null)")],
-    [true, "makeWake", expect.stringContaining("CHECK constraint failed: (turn is null) = (call is null)")],
-    [true, "makeWake", expect.stringContaining("CHECK constraint failed: (cron is null) <> (at is null)")],
-    [true, "makeWake", expect.stringContaining("CHECK constraint failed: (cron is null) <> (at is null)")],
-    [true, "makeWake", expect.stringContaining("CHECK constraint failed: at is null or first = at")],
-    [true, "makeWake", expect.stringContaining("FOREIGN KEY constraint failed")]
-  ])
-})
-
 // The fire's members (docs/wakeups.md, section 3)
 // ------------------------------------------------
-
-test("SQLite's text: a missed of null in pendWake (no fire waiting, and a fire waiting) and in fireWake's read (a newer slot waits) is refused by the table with SQLite's NOT NULL text in the driver's cause", async () => {
-  const file = newFile()
-  const results = await withClock(file, Effect.gen(function*() {
-    const store = yield* Store
-    const idle = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-    const waits = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-    const newer = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-    yield* store.pendWake(waits.id, { pending: T0, missed: 2, due: T0 + H })
-    yield* store.pendWake(newer.id, { pending: T0, missed: 4, due: T0 + H })
-    yield* store.pendWake(newer.id, { pending: T0 + 2 * H, missed: 5, due: T0 + 3 * H })
-    yield* TestClock.setTime(T0 + 2 * H + 1)
-    const none = null as unknown as number
-    const tries: Array<Effect.Effect<unknown, StoreError>> = [
-      store.pendWake(idle.id, { pending: T0, missed: none, due: T0 + H }),
-      store.pendWake(waits.id, { pending: T0 + H, missed: none, due: T0 + 2 * H }),
-      fire(store, newer.id, { pending: T0, missed: none })
-    ]
-    const results = []
-    for (const one of tries) results.push(yield* Effect.result(one))
-    return results
-  }))
-  const refused = expect.stringContaining("NOT NULL constraint failed: everchat_wake.missed")
-  expect(results.map((result) => (result._tag === "Failure" ? [result.failure.op, sqliteText(result.failure)] : ["no error", result.success]))).toEqual([
-    ["pendWake", refused],
-    ["pendWake", refused],
-    ["fireWake", refused]
-  ])
-})
-
-test("SQLite's text: fireWake with a turn that the chat has not is refused by the reference, with SQLite's FOREIGN KEY text in the driver's cause", async () => {
-  const file = newFile()
-  const error = await withClock(file, Effect.gen(function*() {
-    const store = yield* Store
-    const waits = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-    yield* store.pendWake(waits.id, { pending: T0 + H, missed: 0, due: T0 + 2 * H })
-    return yield* Effect.flip(store.fireWake(waits.id, 99, { pending: T0 + H, missed: 0 }))
-  }))
-  expect([error instanceof StoreError, error.op, sqliteText(error)]).toEqual([true, "fireWake", expect.stringContaining("FOREIGN KEY constraint failed")])
-})
 
 // The tag of a deployment
 // -----------------------
@@ -453,23 +383,6 @@ test("addEvent: one interrupted at any point, with no transaction of the caller'
   expect(rounds.at(-1)!.seq).toBe(rounds.at(-1)!.before + 1)
 })
 
-test("SQLite's text: addEvent with a last message that the chat does not have is refused by the reference, with SQLite's FOREIGN KEY text in the driver's cause", async () => {
-  const file = newFile()
-  const got = await withStore(file, Effect.gen(function*() {
-    const store = yield* Store
-    const said = yield* store.append([{ kind: "user", text: "one" }])
-    yield* store.addEvent({ type: "accepted", msg: said[0]!.i, msgLast: said[0]!.i })
-    // Message 1 is not there: only the reference of msg_last refuses it.
-    const refused = yield* Effect.flip(store.addEvent({ type: "accepted", msg: said[0]!.i, msgLast: said[0]!.i + 1 }))
-    const message = yield* Effect.flip(store.addEvent({ type: "message", msg: said[0]!.i, msgLast: said[0]!.i + 1 }))
-    return [refused, message]
-  }))
-  expect(got.map((error) => [error instanceof StoreError, sqliteText(error)])).toEqual([
-    [true, expect.stringContaining("FOREIGN KEY")],
-    [true, expect.stringContaining("FOREIGN KEY")]
-  ])
-})
-
 // The key of a message's sender
 // ------------------------------
 
@@ -499,20 +412,6 @@ test("keyed: a statement that must give one row and gives two is a defect with t
   expect(Exit.isFailure(got) && Cause.hasDies(got.cause) && !Cause.hasFails(got.cause) ? String(Cause.squash(got.cause)) : "no defect").toBe(
     "Error: the store expected one row and got 2"
   )
-})
-
-test("SQLite's text: the same key twice in one chat is refused by the key's unique index, with SQLite's UNIQUE text in the driver's cause", async () => {
-  const file = newFile()
-  const alone = await withStore(file, Effect.gen(function*() {
-    const store = yield* Store
-    yield* keyedSay(store, ["first", "its second page"], "key-twice")
-    return yield* Effect.flip(store.append([{ kind: "user", text: "alone" }], "key-twice"))
-  }))
-  expect([alone instanceof StoreError, alone.op, sqliteText(alone)]).toEqual([
-    true,
-    "append",
-    expect.stringContaining("UNIQUE constraint failed: everchat_msg.chat, everchat_msg.sender_key")
-  ])
 })
 
 // The limit store

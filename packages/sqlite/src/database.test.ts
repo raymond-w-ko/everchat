@@ -394,14 +394,17 @@ const BASE = [
   `insert into everchat_wake (chat, n, text, at, zone, first, due, created, updated) values (2, 1, 'hers', 3000, 'UTC', 3000, 3000, 1, 1)`
 ]
 
-// Each write that the schema must refuse, and a part of the error's text.
+// Each write that the schema must refuse, and how: SQLite's code of the
+// constraint (`SQLITE_CONSTRAINT_CHECK` and the others), or the text of the
+// schema's own trigger, which refuses with `SQLITE_CONSTRAINT_TRIGGER`.
+// SQLite's English text of a refusal is no part of the check.
 const REFUSED: ReadonlyArray<readonly [name: string, statement: string, error: string]> = [
-  ["a tenant whose id is not 16 bytes", `insert into everchat_tenant (id, created) values (x'00', 1)`, "CHECK"],
+  ["a tenant whose id is not 16 bytes", `insert into everchat_tenant (id, created) values (x'00', 1)`, "SQLITE_CONSTRAINT_CHECK"],
   ["a change of a tenant", `update everchat_tenant set created = 2`, "everchat_tenant is append only"],
-  ["a second chat with the same UUID", `insert into everchat_chat (id, tenant, uuid, pick, created, updated) values (4, ${TENANT}, ${UUID}, 1, 1, 1)`, "UNIQUE"],
-  ["a chat whose UUID is not 16 bytes", `insert into everchat_chat (id, tenant, uuid, pick, created, updated) values (4, ${TENANT}, x'01', 1, 1, 1)`, "CHECK"],
-  ["a chat of a tenant that is not there", `insert into everchat_chat (id, tenant, uuid, pick, created, updated) values (4, x'ffffffffffffffffffffffffffffffff', x'ffffffffffffffffffffffffffffffff', 1, 1, 1)`, "FOREIGN KEY"],
-  ["a chat with a pick that is not there", `update everchat_chat set pick = 99`, "FOREIGN KEY"],
+  ["a second chat with the same UUID", `insert into everchat_chat (id, tenant, uuid, pick, created, updated) values (4, ${TENANT}, ${UUID}, 1, 1, 1)`, "SQLITE_CONSTRAINT_UNIQUE"],
+  ["a chat whose UUID is not 16 bytes", `insert into everchat_chat (id, tenant, uuid, pick, created, updated) values (4, ${TENANT}, x'01', 1, 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a chat of a tenant that is not there", `insert into everchat_chat (id, tenant, uuid, pick, created, updated) values (4, x'ffffffffffffffffffffffffffffffff', x'ffffffffffffffffffffffffffffffff', 1, 1, 1)`, "SQLITE_CONSTRAINT_FOREIGNKEY"],
+  ["a chat with a pick that is not there", `update everchat_chat set pick = 99`, "SQLITE_CONSTRAINT_FOREIGNKEY"],
   ["a move of the chat to another tenant", `update everchat_chat set tenant = x'ffffffffffffffffffffffffffffffff'`, "everchat_chat keeps its id, its tenant and its uuid"],
   ["a change of the chat's UUID", `update everchat_chat set uuid = x'ffffffffffffffffffffffffffffffff'`, "everchat_chat keeps its id, its tenant and its uuid"],
   ["a change of the chat's id", `update everchat_chat set id = 4 where id = 1`, "everchat_chat keeps its id, its tenant and its uuid"],
@@ -409,80 +412,80 @@ const REFUSED: ReadonlyArray<readonly [name: string, statement: string, error: s
   ["a change of the oid of a chat with no rows", `update everchat_chat set oid = 7 where id = 3`, "everchat_chat keeps its id, its tenant and its uuid"],
   ["a change of the _rowid_ of a chat with no rows", `update everchat_chat set _rowid_ = 7 where id = 3`, "everchat_chat keeps its id, its tenant and its uuid"],
   ["a delete of the chat while its tenant is there", `delete from everchat_chat`, "everchat_chat is deleted only with its tenant"],
-  ["a second live launch", `insert into everchat_launch (chat, n, pid, host, cwd, version, run_tag, created) values (1, 2, 11, 'h', '/', '0', 't', 2)`, "UNIQUE"],
+  ["a second live launch", `insert into everchat_launch (chat, n, pid, host, cwd, version, run_tag, created) values (1, 2, 11, 'h', '/', '0', 't', 2)`, "SQLITE_CONSTRAINT_UNIQUE"],
   ["a move of a launch to another tenant's chat", `update everchat_launch set chat = 2 where chat = 1 and n = 3`, "everchat_launch keeps its chat and its n"],
   ["a move of a launch onto another tenant's launch, with or replace", `update or replace everchat_launch set chat = 2, n = 1 where chat = 1 and n = 3`, "everchat_launch keeps its chat and its n"],
   ["a change of a launch's n", `update everchat_launch set n = 9 where chat = 1 and n = 3`, "everchat_launch keeps its chat and its n"],
   ["a move of a launch by the do update of an upsert", `insert into everchat_launch (chat, n, pid, host, cwd, version, run_tag, created) values (1, 3, 9, 'h', '/', '0', 't', 1) on conflict (chat, n) do update set chat = 3`, "everchat_launch keeps its chat and its n"],
-  ["a launch of a chat that is not there", `insert into everchat_launch (chat, n, pid, host, cwd, version, run_tag, created) values (9, 1, 11, 'h', '/', '0', 't', 2)`, "FOREIGN KEY"],
-  ["a second pick with the same values", `insert into everchat_pick (vendor, model, effort, speed, created) values ('v', 'm', 'e', 's', 2)`, "UNIQUE"],
+  ["a launch of a chat that is not there", `insert into everchat_launch (chat, n, pid, host, cwd, version, run_tag, created) values (9, 1, 11, 'h', '/', '0', 't', 2)`, "SQLITE_CONSTRAINT_FOREIGNKEY"],
+  ["a second pick with the same values", `insert into everchat_pick (vendor, model, effort, speed, created) values ('v', 'm', 'e', 's', 2)`, "SQLITE_CONSTRAINT_UNIQUE"],
   ["a change of a pick", `update everchat_pick set vendor = 'w'`, "everchat_pick is append only"],
   ["a delete of a pick", `delete from everchat_pick`, "everchat_pick is append only"],
-  ["a second head with the same hash", `insert into everchat_head (chat, n, hash, body, created) values (1, 2, 'abc', '{}', 2)`, "UNIQUE"],
+  ["a second head with the same hash", `insert into everchat_head (chat, n, hash, body, created) values (1, 2, 'abc', '{}', 2)`, "SQLITE_CONSTRAINT_UNIQUE"],
   ["a change of a head", `update everchat_head set body = '[]'`, "everchat_head is append only"],
-  ["a second kind with the same name", `insert into everchat_kind (id, name) values (9, 'user')`, "UNIQUE"],
+  ["a second kind with the same name", `insert into everchat_kind (id, name) values (9, 'user')`, "SQLITE_CONSTRAINT_UNIQUE"],
   ["a change of a kind", `update everchat_kind set name = 'used'`, "everchat_kind is append only"],
   ["a delete of a kind", `delete from everchat_kind where id = 6`, "everchat_kind is append only"],
 
   ["a change of a message", `update everchat_msg set text = 'other' where i = 0`, "msg is append only"],
   ["a sender's key set on a message after its insert", `update everchat_msg set sender_key = 'key-late' where i = 0`, "msg is append only"],
   ["a delete of a message", `delete from everchat_msg where i = 0`, "msg is append only"],
-  ["a message of a kind that is not there", `insert into everchat_msg (chat, i, kind, text, size, launch, created) values (1, 1, 99, 'x', 1, 1, 1)`, "FOREIGN KEY"],
-  ["a message of a launch that is not there", `insert into everchat_msg (chat, i, kind, text, size, launch, created) values (1, 1, 1, 'x', 1, 99, 1)`, "FOREIGN KEY"],
-  ["a message with a flag that is not 0 or 1", `insert into everchat_msg (chat, i, kind, text, size, more, launch, created) values (1, 1, 1, 'x', 1, 2, 1, 1)`, "CHECK"],
-  ["a message with an id that is used", `insert into everchat_msg (chat, i, kind, text, size, launch, created) values (1, 0, 1, 'x', 1, 1, 1)`, "UNIQUE"],
-  ["a message whose text is not text", `insert into everchat_msg (chat, i, kind, text, size, launch, created) values (1, 1, 1, x'00', 1, 1, 1)`, "cannot store BLOB"],
-  ["a message with an image that is not there", `insert into everchat_msg_image (chat, msg, n, image) values (1, 0, 2, 99)`, "FOREIGN KEY"],
+  ["a message of a kind that is not there", `insert into everchat_msg (chat, i, kind, text, size, launch, created) values (1, 1, 99, 'x', 1, 1, 1)`, "SQLITE_CONSTRAINT_FOREIGNKEY"],
+  ["a message of a launch that is not there", `insert into everchat_msg (chat, i, kind, text, size, launch, created) values (1, 1, 1, 'x', 1, 99, 1)`, "SQLITE_CONSTRAINT_FOREIGNKEY"],
+  ["a message with a flag that is not 0 or 1", `insert into everchat_msg (chat, i, kind, text, size, more, launch, created) values (1, 1, 1, 'x', 1, 2, 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a message with an id that is used", `insert into everchat_msg (chat, i, kind, text, size, launch, created) values (1, 0, 1, 'x', 1, 1, 1)`, "SQLITE_CONSTRAINT_PRIMARYKEY"],
+  ["a message whose text is not text", `insert into everchat_msg (chat, i, kind, text, size, launch, created) values (1, 1, 1, x'00', 1, 1, 1)`, "SQLITE_CONSTRAINT_DATATYPE"],
+  ["a message with an image that is not there", `insert into everchat_msg_image (chat, msg, n, image) values (1, 0, 2, 99)`, "SQLITE_CONSTRAINT_FOREIGNKEY"],
   ["a change of a message's image", `update everchat_msg_image set image = 1`, "everchat_msg_image is append only"],
   ["a delete of a message's image", `delete from everchat_msg_image`, "everchat_msg_image is append only"],
   ["a delete of an image that a message names", `delete from everchat_image where n = 2`, "everchat_msg_image is append only"],
-  ["an image from an unknown source", `insert into everchat_image (chat, n, name, type, width, height, source, created, bytes) values (1, 3, 'c', 't', 1, 1, 'web', 1, x'00')`, "CHECK"],
+  ["an image from an unknown source", `insert into everchat_image (chat, n, name, type, width, height, source, created, bytes) values (1, 3, 'c', 't', 1, 1, 'web', 1, x'00')`, "SQLITE_CONSTRAINT_CHECK"],
   ["a change of an image", `update everchat_image set name = 'z.png' where n = 1`, "everchat_image is append only"],
 
   ["a change of a node", `update everchat_node set text = 'other' where l = 0 and i = 0`, "node is written once"],
   ["a delete of a node", `delete from everchat_node where l = 0 and i = 0`, "node is written once"],
-  ["a second write of a node", `insert into everchat_node (chat, l, i, text, size, created) values (1, 0, 0, 'again', 5, 2)`, "UNIQUE"],
-  ["a node below level 0", `insert into everchat_node (chat, l, i, text, size, created) values (1, -1, 0, 'x', 1, 1)`, "CHECK"],
-  ["a node before message 0", `insert into everchat_node (chat, l, i, text, size, created) values (1, 0, -1, 'x', 1, 1)`, "CHECK"],
-  ["a view with another name", `insert into everchat_view (chat, name, parts, created, updated) values (1, 'other', '[]', 1, 1)`, "CHECK"],
-  ["a view with a flag that is not 0 or 1", `update everchat_view set batch = 2`, "CHECK"],
+  ["a second write of a node", `insert into everchat_node (chat, l, i, text, size, created) values (1, 0, 0, 'again', 5, 2)`, "SQLITE_CONSTRAINT_PRIMARYKEY"],
+  ["a node below level 0", `insert into everchat_node (chat, l, i, text, size, created) values (1, -1, 0, 'x', 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a node before message 0", `insert into everchat_node (chat, l, i, text, size, created) values (1, 0, -1, 'x', 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a view with another name", `insert into everchat_view (chat, name, parts, created, updated) values (1, 'other', '[]', 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a view with a flag that is not 0 or 1", `update everchat_view set batch = 2`, "SQLITE_CONSTRAINT_CHECK"],
   ["a move of a view to a chat with no views", `update everchat_view set chat = 3 where chat = 1`, "everchat_view keeps its chat and its name"],
   ["a move of a view onto another tenant's view, with or replace", `update or replace everchat_view set chat = 2 where chat = 1`, "everchat_view keeps its chat and its name"],
   ["a change of a view's name", `update everchat_view set name = 'seen' where chat = 1`, "everchat_view keeps its chat and its name"],
   ["a move of a view by the do update of an upsert", `insert into everchat_view (chat, name, parts, created, updated) values (1, 'chat', '[]', 1, 1) on conflict (chat, name) do update set chat = 3`, "everchat_view keeps its chat and its name"],
 
-  ["a turn with an unknown status", `update everchat_turn set status = 'paused'`, "CHECK"],
-  ["a running turn with an end", `update everchat_turn set ended = 2`, "CHECK"],
-  ["a done turn with no end", `update everchat_turn set status = 'done'`, "CHECK"],
-  ["a turn on a pick that is not there", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created) values (1, 2, 'running', 99, 1, 0, 1, 1)`, "FOREIGN KEY"],
-  ["a turn on a head that is not there", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created) values (1, 2, 'running', 1, 99, 0, 1, 1)`, "FOREIGN KEY"],
+  ["a turn with an unknown status", `update everchat_turn set status = 'paused'`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a running turn with an end", `update everchat_turn set ended = 2`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a done turn with no end", `update everchat_turn set status = 'done'`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a turn on a pick that is not there", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created) values (1, 2, 'running', 99, 1, 0, 1, 1)`, "SQLITE_CONSTRAINT_FOREIGNKEY"],
+  ["a turn on a head that is not there", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created) values (1, 2, 'running', 1, 99, 0, 1, 1)`, "SQLITE_CONSTRAINT_FOREIGNKEY"],
   ["a move of a turn to another tenant's chat", `update everchat_turn set chat = 2 where chat = 1 and n = 3`, "everchat_turn keeps its chat and its n"],
   ["a move of a turn onto another tenant's turn, with or replace", `update or replace everchat_turn set chat = 2, n = 1 where chat = 1 and n = 3`, "everchat_turn keeps its chat and its n"],
   ["a change of a turn's n", `update everchat_turn set n = 9 where chat = 1 and n = 3`, "everchat_turn keeps its chat and its n"],
   ["a move of a turn by the do update of an upsert", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created, ended) values (1, 3, 'done', 1, 1, 0, 1, 1, 1) on conflict (chat, n) do update set chat = 3`, "everchat_turn keeps its chat and its n"],
   ["a change of a turn item", `update everchat_turn_item set body = '[]'`, "turn_item is append only"],
-  ["a turn item of an unknown kind", `insert into everchat_turn_item (chat, turn, n, kind, body, created) values (1, 1, 2, 'tool', '{}', 1)`, "CHECK"],
+  ["a turn item of an unknown kind", `insert into everchat_turn_item (chat, turn, n, kind, body, created) values (1, 1, 2, 'tool', '{}', 1)`, "SQLITE_CONSTRAINT_CHECK"],
 
-  ["a program with no vendor id", `insert into everchat_call (chat, n, turn, fn, input, status, launch, created) values (1, 3, 1, 'run', 'x', 'running', 1, 1)`, "CHECK"],
-  ["a function with a vendor id", `insert into everchat_call (chat, n, turn, parent, vendor_id, fn, input, status, launch, created) values (1, 3, 1, 1, 'call_b', 'shell', '{}', 'running', 1, 1)`, "CHECK"],
-  ["two programs with one vendor id in a turn", `insert into everchat_call (chat, n, turn, vendor_id, fn, input, status, launch, created) values (1, 3, 1, 'call_a', 'run', 'x', 'running', 1, 1)`, "UNIQUE"],
-  ["a running call with an end", `update everchat_call set ended = 2 where n = 1`, "CHECK"],
-  ["a done call with no end", `update everchat_call set status = 'done' where n = 1`, "CHECK"],
-  ["a call with an unknown status", `update everchat_call set status = 'lost' where n = 1`, "CHECK"],
+  ["a program with no vendor id", `insert into everchat_call (chat, n, turn, fn, input, status, launch, created) values (1, 3, 1, 'run', 'x', 'running', 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a function with a vendor id", `insert into everchat_call (chat, n, turn, parent, vendor_id, fn, input, status, launch, created) values (1, 3, 1, 1, 'call_b', 'shell', '{}', 'running', 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["two programs with one vendor id in a turn", `insert into everchat_call (chat, n, turn, vendor_id, fn, input, status, launch, created) values (1, 3, 1, 'call_a', 'run', 'x', 'running', 1, 1)`, "SQLITE_CONSTRAINT_UNIQUE"],
+  ["a running call with an end", `update everchat_call set ended = 2 where n = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a done call with no end", `update everchat_call set status = 'done' where n = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a call with an unknown status", `update everchat_call set status = 'lost' where n = 1`, "SQLITE_CONSTRAINT_CHECK"],
   ["a move of a call to another tenant's chat", `update everchat_call set chat = 2 where chat = 1 and n = 2`, "everchat_call keeps its chat and its n"],
   ["a move of a call onto another tenant's call, with or replace", `update or replace everchat_call set chat = 2, n = 1 where chat = 1 and n = 2`, "everchat_call keeps its chat and its n"],
   ["a change of a call's n", `update everchat_call set n = 9 where chat = 1 and n = 2`, "everchat_call keeps its chat and its n"],
   ["a move of a call by the do update of an upsert", `insert into everchat_call (chat, n, turn, parent, fn, input, status, launch, created) values (1, 2, 1, 1, 'shell', '{}', 'running', 1, 1) on conflict (chat, n) do update set chat = 3`, "everchat_call keeps its chat and its n"],
-  ["a pending call with no end", `update everchat_call set status = 'pending' where chat = 1 and n = 1`, "CHECK"],
+  ["a pending call with no end", `update everchat_call set status = 'pending' where chat = 1 and n = 1`, "SQLITE_CONSTRAINT_CHECK"],
 
-  ["an approval of a call that is not there", `insert into everchat_approval (chat, n, turn, call, fn, input, status, created, updated) values (1, 9, 4, 99, 'send', '{}', 'pending', 1, 1)`, "FOREIGN KEY"],
-  ["a second approval of one call", `insert into everchat_approval (chat, n, turn, call, fn, input, status, created, updated) values (1, 9, 4, 5, 'send', '{}', 'pending', 1, 1)`, "UNIQUE"],
-  ["an approval with an unknown status", `insert into everchat_approval (chat, n, turn, call, fn, input, status, created, updated) values (1, 9, 4, 4, 'send', '{}', 'lost', 1, 1)`, "CHECK"],
-  ["a pending approval with an answer's time", `update everchat_approval set answered = 2 where chat = 1 and n = 1`, "CHECK"],
-  ["an answered approval with no answer's time", `update everchat_approval set status = 'no' where chat = 1 and n = 1`, "CHECK"],
-  ["an approval that ended with no end", `insert into everchat_approval (chat, n, turn, call, fn, input, status, answered, created, updated) values (1, 9, 4, 4, 'send', '{}', 'done', 2, 1, 1)`, "CHECK"],
-  ["an approval that did not end with an end", `insert into everchat_approval (chat, n, turn, call, fn, input, status, answered, ended, created, updated) values (1, 9, 4, 4, 'send', '{}', 'yes', 2, 2, 1, 1)`, "CHECK"],
-  ["an expired approval that names who answered", `insert into everchat_approval (chat, n, turn, call, fn, input, status, who, answered, created, updated) values (1, 9, 4, 4, 'send', '{}', 'expired', 'the person', 2, 1, 1)`, "CHECK"],
+  ["an approval of a call that is not there", `insert into everchat_approval (chat, n, turn, call, fn, input, status, created, updated) values (1, 9, 4, 99, 'send', '{}', 'pending', 1, 1)`, "SQLITE_CONSTRAINT_FOREIGNKEY"],
+  ["a second approval of one call", `insert into everchat_approval (chat, n, turn, call, fn, input, status, created, updated) values (1, 9, 4, 5, 'send', '{}', 'pending', 1, 1)`, "SQLITE_CONSTRAINT_UNIQUE"],
+  ["an approval with an unknown status", `insert into everchat_approval (chat, n, turn, call, fn, input, status, created, updated) values (1, 9, 4, 4, 'send', '{}', 'lost', 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a pending approval with an answer's time", `update everchat_approval set answered = 2 where chat = 1 and n = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["an answered approval with no answer's time", `update everchat_approval set status = 'no' where chat = 1 and n = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["an approval that ended with no end", `insert into everchat_approval (chat, n, turn, call, fn, input, status, answered, created, updated) values (1, 9, 4, 4, 'send', '{}', 'done', 2, 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["an approval that did not end with an end", `insert into everchat_approval (chat, n, turn, call, fn, input, status, answered, ended, created, updated) values (1, 9, 4, 4, 'send', '{}', 'yes', 2, 2, 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["an expired approval that names who answered", `insert into everchat_approval (chat, n, turn, call, fn, input, status, who, answered, created, updated) values (1, 9, 4, 4, 'send', '{}', 'expired', 'the person', 2, 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
   ["a move of an approval to another tenant's chat", `update everchat_approval set chat = 2 where chat = 1 and n = 1`, "everchat_approval keeps its chat and its n"],
   ["a move of an approval to another tenant's chat, with or replace", `update or replace everchat_approval set chat = 2 where chat = 1 and n = 2`, "everchat_approval keeps its chat and its n"],
   ["a change of an approval's n", `update everchat_approval set n = 9 where chat = 1 and n = 1`, "everchat_approval keeps its chat and its n"],
@@ -502,47 +505,47 @@ const REFUSED: ReadonlyArray<readonly [name: string, statement: string, error: s
   ["a delete of a call that an approval names", `delete from everchat_call where chat = 1 and n = 5`, "everchat_approval is kept for ever"],
 
   ["a change of a usage", `update everchat_usage set output = 2`, "usage is append only"],
-  ["a usage that served an unknown thing", `insert into everchat_usage (chat, n, served, pick, input, cache_read, cache_write, output, created) values (1, 2, 'chat', 1, 1, 0, 0, 1, 1)`, "CHECK"],
-  ["a log row of an unknown level", `insert into everchat_log (chat, n, level, source, text, launch, created) values (1, 2, 'fatal', 's', 't', 1, 1)`, "CHECK"],
+  ["a usage that served an unknown thing", `insert into everchat_usage (chat, n, served, pick, input, cache_read, cache_write, output, created) values (1, 2, 'chat', 1, 1, 0, 0, 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a log row of an unknown level", `insert into everchat_log (chat, n, level, source, text, launch, created) values (1, 2, 'fatal', 's', 't', 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
   ["a change of a log row", `update everchat_log set text = 'other'`, "everchat_log is append only"],
 
   ["a change of an event", `update everchat_event set type = 'end'`, "everchat_event is append only"],
   ["a delete of an event", `delete from everchat_event`, "everchat_event is append only"],
-  ["an event of an unknown type", `insert into everchat_event (chat, n, type, created) values (1, 2, 'text', 1)`, "CHECK"],
-  ["an event with a first message and no last", `insert into everchat_event (chat, n, type, msg, created) values (1, 2, 'message', 0, 1)`, "CHECK"],
-  ["an event whose last message the chat does not have", `insert into everchat_event (chat, n, type, msg, msg_last, created) values (1, 3, 'accepted', 0, 1, 1)`, "FOREIGN KEY"],
+  ["an event of an unknown type", `insert into everchat_event (chat, n, type, created) values (1, 2, 'text', 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["an event with a first message and no last", `insert into everchat_event (chat, n, type, msg, created) values (1, 2, 'message', 0, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["an event whose last message the chat does not have", `insert into everchat_event (chat, n, type, msg, msg_last, created) values (1, 3, 'accepted', 0, 1, 1)`, "SQLITE_CONSTRAINT_FOREIGNKEY"],
 
-  ["the chat's flag of the wake-ups that is not 0 or 1", `update everchat_chat set wakeups = 2 where id = 1`, "CHECK"],
-  ["a turn with a ceiling of 0 steps", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created, steps, tokens) values (1, 6, 'running', 1, 1, 0, 1, 1, 0, 100)`, "CHECK"],
-  ["a turn with a ceiling of 0 tokens", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created, steps, tokens) values (1, 6, 'running', 1, 1, 0, 1, 1, 20, 0)`, "CHECK"],
-  ["a turn with a ceiling of steps and none of tokens", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created, steps) values (1, 6, 'running', 1, 1, 0, 1, 1, 20)`, "CHECK"],
-  ["a turn with a ceiling of tokens and none of steps", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created, tokens) values (1, 6, 'running', 1, 1, 0, 1, 1, 100)`, "CHECK"],
+  ["the chat's flag of the wake-ups that is not 0 or 1", `update everchat_chat set wakeups = 2 where id = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a turn with a ceiling of 0 steps", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created, steps, tokens) values (1, 6, 'running', 1, 1, 0, 1, 1, 0, 100)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a turn with a ceiling of 0 tokens", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created, steps, tokens) values (1, 6, 'running', 1, 1, 0, 1, 1, 20, 0)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a turn with a ceiling of steps and none of tokens", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created, steps) values (1, 6, 'running', 1, 1, 0, 1, 1, 20)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a turn with a ceiling of tokens and none of steps", `insert into everchat_turn (chat, n, status, pick, head, first_msg, launch, created, tokens) values (1, 6, 'running', 1, 1, 0, 1, 1, 100)`, "SQLITE_CONSTRAINT_CHECK"],
   ["a ceiling set on a turn after its insert", `update everchat_turn set steps = 20, tokens = 100 where chat = 1 and n = 1`, "everchat_turn keeps its ceiling"],
   ["a change of a turn's steps", `update everchat_turn set steps = 21 where chat = 1 and n = 5`, "everchat_turn keeps its ceiling"],
   ["a change of a turn's tokens", `update everchat_turn set tokens = 100 where chat = 1 and n = 5`, "everchat_turn keeps its ceiling"],
   ["a ceiling taken off a turn", `update everchat_turn set steps = null, tokens = null where chat = 1 and n = 5`, "everchat_turn keeps its ceiling"],
   ["a write of a turn's steps with the value that it has", `update everchat_turn set steps = steps where chat = 1 and n = 5`, "everchat_turn keeps its ceiling"],
 
-  ["a wake-up that is a routine and a reminder", `insert into everchat_wake (chat, n, text, cron, at, zone, first, created, updated) values (1, 9, 'x', '0 9 * * *', 5, 'UTC', 5, 1, 1)`, "CHECK"],
-  ["a wake-up that is neither a routine nor a reminder", `insert into everchat_wake (chat, n, text, zone, first, created, updated) values (1, 9, 'x', 'UTC', 5, 1, 1)`, "CHECK"],
-  ["a reminder whose first slot is not its time", `insert into everchat_wake (chat, n, text, at, zone, first, created, updated) values (1, 9, 'x', 5, 'UTC', 6, 1, 1)`, "CHECK"],
-  ["a wake-up with the turn that made it and no call", `insert into everchat_wake (chat, n, text, at, zone, first, turn, created, updated) values (1, 9, 'x', 5, 'UTC', 5, 4, 1, 1)`, "CHECK"],
-  ["a wake-up with the call that made it and no turn", `insert into everchat_wake (chat, n, text, at, zone, first, call, created, updated) values (1, 9, 'x', 5, 'UTC', 5, 4, 1, 1)`, "CHECK"],
-  ["a wake-up of a turn that is not there", `insert into everchat_wake (chat, n, text, at, zone, first, turn, call, created, updated) values (1, 9, 'x', 5, 'UTC', 5, 99, 4, 1, 1)`, "FOREIGN KEY"],
-  ["a wake-up stopped with no why", `update everchat_wake set stopped = 5, due = null where chat = 1 and n = 2`, "CHECK"],
-  ["a wake-up with a why and no stop", `update everchat_wake set why = 'person' where chat = 1 and n = 2`, "CHECK"],
-  ["a wake-up stopped for an unknown why", `update everchat_wake set stopped = 5, why = 'tired', due = null where chat = 1 and n = 2`, "CHECK"],
-  ["a stop's call on an active row", `update everchat_wake set stop_call = 5 where chat = 1 and n = 1`, "CHECK"],
-  ["a stop's call on a wake-up that the person stopped", `update everchat_wake set stopped = 5, why = 'person', stop_call = 5, due = null where chat = 1 and n = 2`, "CHECK"],
-  ["a stopped wake-up with a slot to come", `update everchat_wake set stopped = 5, why = 'person' where chat = 1 and n = 2`, "CHECK"],
-  ["a stopped wake-up with a fire that waits", `update everchat_wake set stopped = 5, why = 'person', due = null, pending = 2000 where chat = 1 and n = 2`, "CHECK"],
-  ["a fire that waits for the slot that fired", `update everchat_wake set slot = 1000, pending = 1000 where chat = 1 and n = 1`, "CHECK"],
-  ["a fire that waits for a slot before the one that fired", `update everchat_wake set slot = 1000, pending = 999 where chat = 1 and n = 1`, "CHECK"],
-  ["a wake-up whose last turn's end is not counted, with no last turn", `update everchat_wake set settled = 0 where chat = 1 and n = 1`, "CHECK"],
-  ["a wake-up's settled flag that is not 0 or 1", `update everchat_wake set settled = 2, last_turn = 4 where chat = 1 and n = 1`, "CHECK"],
-  ["a wake-up's missed count below 0", `update everchat_wake set missed = -1 where chat = 1 and n = 1`, "CHECK"],
-  ["a wake-up's count of fires below 0", `update everchat_wake set fired = -1 where chat = 1 and n = 1`, "CHECK"],
-  ["a wake-up's count of failures below 0", `update everchat_wake set failed = -1 where chat = 1 and n = 1`, "CHECK"],
+  ["a wake-up that is a routine and a reminder", `insert into everchat_wake (chat, n, text, cron, at, zone, first, created, updated) values (1, 9, 'x', '0 9 * * *', 5, 'UTC', 5, 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a wake-up that is neither a routine nor a reminder", `insert into everchat_wake (chat, n, text, zone, first, created, updated) values (1, 9, 'x', 'UTC', 5, 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a reminder whose first slot is not its time", `insert into everchat_wake (chat, n, text, at, zone, first, created, updated) values (1, 9, 'x', 5, 'UTC', 6, 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a wake-up with the turn that made it and no call", `insert into everchat_wake (chat, n, text, at, zone, first, turn, created, updated) values (1, 9, 'x', 5, 'UTC', 5, 4, 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a wake-up with the call that made it and no turn", `insert into everchat_wake (chat, n, text, at, zone, first, call, created, updated) values (1, 9, 'x', 5, 'UTC', 5, 4, 1, 1)`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a wake-up of a turn that is not there", `insert into everchat_wake (chat, n, text, at, zone, first, turn, call, created, updated) values (1, 9, 'x', 5, 'UTC', 5, 99, 4, 1, 1)`, "SQLITE_CONSTRAINT_FOREIGNKEY"],
+  ["a wake-up stopped with no why", `update everchat_wake set stopped = 5, due = null where chat = 1 and n = 2`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a wake-up with a why and no stop", `update everchat_wake set why = 'person' where chat = 1 and n = 2`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a wake-up stopped for an unknown why", `update everchat_wake set stopped = 5, why = 'tired', due = null where chat = 1 and n = 2`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a stop's call on an active row", `update everchat_wake set stop_call = 5 where chat = 1 and n = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a stop's call on a wake-up that the person stopped", `update everchat_wake set stopped = 5, why = 'person', stop_call = 5, due = null where chat = 1 and n = 2`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a stopped wake-up with a slot to come", `update everchat_wake set stopped = 5, why = 'person' where chat = 1 and n = 2`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a stopped wake-up with a fire that waits", `update everchat_wake set stopped = 5, why = 'person', due = null, pending = 2000 where chat = 1 and n = 2`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a fire that waits for the slot that fired", `update everchat_wake set slot = 1000, pending = 1000 where chat = 1 and n = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a fire that waits for a slot before the one that fired", `update everchat_wake set slot = 1000, pending = 999 where chat = 1 and n = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a wake-up whose last turn's end is not counted, with no last turn", `update everchat_wake set settled = 0 where chat = 1 and n = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a wake-up's settled flag that is not 0 or 1", `update everchat_wake set settled = 2, last_turn = 4 where chat = 1 and n = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a wake-up's missed count below 0", `update everchat_wake set missed = -1 where chat = 1 and n = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a wake-up's count of fires below 0", `update everchat_wake set fired = -1 where chat = 1 and n = 1`, "SQLITE_CONSTRAINT_CHECK"],
+  ["a wake-up's count of failures below 0", `update everchat_wake set failed = -1 where chat = 1 and n = 1`, "SQLITE_CONSTRAINT_CHECK"],
   ["a move of a wake-up to another tenant's chat", `update everchat_wake set chat = 2 where chat = 1 and n = 2`, "everchat_wake keeps its chat and its n"],
   ["a move of a wake-up onto another tenant's wake-up, with or replace", `update or replace everchat_wake set chat = 2, n = 1 where chat = 1 and n = 2`, "everchat_wake keeps its chat and its n"],
   ["a change of a wake-up's n", `update everchat_wake set n = 9 where chat = 1 and n = 2`, "everchat_wake keeps its chat and its n"],
@@ -602,8 +605,12 @@ test(`the schema refuses ${REFUSED.length} kinds of bad write, and each leaves t
         const result = yield* Effect.result(sql.unsafe(statement))
         if (result._tag === "Success") {
           failures.push(`${name}: was not refused`)
-        } else if (!String(result.failure.reason.cause).includes(error)) {
-          failures.push(`${name}: refused with "${result.failure.reason.cause}", expected "${error}"`)
+        } else {
+          const cause = result.failure.reason.cause as { readonly code?: unknown }
+          const code = error.startsWith("SQLITE_") ? error : "SQLITE_CONSTRAINT_TRIGGER"
+          if (cause.code !== code || (code === "SQLITE_CONSTRAINT_TRIGGER" && !String(cause).includes(error))) {
+            failures.push(`${name}: refused with ${String(cause.code)} "${String(cause)}", expected ${code}${code === error ? "" : ` "${error}"`}`)
+          }
         }
       }
       for (const statement of ALLOWED) yield* sql.unsafe(statement)
@@ -659,10 +666,13 @@ test("the sender's key: unique in its chat by its bytes, null on many rows, the 
     yield* message(3, 0, "key-1")
     const again = yield* Effect.flip(message(1, 5, "key-1"))
     const update = yield* Effect.flip(sql`update everchat_msg set sender_key = null where chat = 1 and i = 3`)
-    return { again: String(again.reason.cause), update: String(update.reason.cause) }
+    const code = (error: typeof again) => (error.reason.cause as { readonly code?: unknown }).code
+    return { again: code(again), update: [code(update), String(update.reason.cause)] }
   }))
-  expect(got.again).toContain("UNIQUE constraint failed: everchat_msg.chat, everchat_msg.sender_key")
-  expect(got.update).toContain("everchat_msg is append only")
+  // SQLite's code of a unique index (the key's: the message's id is new),
+  // not its English text; the update, the table's own trigger.
+  expect(got.again).toBe("SQLITE_CONSTRAINT_UNIQUE")
+  expect(got.update).toEqual(["SQLITE_CONSTRAINT_TRIGGER", expect.stringContaining("everchat_msg is append only")])
   expect(rows(file, "select chat, i, sender_key from everchat_msg order by chat, i")).toEqual([
     { chat: 1, i: 0, sender_key: null },
     { chat: 1, i: 1, sender_key: null },
