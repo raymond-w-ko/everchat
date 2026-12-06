@@ -51,11 +51,14 @@
 //   alone; after each, the body's own write and another fiber's that
 //   waited on the permit are not sent, the transaction fails typed with no
 //   defect, nothing is written, and the connection goes back to the pool
-//   with no transaction open. So does a stream that its consumer stops
-//   before its end, and one that fails. A body that fails while another
-//   fiber's statement holds the permit, at depth 1 and 2, when that
-//   statement then gets 1213 or is interrupted: the clean-up that waited
-//   adds no defect, and nothing is written. Rolled back after
+//   with no transaction open. A stream of a taking reads all its rows
+//   first, as one statement: one whose statement gets 1213 ends the
+//   taking; one that fails with 1054 fails with it, and the taking goes on;
+//   a consumer that runs a statement of the same transaction for each row
+//   ends. A body that fails while another fiber's statement holds the
+//   permit, at depth 1 and 2, when that statement then gets 1213 or is
+//   interrupted: the clean-up that waited adds no defect, and nothing is
+//   written. Rolled back after
 //   1213, after 1205, and on 11.8 after 1020 (on 10.11 the same steps give
 //   the new row and no error); the pool's next statement runs. In a
 //   nested transaction: a deadlock of a statement at depth 1, 2 and 3 ends
@@ -984,42 +987,81 @@ for (const server of PATHS) {
       expect({ ...got.value, seen }).toEqual({ cut: ["Interrupt undefined"], next: cutOff, outer: cutOff, other: ["ok"], same: true, open: 0, seen: "" })
     }, SLOW)
 
-    test("a stream of a transaction that its consumer stops before its end ends the taking: the body's next write is not sent, the transaction fails with the layer's error, and a second connection sees no mark", async () => {
+    // The stream of a statement of a transaction: what it gave, then the
+    // body's next write (mark 2), the outermost's end, and the marks that
+    // a second connection sees.
+    test("a stream of a transaction whose statement gets 1213 ends the taking: the stream fails with the driver's DeadlockError, the body's next write and the COMMIT are not sent, and a second connection sees no mark", async () => {
       const name = await schema([...TABLE_T, "create table mark (n int not null primary key)"])
-      const got = await run(name, Effect.gen(function*() {
-        const sql = yield* SqlClient.SqlClient
-        let first: ReadonlyArray<unknown> = []
-        let next: ReadonlyArray<string> = ["(not run)"]
-        const outer = yield* Effect.exit(sql.withTransaction(Effect.gen(function*() {
-          yield* sql`insert into mark values (${1})`
-          first = yield* Stream.runCollect(Stream.take(sql<{ id: number }>`select id from t order by id`.stream, 1))
-          next = reasons(yield* Effect.exit(sql`insert into mark values (${2})`))
-        })))
-        return { first: first.map((row) => (row as { id: number }).id), next, outer: reasons(outer) }
-      }))
+      const got = await runTwo(name, (sql, other) =>
+        Effect.gen(function*() {
+          const held = { victim: yield* Deferred.make<void>(), other: yield* Deferred.make<void>() }
+          // The other side (the second layer): rows 2 to 12, then row 1.
+          const otherSide = yield* Effect.forkChild(Effect.exit(other.withTransaction(Effect.gen(function*() {
+            yield* other`update t set v = v + 1 where id between ${2} and ${12}`
+            yield* Deferred.succeed(held.other, undefined)
+            yield* Deferred.await(held.victim)
+            yield* other`update t set v = v + 1 where id = ${1}`
+          }))))
+          let streamed: ReadonlyArray<string> = ["(not run)"]
+          let next: ReadonlyArray<string> = ["(not run)"]
+          const outer = yield* Effect.exit(sql.withTransaction(Effect.gen(function*() {
+            yield* sql`insert into mark values (${1})`
+            yield* sql`update t set v = v + 1 where id = ${1}`
+            yield* Deferred.await(held.other)
+            yield* Deferred.succeed(held.victim, undefined)
+            // A locking read of row 2, which the other holds: the cycle.
+            streamed = reasons(yield* Effect.exit(Stream.runCollect(sql`select v from t where id = ${2} for update`.stream)))
+            next = reasons(yield* Effect.exit(sql`insert into mark values (${2})`))
+          })))
+          yield* Deferred.succeed(held.victim, undefined)
+          return { streamed, next, outer: reasons(outer), other: reasons(yield* Fiber.join(otherSide)) }
+        }))
       const seen = (await one().query(`select n from ${name}.mark order by n`)).trim()
       expect(Exit.isSuccess(got)).toBe(true)
       if (!Exit.isSuccess(got)) return
-      expect({ ...got.value, seen }).toEqual({ first: [1], next: cutOff, outer: cutOff, seen: "" })
+      const deadlocked = ["Fail DeadlockError 1213"]
+      expect({ ...got.value, seen }).toEqual({ streamed: deadlocked, next: deadlocked, outer: deadlocked, other: ["ok"], seen: "" })
     }, SLOW)
 
-    test("a stream of a transaction that fails ends the taking: the body's next write is not sent, the transaction fails with the layer's error, and a second connection sees no mark", async () => {
+    test("a stream of a transaction that fails with 1054 fails with that error and its errno, not with the layer's, and the taking goes on: the body's next write is sent, and the transaction commits both marks", async () => {
       const name = await schema([...TABLE_T, "create table mark (n int not null primary key)"])
       const got = await run(name, Effect.gen(function*() {
         const sql = yield* SqlClient.SqlClient
         let failed: ReadonlyArray<string> = ["(not run)"]
+        let said = { message: "(not run)", cause: "(not run)" }
         let next: ReadonlyArray<string> = ["(not run)"]
         const outer = yield* Effect.exit(sql.withTransaction(Effect.gen(function*() {
           yield* sql`insert into mark values (${1})`
-          failed = reasons(yield* Effect.exit(Stream.runCollect(sql`select nothing from t`.stream)))
+          const exit = yield* Effect.exit(Stream.runCollect(sql`select nothing from t`.stream))
+          failed = reasons(exit)
+          // The driver's words, and the server's under them.
+          const error = Exit.isFailure(exit) ? exit.cause.reasons.find((reason) => reason._tag === "Fail") : undefined
+          if (error !== undefined && SqlError.isSqlError(error.error)) {
+            const cause: unknown = error.error.reason.cause
+            said = { message: error.error.reason.message ?? "", cause: cause instanceof Error ? cause.message : String(cause) }
+          }
           next = reasons(yield* Effect.exit(sql`insert into mark values (${2})`))
         })))
-        return { failed, next, outer: reasons(outer) }
+        return { failed, message: said.message, unknownColumn: said.cause.startsWith("Unknown column 'nothing'"), next, outer: reasons(outer) }
       }))
       const seen = (await one().query(`select n from ${name}.mark order by n`)).trim()
       expect(Exit.isSuccess(got)).toBe(true)
       if (!Exit.isSuccess(got)) return
-      expect({ ...got.value, seen }).toEqual({ failed: ["Fail SqlSyntaxError 1054"], next: cutOff, outer: cutOff, seen: "" })
+      expect({ ...got.value, seen }).toEqual({ failed: ["Fail SqlSyntaxError 1054"], message: "Failed to execute statement", unknownColumn: true, next: ["ok"], outer: ["ok"], seen: "1\n2" })
+    }, SLOW)
+
+    test("a consumer of a stream of a transaction that runs a statement of the same transaction for each row ends: each row's mark is written, and the transaction commits them", async () => {
+      const name = await schema([...TABLE_T, "create table mark (n int not null primary key)"])
+      const got = await run(name, Effect.gen(function*() {
+        const sql = yield* SqlClient.SqlClient
+        return reasons(yield* Effect.exit(sql.withTransaction(
+          Stream.runForEach(sql<{ id: number }>`select id from t where id <= ${3} order by id`.stream, (row) => sql`insert into mark values (${row.id})`)
+        )))
+      }))
+      const seen = (await one().query(`select n from ${name}.mark order by n`)).trim()
+      expect(Exit.isSuccess(got)).toBe(true)
+      if (!Exit.isSuccess(got)) return
+      expect({ outer: got.value, seen }).toEqual({ outer: ["ok"], seen: "1\n2\n3" })
     }, SLOW)
 
     // A body that fails while another fiber's statement holds the permit,

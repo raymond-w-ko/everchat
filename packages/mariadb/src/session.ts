@@ -72,9 +72,7 @@
 // waited (another fiber's, on the same transaction) checks only after the
 // one before it ended, so it is not sent after a deadlock either. The
 // driver's own permit comes after the check, and alone would let such a
-// statement through, in autocommit. A stream holds the permit until it
-// ends, so a statement of the same taking waits for the end of a stream
-// that is open (the store runs no stream). A body that catches a
+// statement through, in autocommit. A body that catches a
 // deadlock and goes on writes nothing outside a transaction (the server
 // would take each write as a transaction of its own), the `COMMIT` of its
 // `withTransaction` is not sent, and the `withTransaction` fails with that
@@ -101,10 +99,20 @@
 // before the next statement, would keep a transaction that is still open,
 // at the cost of one more round trip and one more state; an interruption
 // in a transaction ends it in the program anyway, so the simpler rule
-// holds the contract. A stream that does not end cleanly (its consumer
-// stops it before its end, or it fails) ends the taking alike: the
-// finalizer of the stream cuts unless the stream's end came, so no order
-// of an error, its hearing and an interruption leaves the taking open.
+// holds the contract.
+//
+// A stream of a taking reads all its rows first: its statement runs to its
+// end as one statement of the taking (under the permit, its error heard,
+// its interruption a cut, as `execute`), and only then does the stream
+// give the rows that it got. So the taking's state has one path: the
+// permit is never held while a consumer runs, a consumer may run a
+// statement of the same transaction for each row, and no order of a
+// stream's end, its error and an interruption can let a statement through
+// after the end (three reviews found such an order in a stream that held
+// the permit). A stream's error that is not an end (1054, say) fails the
+// stream with that error, and the taking goes on. The store runs no
+// stream; one that streams rows as they come would need a design of its
+// own.
 //
 // A clean-up that finds the taking ended. Effect asks `isTransaction`, and
 // only then takes the permit for its clean-up (`ROLLBACK`, `ROLLBACK TO
@@ -258,23 +266,6 @@ const guarded = <A>(state: State, statement: () => Effect.Effect<A, SqlError.Sql
     return statement().pipe(Effect.tapError(heard(state)), Effect.onInterrupt(() => cut(state)))
   }))
 
-// A stream of a taking, the same: the taking's permit is held from the
-// check of the end until the stream ends, fails or is stopped. A stream
-// that does not end cleanly is an interrupted statement: its finalizer
-// cuts unless its end came (fail safe), after the hearing of its error.
-const guardedStream = <A>(state: State, stream: () => Stream.Stream<A, SqlError.SqlError>) =>
-  Stream.unwrap(
-    Effect.map(Semaphore.takeScoped(state.permit, 1), () => {
-      if (state.ended !== undefined) return Stream.fail(state.ended)
-      let clean = false
-      return stream().pipe(
-        Stream.tapError(heard(state)),
-        Stream.onEnd(Effect.sync(() => (clean = true))),
-        Stream.ensuring(Effect.suspend(() => (clean ? Effect.void : cut(state))))
-      )
-    })
-  )
-
 // The driver's connection, with each statement through the three things,
 // for one taking of it.
 const wrap = (conn: SqlConnection.Connection): Wrapped => {
@@ -289,13 +280,16 @@ const wrap = (conn: SqlConnection.Connection): Wrapped => {
       takeCleanup(state)
       return guarded(state, () => conn.executeRaw(sql, outs(params)).pipe(Effect.map((all) => (Array.isArray(all) ? rows(all) : all)), Effect.mapError(classed)))
     },
+    // All the rows first, as one statement of the taking; then the
+    // stream of them (the module's head).
     executeStream: (sql, params, transformRows) => {
       takeCleanup(state)
-      return guardedStream(state, () =>
-        conn.executeStream(sql, outs(params), undefined).pipe(
-          Stream.mapArray((all) => shaped(all, transformRows) as typeof all),
-          Stream.mapError(classed)
-        ))
+      return Stream.unwrap(
+        Effect.map(
+          guarded(state, () => conn.executeUnprepared(sql, outs(params), undefined).pipe(Effect.map((all) => shaped(all, transformRows)), Effect.mapError(classed))),
+          (all) => Stream.fromIterable(all)
+        )
+      )
     },
     executeValues: (sql, params) => {
       takeCleanup(state)
