@@ -48,7 +48,8 @@ itself is `schema/mariadb/` at the root ("The schema's files"). The root
   and imports no file of `schema/`: a caller gives the texts as a value.
 - `./testing` (`packages/mariadb/tests/server.ts`): the tests' help, as
   sqlite's `./testing` is: `start`, which starts a private MariaDB server
-  for a test ("The servers of the checks"). A file under the package's
+  for a test ("The servers of the checks"), with options of `mariadbd`
+  that a case adds after the helper's own (the check's `--log-bin`). A file under the package's
   `tests/` is a test to `tools/graph.ts`, so it may import any built-in.
 - `packages/mariadb/tests/schema.ts` (no entry): the tests' help of the
   schema, the one way in which a test of the package gets one: `texts()`,
@@ -320,15 +321,17 @@ layer holds what MariaDB's driver does otherwise. Its rules:
   the session sets it back (the start's check does).
 - **READ COMMITTED.** Each write locks its chat's row first (`beforeWrite`,
   "The store on MariaDB"), so the writes of one chat run one after
-  another, and a snapshot of the whole transaction would buy nothing. Each
+  another, and a snapshot of a whole write would buy nothing (a read-only
+  snapshot of the reads keeps one: `snapshotBegin`). Each
   plain read sees what committed before it: a pick that another connection
   made is read after its insert's 1062, inside a transaction too, and on
   11.8 a locking read of a row that changed after the transaction's first
   read gives the new row, not 1020 (11.8's `innodb_snapshot_isolation`
   gave it under REPEATABLE READ; `src/session.test.ts` reads the new row on
-  both versions). READ COMMITTED needs a binary log by
-  rows: InnoDB refuses its writes under `binlog_format` STATEMENT, so the
-  start's check refuses such a server ("The start's check").
+  both versions). READ COMMITTED needs a binary log by rows: with the
+  binary log on, InnoDB refuses its writes under `binlog_format`
+  STATEMENT, so the start's check refuses such a server ("The start's
+  check").
 - **Bytes out (R19).** A parameter that is a `Uint8Array` goes to the server
   as bytes, at any depth that the store gives one: a value of a statement,
   of `sql.insert`, of `sql.in`. The driver sends a `Buffer` as a blob and
@@ -418,6 +421,17 @@ deployment's chats are made, opened and read on a MariaDB server through
   owner that lost the chat, and `open` closes it as a crash and takes the
   chat, with no probe of a pid or a host. The lease makes this true for
   two processes.
+- **`snapshotBegin`**, the text that begins a snapshot's transaction
+  (`Reading.snapshot`), is `set transaction isolation level repeatable
+  read; start transaction read only`. The session reads at READ COMMITTED,
+  where each statement of a snapshot would see what committed before it:
+  the host's snapshot of a chat (`cutSnapshot` of the server: its `seq`,
+  its count, its messages, its running turn) could hold a message that a
+  later event gives again. `set transaction` without `session` holds for
+  the next transaction alone, so the writes stay at READ COMMITTED. The
+  snapshot's state is the one of its first read. The contract's case "a
+  snapshot is one state of the database" commits a message between the
+  snapshot's reads; with READ COMMITTED it fails on both versions.
 - **`beforeWrite`**, given a chat, is one statement, the first of each
   write's transaction: `select id from everchat_chat where id = ? and
   tenant = ? for update`, the lock of the chat's row by its id and its
@@ -464,9 +478,11 @@ driver's `SqlError`, passed on.
 
 - **The binary log.** The store's session runs at READ COMMITTED ("The
   store's client"), under which InnoDB refuses a write that a binary log
-  by statements would have to hold. So a server whose `@@binlog_format` (a
-  new connection's value, which the check's connection reads first) is
-  STATEMENT is one difference, `StatementBinlog`; ROW and MIXED pass.
+  by statements would have to hold. So a server whose binary log is on
+  (`@@global.log_bin`) and whose `@@global.binlog_format` (a new
+  connection's value; the check reads both first) is STATEMENT is one
+  difference, `StatementBinlog`; ROW and MIXED pass, and so does any format
+  with the binary log off.
 - **The texts.** The caller gives the text of each table's file by the
   table's name; the module reads no file and imports none. A name of
   `TABLES` with no text, and a text of a name that is not in `TABLES`, are

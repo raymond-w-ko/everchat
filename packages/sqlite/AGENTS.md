@@ -148,7 +148,11 @@ MariaDB (lead, ec-dwjz, R2; the full list is at the head of `sql.ts`):
   cast to a whole number.
 - What the two databases say in their own ways is a member of the
   `Dialect`, and only there: `forUpdate`, `pickOf`, `putView`, `version`,
-  `ownerLive` and `beforeWrite`.
+  `ownerLive`, `snapshotBegin` and `beforeWrite`.
+- A snapshot (`Reading.snapshot`) is one transaction whose reads see one
+  state. SQLite's begins with the driver's `BEGIN`; the dialect's
+  `snapshotBegin`, where it has one, begins it instead (MariaDB's sets
+  REPEATABLE READ for that transaction).
 - Each write of the store is one flat transaction of its own (`writer`;
   "The flat writes", below). With a `beforeWrite`, every write runs it as
   the first statement of that transaction, and writes nothing when it

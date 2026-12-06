@@ -307,9 +307,10 @@ const templateOf = async (server: string, templates: string, tmp: string): Promi
 }
 
 // Starts a server of `server` (a Nix output path of MariaDB's server) in a
-// new directory under `under`. It fails, and starts nothing, for a socket's
+// new directory under `under`, with the options `extra` of `mariadbd` after
+// the helper's own (a case's `--log-bin`). It fails, and starts nothing, for a socket's
 // path over SOCKET_MAX bytes, and for a path that holds no `mariadbd`.
-export const start = async (server: string, under: string): Promise<Server> => {
+export const start = async (server: string, under: string, extra: ReadonlyArray<string> = []): Promise<Server> => {
   const planned = socketOf(under)
   if (Buffer.byteLength(planned) > SOCKET_MAX) {
     throw new Error(`The socket's path ${planned} is ${Buffer.byteLength(planned)} bytes, over the ${SOCKET_MAX} that a socket's path may have: give a shorter directory than ${under}.`)
@@ -334,7 +335,7 @@ export const start = async (server: string, under: string): Promise<Server> => {
   const log = path.join(dir, "error.log")
   const child = Bun.spawn(guarded([
     bin("mariadbd"), "--no-defaults", `--basedir=${server}`, `--datadir=${data}`, `--socket=${socket}`,
-    "--skip-networking", `--pid-file=${path.join(dir, "mariadbd.pid")}`, `--log-error=${log}`, `--tmpdir=${tmp}`, ...STORAGE
+    "--skip-networking", `--pid-file=${path.join(dir, "mariadbd.pid")}`, `--log-error=${log}`, `--tmpdir=${tmp}`, ...STORAGE, ...extra
   ]), { stdin: "ignore", stdout: "ignore", stderr: "ignore" })
   const client = (sql: string) => run([bin("mariadb"), "--no-defaults", "--user=root", `--socket=${socket}`, "--batch", "--skip-column-names", `--execute=${sql}`])
   let stopped: Promise<void> | null = null

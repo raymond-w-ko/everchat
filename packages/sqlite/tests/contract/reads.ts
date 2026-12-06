@@ -14,7 +14,7 @@ import { expect, test } from "bun:test"
 import { Effect, Option } from "effect"
 import { TestClock } from "effect/testing"
 import { Reads, type Reading, Store, type Turn, type Wake, type WakeOf } from "@everchat/core/store"
-import { type Harness, PICK } from "./harness.ts"
+import { change, type Harness, PICK } from "./harness.ts"
 import {
   CEILING_WHY,
   calls,
@@ -62,7 +62,33 @@ export const readsCases = (h: Harness) => {
     expect(await launches(file)).toEqual([{ id: 1, pid: process.pid, ended: 1, why: "exit" }])
   })
 
-  test.skipIf(!h.has.version)("a snapshot is one state of the database: a write of the launch shows only after it", async () => {
+  test("a snapshot is one state of the database: a message and its event that the launch commits between the snapshot's reads show in none of them (its seq, its count and its messages agree), and in the next snapshot", async () => {
+    const file = h.newFile()
+    const said = (text: string) => change({ messages: [{ kind: "user", text }], event: { _tag: "accepted", turn: null } })
+    await h.withStore(file, Effect.gen(function*() {
+      const store = yield* Store
+      yield* store.commit(said("one"))
+      const seen = yield* Effect.promise(() => h.withReads(file, Effect.gen(function*() {
+        const reads = yield* Reads
+        // The snapshot's reads, as the host's cut of a snapshot makes them,
+        // with `between` after the first.
+        const read = (between: Effect.Effect<unknown>) =>
+          reads.snapshot(Effect.gen(function*() {
+            const seq = (yield* reads.chat).seq
+            yield* between
+            const count = yield* reads.count
+            const texts = (yield* reads.messages(0, 9)).map((message) => message.text)
+            return { seq, count, texts }
+          }))
+        // The launch commits while the snapshot is open: the reader does not block it.
+        const inside = yield* read(Effect.promise(() => Effect.runPromise(store.commit(said("two")))))
+        return { inside, next: yield* read(Effect.void) }
+      })))
+      expect(seen).toEqual({ inside: { seq: 1, count: 1, texts: ["one"] }, next: { seq: 2, count: 2, texts: ["one", "two"] } })
+    }))
+  })
+
+  test.skipIf(!h.has.version)("the version changes with a write of another connection, and only then", async () => {
     const file = h.newFile()
     await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
@@ -71,17 +97,9 @@ export const readsCases = (h: Harness) => {
         const reads = yield* Reads
         const first = yield* reads.version
         const still = yield* reads.version
-        const inside = yield* reads.snapshot(Effect.gen(function*() {
-          const before = yield* reads.count
-          // The launch writes while the snapshot is open: the reader does not block it.
-          yield* Effect.promise(() => Effect.runPromise(store.append([{ kind: "user", text: "two" }])))
-          return [before, yield* reads.count, (yield* reads.messages(0, 9)).length]
-        }))
-        return { first, still, inside, after: yield* reads.count, later: yield* reads.version }
+        yield* Effect.promise(() => Effect.runPromise(store.append([{ kind: "user", text: "two" }])))
+        return { first, still, later: yield* reads.version }
       })))
-      expect(seen.inside).toEqual([1, 1, 1])
-      expect(seen.after).toBe(2)
-      // The version changes with a write of another connection, and only then.
       expect(seen.still).toBe(seen.first)
       expect(seen.later).not.toBe(seen.first)
     }))

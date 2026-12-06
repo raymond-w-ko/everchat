@@ -34,6 +34,14 @@
 //   no probe of a pid or a host. Only the lease (a later batch) makes this
 //   true for two processes on one chat; until then a second process takes
 //   the chat from the first.
+// - `snapshotBegin`: `set transaction isolation level repeatable read;
+//   start transaction read only`, two statements in one text. The session
+//   reads at READ COMMITTED (`./session`), where each statement of a
+//   snapshot would see what committed before it: the host's snapshot of a
+//   chat (its `seq`, its count, its messages) would then hold a message
+//   that the next event gives again. `set transaction` without `session`
+//   holds for the next transaction alone, so the writes stay at READ
+//   COMMITTED; the snapshot's state is that of its first read.
 // - `beforeWrite`: with a chat, one statement, the first of each write's
 //   transaction, which locks the chat's row by its id and its tenant
 //   (` for update`); with no such row it fails with a `StoreError`, and the
@@ -112,6 +120,7 @@ export const MARIADB: Dialect = {
     ),
   // No probe: the lease, a later batch, decides who holds a chat.
   ownerLive: () => Effect.succeed(false),
+  snapshotBegin: "set transaction isolation level repeatable read; start transaction read only",
   beforeWrite: (sql, bound) =>
     bound === null
       ? Effect.void

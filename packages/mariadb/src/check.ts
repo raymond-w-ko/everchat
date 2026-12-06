@@ -11,9 +11,11 @@
 //   the caller (R24): this module reads no file and imports none.
 // - The binary log's format: the store's session runs at READ COMMITTED
 //   (`./session`), under which InnoDB refuses a write that a binary log by
-//   statements would have to hold. So a server whose `@@binlog_format` (the
-//   value that a new connection of the pool gets) is STATEMENT is one
-//   difference, `StatementBinlog`, read first; ROW and MIXED pass.
+//   statements would have to hold. So a server whose binary log is on
+//   (`@@global.log_bin`) and whose `@@global.binlog_format` (the value that
+//   a new connection of the pool gets) is STATEMENT is one difference,
+//   `StatementBinlog`, read first; ROW and MIXED pass, and so does any
+//   format with the binary log off.
 // - What it reads, and only reads (N2): first the kinds of the schema's
 //   objects (`show full tables`, whose names it keeps when they start with
 //   `everchat_`: the prefix is compared here, since `_` is a wildcard of
@@ -387,8 +389,8 @@ const read = (connection: SqlConnection.Connection, texts: Readonly<Record<strin
   Effect.gen(function*() {
     const listed = new Set<string>(TABLES)
     const found: Array<Difference> = []
-    const format = yield* connection.executeValuesUnprepared("select @@binlog_format", [])
-    if (stringOf(format[0]?.[0]).toUpperCase() === "STATEMENT") found.push({ _tag: "StatementBinlog" })
+    const [binlog] = yield* connection.executeValuesUnprepared("select @@global.log_bin, @@global.binlog_format", [])
+    if (textOf(binlog?.[0]) === "1" && textOf(binlog?.[1]).toUpperCase() === "STATEMENT") found.push({ _tag: "StatementBinlog" })
     // Q1: the kinds of the schema's objects first, read once for Q1 and N5.
     const all = yield* connection.executeValuesUnprepared("show full tables", [])
     const kinds = new Map(all.map(([name, type]) => [stringOf(name), type]))

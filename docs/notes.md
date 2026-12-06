@@ -45,9 +45,11 @@ gives the fact, what to do, and the file or command that shows it.
    (`packages/mariadb/src/session.ts`, `SESSION`), under which both reads
    see the committed row. A test's own connection as root (`query` of
    `packages/mariadb/tests/server.ts`) keeps the server's default, so a
-   probe there does not show the store's behavior. READ COMMITTED needs
-   `binlog_format` ROW or MIXED: the start's check refuses STATEMENT
-   (`packages/mariadb/src/check.ts`). To see it:
+   probe there does not show the store's behavior. A snapshot of the
+   reads (`Reading.snapshot`) sets REPEATABLE READ for its one
+   transaction (`snapshotBegin`, `packages/mariadb/src/mariadb.ts`). With
+   the binary log on, READ COMMITTED needs `binlog_format` ROW or MIXED:
+   the start's check refuses STATEMENT (`packages/mariadb/src/check.ts`). To see it:
    `packages/mariadb/src/session.test.ts`, the case "READ COMMITTED".
 8. In `effect`'s `withTransaction`, a failed `ROLLBACK` becomes a defect
    (`Effect.orDie`, `node_modules/effect/src/sql/SqlClient.ts`,

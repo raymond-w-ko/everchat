@@ -418,6 +418,12 @@ const chatOf = (sql: SqlClient.SqlClient, tenant: string, chat: string) =>
 // - `ownerLive`: whether the owner of a launch that is not ended (`open`,
 //   of the chat that a launch takes) still has the chat; then the launch
 //   is refused (`LaunchLive`), else that launch is closed as a crash.
+// - `snapshotBegin`: the text that begins the transaction of a snapshot
+//   (`Reading.snapshot`), one state of the database for all its reads;
+//   none: the driver's `BEGIN` (SQLite's, whose deferred transaction reads
+//   one state). MariaDB's session reads at READ COMMITTED, where each
+//   statement sees what committed before it, so its snapshot sets
+//   REPEATABLE READ for that one transaction.
 // - `beforeWrite`: run as the first statement of the transaction of each
 //   write, given the store's tenant and chat (`writer`); none: a write runs
 //   as it is, in its own transaction or in none. With no chat yet (lead,
@@ -432,6 +438,7 @@ export interface Dialect {
   readonly putView: (sql: SqlClient.SqlClient, row: ViewWrite) => Effect.Effect<void, SqlError.SqlError>
   readonly version: (sql: SqlClient.SqlClient) => Effect.Effect<number, SqlError.SqlError | StoreError>
   readonly ownerLive: (open: { readonly pid: number; readonly host: string }, input: LaunchInput) => Effect.Effect<boolean>
+  readonly snapshotBegin?: string | undefined
   readonly beforeWrite?: ((sql: SqlClient.SqlClient, bound: Bound | null) => Effect.Effect<void, SqlError.SqlError | StoreError>) | undefined
 }
 
@@ -920,9 +927,12 @@ export const reading = (sql: SqlClient.SqlClient, dialect: Dialect, { chat: id, 
 
   const version = dialect.version(sql).pipe(failed("version"), Effect.withSpan("Store.version"))
 
+  // One transaction, begun by the dialect's `snapshotBegin` where it has
+  // one: its reads see one state.
+  const begin = dialect.snapshotBegin
   const snapshot = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | StoreError, R> =>
     Effect.mapError(
-      sql.withTransaction(effect),
+      begin === undefined ? sql.withTransaction(effect) : Effect.provideService(sql.withTransaction(effect), SqlClient.BeginTransaction, begin),
       (error): E | StoreError => (SqlError.isSqlError(error) ? new StoreError({ op: "snapshot", cause: error }) : error)
     )
 

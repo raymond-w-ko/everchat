@@ -8,7 +8,8 @@
 // test-mariadb`), each case on a schema of its own from `make`: the schema
 // as made has none, also with rows; a user with `SELECT` alone gets the
 // same answer, and a table on which it has no right is one that is missing;
-// a connection whose binary log is by statements is one difference, first;
+// a server whose binary log is on and by statements is one difference,
+// first, and one whose binary log is off is none;
 // each change made as root gives the one difference that names it; the rows
 // of `everchat_kind`, also with its id or name of another type, and 257 of
 // them; five changes give one error with the five in their
@@ -393,11 +394,11 @@ const versionOf = (server: string) => /-mariadb-server-([0-9.]+)$/.exec(server)?
 // A server of `server`, started under a new directory of the case's
 // temporary root, with the schema `acme_dev` made from the files, for
 // `body`; stopped in a `finally`.
-const onSchema = async (server: string, body: (one: Server) => Promise<void>) => {
-  const one = await start(server, fs.mkdtempSync(path.join(os.tmpdir(), "db-")))
+const onSchema = async <A>(server: string, body: (one: Server) => Promise<A>, extra: ReadonlyArray<string> = []): Promise<A> => {
+  const one = await start(server, fs.mkdtempSync(path.join(os.tmpdir(), "db-")), extra)
   try {
     await make(one, "acme_dev")
-    await body(one)
+    return await body(one)
   } finally {
     await one.stop()
   }
@@ -658,37 +659,37 @@ for (const server of PATHS) {
       })
     }, SLOW)
 
-    test("a connection whose binlog_format is STATEMENT gives the one difference StatementBinlog, first, before a table's, and its line of the message; ROW and MIXED give none", async () => {
-      await onSchema(server, async (one) => {
-        // A pool of one connection: the check's is the case's.
-        const single = MysqlClient.layer({ username: "root", database: "acme_dev", maxConnections: 1, poolConfig: { socketPath: one.socket } })
-        const under = (format: string) =>
-          Effect.gen(function*() {
-            const sql = yield* SqlClient.SqlClient
-            yield* sql.unsafe(`set session binlog_format = '${format}'`)
-            return yield* check(FILES).pipe(
-              Effect.as({ differences: [] as ReadonlyArray<ReadonlyArray<unknown>>, message: "" }),
-              Effect.catchTag("WrongSchema", (error) => Effect.succeed({ differences: error.differences.map(brief), message: error.message }))
-            )
-          })
-        const seen = await Effect.runPromise(
-          Effect.gen(function*() {
-            const row = yield* under("ROW")
-            const mixed = yield* under("MIXED")
-            const statement = yield* under("STATEMENT")
-            yield* Effect.promise(() => one.query("use acme_dev; alter table everchat_turn add column `extra` int"))
-            const both = yield* under("STATEMENT")
-            return { row, mixed, statement, both: both.differences }
-          }).pipe(Effect.provide(single))
-        )
-        expect(seen.row).toEqual({ differences: [], message: "" })
-        expect(seen.mixed).toEqual({ differences: [], message: "" })
-        expect(seen.statement).toEqual({
+    test("with the binary log on, a global binlog_format of STATEMENT gives the one difference StatementBinlog, first, before a table's, and its line of the message; ROW and MIXED give none; with the binary log off, STATEMENT gives none", async () => {
+      // The check's differences under each global format, on a server
+      // started with `extra`; then with a column added as well.
+      const formats = (extra: ReadonlyArray<string>) =>
+        onSchema(server, async (one) => {
+          const under = async (format: string) => {
+            await one.query(`set global binlog_format = '${format}'`)
+            const got = await settled(root(one))
+            return { differences: (got.differences ?? []).map(brief), message: got.message ?? "", failed: got.failed }
+          }
+          const logBin = (await one.query("select @@global.log_bin")).trim()
+          const row = await under("ROW")
+          const mixed = await under("MIXED")
+          const statement = await under("STATEMENT")
+          await one.query("use acme_dev; alter table everchat_turn add column `extra` int")
+          const both = (await under("STATEMENT")).differences
+          return { logBin, row, mixed, statement, both }
+        }, extra)
+      const none = { differences: [], message: "", failed: undefined }
+      expect(await formats(["--log-bin"])).toEqual({
+        logBin: "1",
+        row: none,
+        mixed: none,
+        statement: {
           differences: [["StatementBinlog"]],
-          message: "the server's binlog_format is STATEMENT: the store runs at READ COMMITTED, which needs ROW or MIXED"
-        })
-        expect(seen.both).toEqual([["StatementBinlog"], ["everchat_turn", "more", "column", "extra"]])
+          message: "the server's binlog_format is STATEMENT: the store runs at READ COMMITTED, which needs ROW or MIXED",
+          failed: undefined
+        },
+        both: [["StatementBinlog"], ["everchat_turn", "more", "column", "extra"]]
       })
+      expect(await formats([])).toEqual({ logBin: "0", row: none, mixed: none, statement: none, both: [["everchat_turn", "more", "column", "extra"]] })
     }, SLOW)
 
     test("the caller's texts: with one table's text left out, and with a text of one name more, each is the difference that names it", async () => {
