@@ -889,6 +889,50 @@ test("the seed names each id and name of KINDS, once", () => {
   expect(rows).toEqual(Object.entries(KINDS).map(([name, id]) => [id, name]))
 })
 
+// A stand-in of a server whose client fails at the line `line` of the text
+// that it is given (in the client's words), and keeps that text.
+const failingAt = (line: number | null) => {
+  const sent: Array<string> = []
+  const server = {
+    query: async (sql: string) => {
+      sent.push(sql)
+      throw new Error(`The statement failed on /stand-in: ERROR 1005 (HY000)${line === null ? "" : ` at line ${line}`}: Can't create table`)
+    }
+  } as unknown as Server
+  return { server, sent }
+}
+
+test("make sends the whole schema in one run of the client, and names what failed by the line that the client names: the file of the table there, the seed, or the schema's making", async () => {
+  // The text of one run, and where each table's `CREATE TABLE` and the seed begin in it.
+  const probe = failingAt(null)
+  await expect(make(probe.server, "acme_dev")).rejects.toThrow("The schema's making failed in the schema acme_dev: ")
+  expect(probe.sent.length).toBe(1)
+  const lines = probe.sent[0]!.split("\n")
+  expect(lines.slice(0, 3)).toEqual([
+    "create database `acme_dev` default character set utf8mb4 collate utf8mb4_nopad_bin;",
+    "use `acme_dev`;",
+    "set foreign_key_checks = 1;"
+  ])
+  const creates = lines.flatMap((text, k) => {
+    const m = /^CREATE TABLE `(\w+)`/.exec(text)
+    return m === null ? [] : [[k + 1, m[1]!] as const]
+  })
+  expect(creates.map(([, name]) => name)).toEqual([...TABLES])
+  const seedAt = lines.indexOf(seed().split("\n")[0]!, creates.at(-1)![0]) + 1
+  expect(seedAt).toBeGreaterThan(creates.at(-1)![0])
+  const said = async (line: number) => {
+    const one = failingAt(line)
+    return make(one.server, "acme_dev").then(() => "no error", (cause: Error) => cause.message.slice(0, cause.message.indexOf(": ")))
+  }
+  expect(await said(1)).toBe("The schema's making failed in the schema acme_dev")
+  for (const [at, name] of creates) {
+    // The first line of the table's file, and its second.
+    expect([await said(at), await said(at + 1)]).toEqual([`The file of ${name} failed in the schema acme_dev`, `The file of ${name} failed in the schema acme_dev`])
+  }
+  expect(await said(seedAt)).toBe("The seed failed in the schema acme_dev")
+  expect(await said(lines.length)).toBe("The seed failed in the schema acme_dev")
+})
+
 // The cases on a server, in the form of `./client.test.ts`: the variable not
 // there (they skip), there with no path in it (a case fails: nothing skips
 // in silence), or the paths that it names (they run).
@@ -949,6 +993,13 @@ for (const server of PATHS) {
         // The helper's texts, which `make` ran: each file less its ";\n".
         const given = texts()
         expect(shown).toEqual(Object.fromEntries(TABLES.map((table) => [table, given[table].slice(0, -2)])))
+      })
+    }, SLOW)
+
+    test("make of a schema's name that is there fails as the schema's making, and names the schema and the server's error", async () => {
+      await onServer(server, async (one) => {
+        await make(one, "acme_dev")
+        await expect(make(one, "acme_dev")).rejects.toThrow(/^The schema's making failed in the schema acme_dev: .*ERROR 1007 .* at line 1: .*acme_dev/s)
       })
     }, SLOW)
 

@@ -124,9 +124,11 @@ The rest:
 
 ## Checks
 
-- Full check: `just full`, about 500 s (the whole run at the landing of
-  `48bcf8b`: 2,037 tests in 432.37 s, then 60 tests in 62.23 s, with the
-  fleet at work; at a load over 40 the unit tier took 837 s at `2b6fb45`).
+- Full check: `just full`, about 480 s (the whole run at the MariaDB
+  tier's speed-up, at a load of about 2: 2,356 tests in 337.45 s, then 65
+  tests in 32.70 s, then 895 tests on MariaDB in 104.72 s, where that tier
+  took 396 s before; at a load over 40 the unit tier took 837 s at
+  `2b6fb45`).
 - Full check of one file: `just alone`, with the file's path from the root
   as its one argument (`just alone packages/server/src/reads.test.ts`). It
   runs the tests of that file as `just full` runs them, with no check of

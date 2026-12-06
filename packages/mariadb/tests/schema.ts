@@ -13,7 +13,9 @@
 // - `make(server, name)`: makes the schema `name` on a server of `./server.ts`
 //   (as its root, by its `query`), runs each table's file in the order of
 //   `TABLES` with the server's check of references on
-//   (`foreign_key_checks = 1`), then the seed. A schema's name in a test is
+//   (`foreign_key_checks = 1`), then the seed: all in one run of the
+//   client, which stops at the first statement that fails; the line that
+//   the client names tells the table. A schema's name in a test is
 //   a stand-in (`acme_dev`, `acme_qa`) or a random name of the test.
 
 import fs from "node:fs"
@@ -41,14 +43,22 @@ const NAME = /^[a-z][a-z0-9_]{0,63}$/
 // table's name; what it made before stays (a test's server is its own).
 export const make = async (server: Server, name: string): Promise<void> => {
   if (!NAME.test(name)) throw new Error(`${JSON.stringify(name)} is no schema's name for a test: a lowercase letter, then lowercase letters, digits or _, 64 at most.`)
-  await server.query(`create database \`${name}\` default character set utf8mb4 collate utf8mb4_nopad_bin`)
   const files = texts()
+  // The text, and the first line of each table's file in it.
+  const lines: Array<readonly [number, string]> = []
+  let text = `create database \`${name}\` default character set utf8mb4 collate utf8mb4_nopad_bin;\nuse \`${name}\`;\nset foreign_key_checks = 1;\n`
   for (const table of TABLES) {
-    try {
-      await server.query(`use \`${name}\`; set foreign_key_checks = 1; ${files[table]}`)
-    } catch (cause) {
-      throw new Error(`The file of ${table} failed in the schema ${name}: ${cause instanceof Error ? cause.message : String(cause)}`)
-    }
+    lines.push([text.split("\n").length, table])
+    text += files[table].trimEnd() + "\n"
   }
-  await server.query(`use \`${name}\`; ${seed()}`)
+  lines.push([text.split("\n").length, "the seed"])
+  text += seed()
+  try {
+    await server.query(text)
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause)
+    const line = Number(/ at line (\d+)/.exec(message)?.[1] ?? 0)
+    const where = lines.findLast(([first]) => first <= line)?.[1]
+    throw new Error(`${where === undefined ? "The schema's making" : where === "the seed" ? "The seed" : `The file of ${where}`} failed in the schema ${name}: ${message}`)
+  }
 }

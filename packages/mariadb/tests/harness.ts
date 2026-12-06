@@ -51,8 +51,8 @@
 // SQLite gives a sum, where the driver's default is a text: a sum of a
 // query is compared as a number.
 //
-// The server: the harness sets `STORAGE` on it at `open`, before its first
-// schema.
+// The server: started by `./server.ts`, with its `STORAGE` (where and when
+// InnoDB writes to its files); the harness sets nothing of its own on it.
 //
 // Two versions, one harness: the suites keep their harness in a module's
 // variable, so a test file gives them one object for every server. `open`
@@ -73,21 +73,6 @@ import { SESSION, session } from "../src/session.ts"
 import { TABLES } from "../src/tables.ts"
 import { seed, texts } from "./schema.ts"
 import type { Server } from "./server.ts"
-
-// What the harness sets on its private server, once, after its start and
-// before its first schema: dynamic global variables that change only where
-// and when the server writes to the disk, never what a statement answers or
-// refuses (no `sql_mode`, isolation, lock's wait, character set, collation
-// or check of keys). Each gained a measured time on both versions (the
-// package's `AGENTS.md`, "The contract on MariaDB"): the tables' data in the
-// system tablespace, so a `create table` makes no `.ibd` file (each table
-// still writes its `.frm`, and each schema its `db.opt`); and the log
-// neither written nor flushed at a commit, but written and flushed about
-// once a second. `sync_frm = 0` was tried too, and gained nothing.
-export const STORAGE = [
-  "set global innodb_file_per_table = 0",
-  "set global innodb_flush_log_at_trx_commit = 0"
-] as const
 
 // The tenant of a place's first launch, as the local file's is made once.
 export const TENANT = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c"
@@ -276,7 +261,6 @@ export const mariadbHarness = () => {
         })
         const conn = yield* driver.reserve
         yield* conn.executeUnprepared(SESSION, [], undefined)
-        for (const one of STORAGE) yield* conn.executeUnprepared(one, [], undefined)
         return conn
       }).pipe(
         Scope.provide(scope),

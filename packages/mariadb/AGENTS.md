@@ -55,7 +55,9 @@ itself is `schema/mariadb/` at the root ("The schema's files"). The root
   each table's file by its name; `seed()`, the seed's text; and
   `make(server, name)`, which makes the schema `name` on a server of
   `tests/server.ts` (as its root), runs each table's file in the order of
-  `TABLES` with `foreign_key_checks = 1`, then the seed.
+  `TABLES` with `foreign_key_checks = 1`, then the seed, all in one run of
+  the client; a failure names the table's file, or the seed, by the line
+  that the client names.
 - `packages/mariadb/tests/harness.ts` (no entry): `mariadbHarness()`, the
   `Harness` of the store's contract on MariaDB, with `open(server)` and
   `close()` of the server that its new places are on ("The contract on
@@ -151,8 +153,38 @@ test, from a server's Nix output path (`start(server, under)`):
 - as a server whose root has no password and reaches only the socket.
 
 It gives the socket's path, the version, `query`, which runs SQL as root
-with the server's own client, and `stop`. `serverPaths` reads the servers'
+with the server's own client, and `stop`, which also removes the server's
+data directory (its log and `tmp` stay). `serverPaths` reads the servers'
 paths from `EVERCHAT_MARIADB`, separated by spaces.
+
+The install and the server take `STORAGE`: options that change only when
+and how InnoDB writes to its files, never what a statement answers or
+refuses (no `sql_mode`, isolation, lock's wait, character set, collation
+or check of keys). The log is written and flushed about once a second,
+not at each commit; there is no doublewrite buffer; the tables are in the
+system tablespace (a `create table` makes no `.ibd` file); a table's
+`.frm` is not synced; the log is 4 MiB; InnoDB syncs no file
+(`flush_method=nosync`). Two of them have `loose-`, since 11.8 calls them
+deprecated: a later version that drops them starts with a warning. A
+crash of a test's server can lose its last second of commits, or tear a
+page: no test restarts a server on its data, and the stop removes it.
+
+With `EVERCHAT_MARIADB_TEMPLATES` set (a directory that the recipe makes
+for one run), the install runs once for each server path, into that
+directory, and each start copies that data directory in place of an
+install of its own. The copy is made in a new directory and renamed when
+whole, so a start never copies a half-made one; two processes that make it
+at one time end with one. Unset, each start installs. The cases of
+`tests/server.test.ts` prove the install itself, so that file unsets it,
+but for its cases of the copy.
+
+`just test-mariadb` (and `just alone` for a file of the package) runs with
+`TMPDIR` in a new directory on `/dev/shm`, a file system in memory, when
+the machine has it writable, else in `$TMPDIR` (or `/tmp`); it removes that
+directory at its end. The templates are in it. Its pages count against the
+memory cap of a test run, which is why the stop removes the data. Two test
+files run at one time (`bun test --parallel=2`), each isolated, so two
+servers at most.
 
 A test of the package that needs a server imports the helper from
 `../tests/server.ts`, runs its cases for each path of `EVERCHAT_MARIADB`,
@@ -516,24 +548,14 @@ other.
   schema, its calls one after another; each `withStore`, `withChats` and
   `withReads` builds a store's layer (its pool) for the place, closed when
   the call ends.
-- **The server's storage.** Once for each server, after its start and
-  before its first schema, the harness sets dynamic global variables that
-  change only where and when the server writes to the disk, never what a
-  statement answers or refuses (no `sql_mode`, isolation, lock's wait,
-  character set, collation or check of keys): `STORAGE` of
-  `tests/harness.ts`. Each gained a measured time on both versions (two
-  rounds at a load average of about 30): `innodb_file_per_table = 0` (the
-  tables in the system tablespace, so a `create table` makes no `.ibd`
-  file of its own; each table still writes its `.frm`, and the schema its
-  `db.opt`: a schema in 306 and 157 ms in place of 513 and 277 ms on 10.11, a copy in
-  312 and 204 ms in place of 744 and 255 ms; 11.8 alike), and
-  `innodb_flush_log_at_trx_commit = 0` (the log flushed about once a
-  second, not at each commit: an append of the store in 1.2 to 2.5 ms in
-  place of 3.2 to 4.2 ms, on both). `sync_frm = 0` gained nothing, and is
-  not set. With both, `src/store.test.ts` took 85 s on 10.11 and 68 s on
-  11.8 (the suites' comparison of a wake-up's states, which makes a schema
-  for each of its 100 seeds, 63 s and 52 s), and `src/tenant.test.ts` 64 s
-  and 67 s.
+- **The server's storage.** The harness sets nothing on its server: the
+  start gives it `STORAGE` ("The servers of the checks"). Two of those
+  options were first measured as the harness's `set global`, on both
+  versions (two rounds at a load average of about 30):
+  `innodb_file_per_table = 0` (a schema in 306 and 157 ms in place of 513
+  and 277 ms on 10.11, a copy in 312 and 204 ms in place of 744 and 255 ms;
+  11.8 alike), and `innodb_flush_log_at_trx_commit = 0` (an append of the
+  store in 1.2 to 2.5 ms in place of 3.2 to 4.2 ms, on both).
 - **Two versions, one harness.** The suites keep their harness in a
   module's variable (`store1.ts`'s helpers read the one that `storeCases1`
   set; `tenant.ts` keeps its databases in `alone` and `both`), so a test

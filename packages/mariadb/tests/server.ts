@@ -42,12 +42,26 @@
 // on to its bootstrap server (it passes each option that it does not know),
 // with `TMPDIR` in its environment.
 //
+// The install and the server take `STORAGE` too: options that change only
+// when and how the server writes to its disk, never what a statement
+// answers or refuses (see there).
+//
+// With `EVERCHAT_MARIADB_TEMPLATES` set (`TEMPLATES`, a directory that the
+// recipe makes for one run of the tier and removes after it), the install
+// runs once for each server path: its data directory is kept there, and
+// each start copies it in place of an install of its own (`templateOf`).
+// It is made in a new directory of its own and then renamed to its name,
+// so a start never copies one that is not whole, and two processes that
+// make it at once both end with the same one. Unset, each start installs.
+//
 // It gives the socket's path, the version, `query`, which runs SQL as the
 // server's root with the server's own client (`<path>/bin/mariadb`), and
-// `stop`: SIGTERM, then a wait until the process is gone; a second stop is
-// no error. The root has no password and reaches only the socket. Each run
-// of the client, the answers that `start` waits for and each `query`, has
-// the server's line (`guarded`): no client outlives its caller either.
+// `stop`: SIGTERM, then a wait until the process is gone, then the removal
+// of the data directory (its socket, logs and `tmp` stay, under the
+// caller's directory); a second stop is no error. The root has no password
+// and reaches only the socket. Each run of the client, the answers that
+// `start` waits for and each `query`, has the server's line (`guarded`): no
+// client outlives its caller either.
 //
 // The processes that the helper starts, and no other (lead, ec-58rjh9,
 // B16): the watcher, with the installer under it (`install`); the server's
@@ -59,6 +73,31 @@ import path from "node:path"
 
 // The variable that gives the servers' paths.
 export const VARIABLE = "EVERCHAT_MARIADB"
+
+// The variable that names the directory of the run's installed data
+// directories (see the head).
+export const TEMPLATES = "EVERCHAT_MARIADB_TEMPLATES"
+
+// What the install and the server are given, besides their places: options
+// of where and when InnoDB writes to its files, which change no answer of a
+// statement (no `sql_mode`, isolation, lock's wait, check of keys or
+// character set), only what a crash of the server would lose, and a test's
+// server holds only that test's data. The log written and flushed about
+// once a second, not at each commit; no doublewrite buffer (it guards
+// pages torn by a crash); the tables in the system tablespace, so a
+// `create table` makes no file of its own; no sync of a table's `.frm`; a
+// log of 4 MiB in place of 96 MiB, so an install writes and a data
+// directory holds less (InnoDB writes a checkpoint sooner, which changes
+// no answer). `loose-` for the two that 11.8 calls deprecated: a later
+// version that drops them starts with a warning, not a refusal.
+export const STORAGE = [
+  "--innodb-flush-log-at-trx-commit=0",
+  "--innodb-doublewrite=0",
+  "--loose-innodb-file-per-table=0",
+  "--sync-frm=0",
+  "--innodb-log-file-size=4M",
+  "--loose-innodb-flush-method=nosync"
+] as const
 
 // The longest socket path, in bytes.
 export const SOCKET_MAX = 107
@@ -94,7 +133,8 @@ export interface Server {
   // Runs `sql` as root, and gives what the client prints: tab-separated
   // rows with no column names. It fails with the client's error.
   readonly query: (sql: string) => Promise<string>
-  // SIGTERM, then the wait until the process is gone. Again: nothing.
+  // SIGTERM, then the wait until the process is gone, then the removal of
+  // `dir`'s `data`. Again: nothing.
   readonly stop: () => Promise<void>
 }
 
@@ -224,6 +264,44 @@ const install = async (command: ReadonlyArray<string>, dir: string, tmp: string)
   return { code: code ?? null, out: read(out), err: read(err) }
 }
 
+// Installs a data directory of `server` with `STORAGE` at `data`, by
+// `install`, with its output in `dir`; it fails with the installer's code
+// and text.
+const installData = async (server: string, data: string, dir: string, tmp: string): Promise<void> => {
+  const installed = await install([
+    "setpriv", "--pdeathsig", "KILL", "--",
+    path.join(server, "bin", "mariadb-install-db"), "--no-defaults", `--basedir=${server}`, `--datadir=${data}`,
+    "--auth-root-authentication-method=normal", "--skip-test-db", `--tmpdir=${tmp}`, ...STORAGE
+  ], dir, tmp)
+  if (installed.code !== 0) {
+    throw new Error(`mariadb-install-db of ${server} failed with code ${installed.code}:\n${(installed.err || installed.out).trimEnd()}`)
+  }
+}
+
+// The data directory of a new install of `server` with `STORAGE`, under
+// `templates`: installed once (by `installData`, as a start installs), in a
+// new directory renamed to its name when whole. A rename that finds the name
+// taken (another process made it meanwhile) drops its own.
+const templateOf = async (server: string, templates: string, tmp: string): Promise<string> => {
+  const name = path.join(templates, Bun.hash(JSON.stringify([server, STORAGE])).toString(16))
+  const data = path.join(name, "data")
+  if (fs.existsSync(data)) return data
+  fs.mkdirSync(templates, { recursive: true })
+  const making = fs.mkdtempSync(name + ".making-")
+  try {
+    await installData(server, path.join(making, "data"), making, tmp)
+  } catch (cause) {
+    fs.rmSync(making, { recursive: true, force: true })
+    throw cause
+  }
+  try {
+    fs.renameSync(making, name)
+  } catch {
+    fs.rmSync(making, { recursive: true, force: true })
+  }
+  return data
+}
+
 // Starts a server of `server` (a Nix output path of MariaDB's server) in a
 // new directory under `under`. It fails, and starts nothing, for a socket's
 // path over SOCKET_MAX bytes, and for a path that holds no `mariadbd`.
@@ -243,18 +321,16 @@ export const start = async (server: string, under: string): Promise<Server> => {
   const socket = path.join(dir, SOCKET)
   const tmp = path.join(dir, "tmp")
   fs.mkdirSync(tmp)
-  const installed = await install([
-    "setpriv", "--pdeathsig", "KILL", "--",
-    bin("mariadb-install-db"), "--no-defaults", `--basedir=${server}`, `--datadir=${data}`,
-    "--auth-root-authentication-method=normal", "--skip-test-db", `--tmpdir=${tmp}`
-  ], dir, tmp)
-  if (installed.code !== 0) {
-    throw new Error(`mariadb-install-db of ${server} failed with code ${installed.code}:\n${(installed.err || installed.out).trimEnd()}`)
+  const templates = process.env[TEMPLATES]
+  if (templates !== undefined && templates !== "") {
+    fs.cpSync(await templateOf(server, templates, tmp), data, { recursive: true })
+  } else {
+    await installData(server, data, dir, tmp)
   }
   const log = path.join(dir, "error.log")
   const child = Bun.spawn(guarded([
     bin("mariadbd"), "--no-defaults", `--basedir=${server}`, `--datadir=${data}`, `--socket=${socket}`,
-    "--skip-networking", `--pid-file=${path.join(dir, "mariadbd.pid")}`, `--log-error=${log}`, `--tmpdir=${tmp}`
+    "--skip-networking", `--pid-file=${path.join(dir, "mariadbd.pid")}`, `--log-error=${log}`, `--tmpdir=${tmp}`, ...STORAGE
   ]), { stdin: "ignore", stdout: "ignore", stderr: "ignore" })
   const client = (sql: string) => run([bin("mariadb"), "--no-defaults", "--user=root", `--socket=${socket}`, "--batch", "--skip-column-names", `--execute=${sql}`])
   let stopped: Promise<void> | null = null
@@ -267,6 +343,11 @@ export const start = async (server: string, under: string): Promise<Server> => {
       if (!ended) {
         child.kill("SIGKILL")
         await child.exited
+      }
+      // The data goes with its server: a file of many servers (on a memory
+      // file system, under the cap of the run's memory) holds one at a time.
+      fs.rmSync(data, { recursive: true, force: true })
+      if (!ended) {
         throw new Error(`The server ${child.pid} of ${server} did not end in ${WAIT_MAX} ms after SIGTERM: it was killed.`)
       }
     })()
