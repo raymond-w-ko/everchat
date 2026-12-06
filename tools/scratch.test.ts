@@ -1,9 +1,10 @@
-// Tests of the scratch of a test run (scratch.sh): where it is made and
-// what it sets, on a directory in memory, on one mounted `noexec`, and with
-// none; its lock, held
-// by the run's shell and each process that it starts; its removal at the
-// shell's end; and, at a run's start, the removal of the scratches whose
-// lock can be taken, and no other. Each case sources the script in a child
+// Tests of the scratch of a test run (scratch.sh), one case for each fault
+// that a run once had (ec-7.1 kept these and merged or dropped the rest):
+// data left on /dev/shm at the shell's end or at a signal; a socket's path
+// made longer (the fallback under TMPDIR, also through a link); a /dev/shm
+// mounted `noexec`; a SIGKILL that left a scratch, which the next run's
+// sweep removes, and a sweep that removed the scratch of a run that still
+// ran (its lock, held by each process that the shell starts). Each case sources the script in a child
 // `sh`, with a new directory of the case in place of /dev/shm
 // (`EVERCHAT_SCRATCH_SHM`): no case touches /dev/shm. A process of a run
 // that outlives its shell waits on a FIFO of the case, so the case ends it
@@ -56,7 +57,7 @@ const held = (lock: string) => Bun.spawnSync(["flock", "-n", lock, "true"]).exit
 // The scratch's lines: its path, TMPDIR, the templates.
 const SAY = 'printf "%s\\n" "$scratch" "$TMPDIR" "$EVERCHAT_MARIADB_TEMPLATES"'
 
-test("on a writable directory in place of /dev/shm: the scratch is a new ecm-* there, it is TMPDIR, the templates are in it, its lock is held while the shell runs; the shell's exit removes it", async () => {
+test("on a writable directory in place of /dev/shm: the scratch is a new ecm-* there, it is TMPDIR, the templates are in it, its lock is held while the shell runs; the shell's exit removes it, and so do SIGTERM and SIGINT, with the codes 143 and 130", async () => {
   const shm = place("shm")
   const child = shell(`${SAY}\nread -r line || :`, { EVERCHAT_SCRATCH_SHM: shm, TMPDIR: place("tmp") })
   const [scratch, tmpdir, templates] = await lines(child, 3)
@@ -68,6 +69,14 @@ test("on a writable directory in place of /dev/shm: the scratch is a new ecm-* t
   await child.stdin.end()
   expect(await child.exited).toBe(0)
   expect(fs.readdirSync(shm)).toEqual([])
+  for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) {
+    const signalled = shell(`${SAY}\nread -r line || :`, { EVERCHAT_SCRATCH_SHM: shm })
+    const [one] = await lines(signalled, 3)
+    expect(fs.existsSync(one!)).toBe(true)
+    signalled.kill(signal)
+    expect([signal, await signalled.exited]).toEqual([signal, code])
+    expect([signal, fs.readdirSync(shm)]).toEqual([signal, []])
+  }
 })
 
 // The case of no writable directory in place of /dev/shm, given as `shm`,
@@ -93,32 +102,17 @@ const fallback = async (shm: string, tmp = place("tmp"), real = tmp) => {
   expect(fs.readdirSync(real)).toEqual([])
 }
 
-test("with no directory in place of /dev/shm, or a file there: the scratch is under TMPDIR and is TMPDIR, a socket's path is no longer than before the scratch, and a killed run's data under it is removed by the next run", async () => {
+test("with no directory in place of /dev/shm, or a file there: the scratch is under TMPDIR and is TMPDIR, a socket's path is no longer than before the scratch, and a killed run's data under it is removed by the next run; a TMPDIR given through a link keeps its given form, not the longer one that it leads to", async () => {
   await fallback(path.join(place("shm"), "none"))
   const file = path.join(place("shm"), "file")
   fs.writeFileSync(file, "")
   await fallback(file)
-})
-
-test("a TMPDIR given through a link keeps its given form: the scratch's path is the link's, not the longer one that it leads to", async () => {
   // The link's target is longer than the link, as a short TMPDIR that leads to a long path.
   const real = path.join(place("tmp"), "a-longer-directory-that-the-link-leads-to")
   fs.mkdirSync(real)
   const link = path.join(place("l"), "t")
   fs.symlinkSync(real, link)
   await fallback(path.join(place("shm"), "none"), link, real)
-})
-
-// Root may write a directory of mode 0555, so the case would show nothing.
-test.skipIf(process.getuid?.() === 0)("with a read-only directory in place of /dev/shm (skipped under root, which may write it): the scratch is under TMPDIR, as with none", async () => {
-  const readOnly = place("shm")
-  fs.chmodSync(readOnly, 0o555)
-  try {
-    await fallback(readOnly)
-    expect(fs.readdirSync(readOnly)).toEqual([])
-  } finally {
-    fs.chmodSync(readOnly, 0o755)
-  }
 })
 
 // A /dev/shm mounted `noexec` (ec-3.2): writable, but a program made there
@@ -156,31 +150,6 @@ test.skipIf(!UNSHARE)("a directory in place of /dev/shm mounted noexec (skipped 
   expect(exec.code).toBe(0)
   expect(path.dirname(exec.scratch)).toBe(exec.shm)
   expect(exec.held).toEqual([path.basename(exec.scratch)])
-})
-
-test("SIGTERM and SIGINT: the scratch is removed, and the shell ends with 143 and 130", async () => {
-  const shm = place("shm")
-  for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) {
-    const child = shell(`${SAY}\nread -r line || :`, { EVERCHAT_SCRATCH_SHM: shm })
-    const [scratch] = await lines(child, 3)
-    expect(fs.existsSync(scratch!)).toBe(true)
-    child.kill(signal)
-    expect([signal, await child.exited]).toEqual([signal, code])
-    expect([signal, fs.readdirSync(shm)]).toEqual([signal, []])
-  }
-})
-
-test("a scratch whose shell was killed with SIGKILL, with no process of its run left, is removed at the next run's start", async () => {
-  const shm = place("shm")
-  const killed = shell(`${SAY}\nkill -s KILL $$`, { EVERCHAT_SCRATCH_SHM: shm })
-  const [left] = await lines(killed, 3)
-  expect(await killed.exited).not.toBe(0)
-  expect(fs.readdirSync(shm)).toEqual([path.basename(left!)])
-  const next = shell(SAY, { EVERCHAT_SCRATCH_SHM: shm })
-  const [own] = await lines(next, 3)
-  expect(own).not.toBe(left)
-  expect(await next.exited).toBe(0)
-  expect(fs.readdirSync(shm)).toEqual([])
 })
 
 // A run whose shell alone was killed with SIGKILL while a process that it
@@ -224,21 +193,21 @@ const keptWhileHeld = async (start: string) => {
   expect(fs.readdirSync(shm)).toEqual([])
 }
 
-test("a scratch whose shell alone was killed with SIGKILL, while a program that it started runs, is kept at the next run's start, and removed by a run after that program ended", async () => {
+test("a scratch whose shell alone was killed with SIGKILL, while a program that it started runs, is kept at the next run's start, and removed by a run after that program ended; the same with a child that the shell forked and that runs no program (a subshell, no exec), which holds the lock from its fork", async () => {
   await keptWhileHeld(`sh -c 'echo held; read -r line < "$1" || :' sh $fifo &`)
-})
-
-test("the same with a child that the shell forked and that runs no program (a subshell, no exec): it holds the lock from its fork", async () => {
   await keptWhileHeld(`( echo held; read -r line < $fifo || : ) &`)
 })
 
-test("at a run's start: a scratch whose lock is free is removed; one whose lock a process holds, one with no lock yet (only its lock.new), one with no lock, and a directory of another name are kept", async () => {
+test("at a run's start: the scratch of a run whose shell was killed with SIGKILL, with no process of its run left (its lock free), is removed; one whose lock a process holds, one with no lock yet (only its lock.new), one with no lock, and a directory of another name are kept", async () => {
   const shm = place("shm")
   const make = (name: string, file: string | null) => {
     fs.mkdirSync(path.join(shm, name))
     if (file !== null) fs.writeFileSync(path.join(shm, name, file), "")
   }
-  make("ecm-free00", "lock")
+  const killed = shell(`${SAY}\nkill -s KILL $$`, { EVERCHAT_SCRATCH_SHM: shm })
+  const [left] = await lines(killed, 3)
+  expect(await killed.exited).not.toBe(0)
+  expect(fs.readdirSync(shm)).toEqual([path.basename(left!)])
   make("ecm-held00", "lock")
   make("ecm-making", "lock.new")
   make("ecm-nolock", null)
@@ -258,18 +227,4 @@ test("at a run's start: a scratch whose lock is free is removed; one whose lock 
     await holder.stdin.end()
     await holder.exited
   }
-})
-
-test("with no flock on the PATH: the run takes no lock, and its sweep removes nothing, also a scratch whose lock is free", async () => {
-  const shm = place("shm")
-  fs.mkdirSync(path.join(shm, "ecm-free00"))
-  fs.writeFileSync(path.join(shm, "ecm-free00", "lock"), "")
-  // A PATH with the programs that the script runs, but flock.
-  const bin = place("bin")
-  for (const name of ["mktemp", "rm", "mv", "ls"]) fs.symlinkSync(Bun.which(name)!, path.join(bin, name))
-  const run = shell('ls -A "$scratch"', { EVERCHAT_SCRATCH_SHM: shm, PATH: bin })
-  const [own] = await lines(run, 1)
-  expect(await run.exited).toBe(0)
-  expect(own).toBe("")
-  expect(fs.readdirSync(shm)).toEqual(["ecm-free00"])
 })

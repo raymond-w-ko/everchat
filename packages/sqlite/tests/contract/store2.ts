@@ -64,7 +64,7 @@ let h: Harness
 // and without `unwake`'s call, on an active row, on a stopped one and on
 // one not there; `setWakeups` off and on, also to the value it had; and the
 // clock moved on or back. The bounds: the seeds 1 to the count of
-// `EVERCHAT_SEEDS` (`SEEDS`), and the seeds of `REACH`, sequences of STEPS
+// `seedCount` (`SEEDS`), and the seeds of `REACH`, sequences of STEPS
 // (100) steps each, in one case with its own timeout (BOUND, 600 s); at
 // 100 seeds on SQLite it ran in about 11 s at its writing (junit), and on
 // MariaDB, where each seed's place is a new schema, in 63 s on 10.11 and
@@ -77,14 +77,14 @@ let h: Harness
 // `due` is null (ec-muncvc); `unsettledWakes` in the order of `last_turn`,
 // not of the row's id (ec-w8sgt0).
 
-// The count of the seeds, from `EVERCHAT_SEEDS`: a whole number from 1 on.
-// The `justfile` sets 20 at the depth `full` and 100 at the depth `deep`
-// (AGENTS.md, "Checks"); with the variable not there, 20. The
+// The count of the seeds: `EVERCHAT_SEEDS`, a whole number from 1 on; with
+// none (not there, or empty), the depth's (`EVERCHAT_DEPTH`, which the
+// `justfile` sets: AGENTS.md, "Checks"): 100 at `deep`, else 20. The
 // comparison of the two stores (`@everchat/mariadb`, compare.test.ts) takes
 // the same seeds.
 export const seedCount = (env: Record<string, string | undefined>): number => {
   const given = env["EVERCHAT_SEEDS"]
-  if (given === undefined) return 20
+  if (given === undefined || given === "") return env["EVERCHAT_DEPTH"] === "deep" ? 100 : 20
   if (!/^[1-9][0-9]{0,5}$/.test(given)) throw new Error(`EVERCHAT_SEEDS is a whole number from 1 to 999999, not ${JSON.stringify(given)}`)
   return Number(given)
 }

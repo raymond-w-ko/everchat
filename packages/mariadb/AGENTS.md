@@ -178,8 +178,9 @@ directory, and each start copies that data directory in place of an
 install of its own. The copy is made in a new directory and renamed when
 whole, so a start never copies a half-made one; two processes that make it
 at one time end with one. Unset, each start installs. The cases of
-`tests/server.test.ts` prove the install itself, so that file unsets it,
-but for its cases of the copy.
+`tests/server.test.ts` prove the install itself, so that file unsets it;
+the copy has no case of its own (ec-7.1): each run of the tier starts its
+servers from it.
 
 `just test-mariadb` (and `just alone` for a file of the package) runs with
 `TMPDIR` in a new directory, the run's scratch (`tools/scratch.sh`): on
@@ -192,13 +193,17 @@ cap of a test run, which is why the stop removes the data. On a disk, the
 scratch's name adds 11 bytes to a socket's path, and the server's names
 (`m-XXXXXX`, the socket `s`) save them. Two test files run at one time
 (`bun test --parallel=2`), each isolated; a file starts one server at a
-time, or more (`tests/server.test.ts` starts up to three at once).
+time.
 
 A test of the package that needs a server imports the helper from
 `../tests/server.ts`, runs its cases for each path of `EVERCHAT_MARIADB`,
 and skips them, with a name that says so, when the variable is not set
-(the unit tier, the scoped check). `just test-mariadb` gives the two pinned
-servers, 10.11 and 11.8, from Nix, and runs every test of the package.
+(the unit tier, the scoped check). `just test-mariadb` gives the pinned
+servers from Nix, and runs every test of the package: at the depth `full`
+(the landing's) on 10.11, and the files whose cases differ by version
+(`mariadb_both` of the `justfile`: `src/session.test.ts`,
+`src/mariadb.test.ts`) on 11.8 too; at the depth `deep` every file on
+10.11 and 11.8 (the root `AGENTS.md`, "Checks").
 
 The helper's rule: no server and no client outlives its test. The kernel
 kills the server, and each run of the server's client, when the process
@@ -535,7 +540,8 @@ suites") runs on the store on MariaDB from the same text as on SQLite:
 `src/store.test.ts` runs `storeCases1`, `storeCases2` and `readsCases`, in
 that order, and `src/tenant.test.ts` runs `tenantCases`, each with the
 harness of `tests/harness.ts`, on each server that `EVERCHAT_MARIADB`
-names: one server for each version for a file, started in a `describe`'s
+names (10.11 at the depth `full`, 10.11 and 11.8 at `deep`): one server
+for each version for a file, started in a `describe`'s
 `beforeAll` and stopped in its `afterAll`, the versions one after the
 other.
 
@@ -617,4 +623,4 @@ built. The cases of the contract (`src/store.test.ts`,
 `src/tenant.test.ts`) are all on a server: one of each version for the
 file ("The contract on MariaDB").
 `just check` checks the types of its program. `just test-mariadb` runs them
-all on the two servers.
+all on the servers of the depth ("The servers of the checks").

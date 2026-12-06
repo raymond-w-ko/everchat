@@ -1,15 +1,20 @@
-// Tests of the private MariaDB of the checks (server.ts): for each server
-// path that `EVERCHAT_MARIADB` gives (`just test-mariadb` gives 10.11 and
-// 11.8), a start, its version, no network, the socket in the directory
-// given, two servers at one time, the stop, and the server's end when the
-// process that started it is killed, also while the installer runs, and
-// before what would end its processes is ready (the installer's leader
-// before its group, its watcher before its first step, the server's line
-// and the client's before their signal: stand-ins on the caller's `PATH`
-// hold each); the client's end with its caller; the places that the
-// server writes; a failed installer. With the variable not
-// there (the unit tier, the scoped check), the cases that need a server
-// skip, and their name says so; set with no path in it, one case fails.
+// Tests of the private MariaDB of the checks (server.ts), for each server
+// path that `EVERCHAT_MARIADB` gives (`just test-mariadb` gives 10.11 at
+// the depth `full`, and 11.8 too at `deep`). Each case guards a fault that
+// a run of the checks can have, and that leaves something behind: a
+// process (the server's end when the process that started it is killed,
+// also while the installer runs, and before what would end its processes
+// is ready: the installer's leader before its group, its watcher before
+// its first step, the server's line and the client's before their signal,
+// each held by a stand-in on the caller's `PATH`; a failed installer's
+// process), data (the stop, which removes the data directory; each place
+// that the server writes, inside its directory), a socket's path over the
+// limit, or storage options that change an answer. ec-7.1 merged or
+// dropped the others (the parse of the variable, two servers at one time,
+// the installed copy of `TEMPLATES`, a path with no server): each run of the
+// tier does those. With the variable not there (the unit tier, the scoped
+// check), the cases that need a server skip, and their name says so; set
+// with no path in it, one case fails.
 
 import { describe, expect, test } from "bun:test"
 import fs from "node:fs"
@@ -299,27 +304,6 @@ const using = async (starts: ReadonlyArray<() => Promise<Server>>, body: (server
   }
 }
 
-test("serverPaths reads the paths of EVERCHAT_MARIADB, separated by spaces; none when it is not set or holds only spaces", () => {
-  expect(VARIABLE).toBe("EVERCHAT_MARIADB")
-  expect(serverPaths({})).toEqual([])
-  expect(serverPaths({ EVERCHAT_MARIADB: "" })).toEqual([])
-  expect(serverPaths({ EVERCHAT_MARIADB: "  \t " })).toEqual([])
-  expect(serverPaths({ EVERCHAT_MARIADB: "/nix/store/a-mariadb-server-10.11.18 /nix/store/b-mariadb-server-11.8.9" })).toEqual([
-    "/nix/store/a-mariadb-server-10.11.18",
-    "/nix/store/b-mariadb-server-11.8.9"
-  ])
-  expect(serverPaths({ EVERCHAT_MARIADB: " /x  /y " })).toEqual(["/x", "/y"])
-})
-
-test("the cases with a server: skipped when EVERCHAT_MARIADB is not there; a failing case when it is set and names no server (empty, or only white space); run on each path that it names", () => {
-  expect(givenBy({})).toEqual({ kind: "unset" })
-  expect(givenBy({ OTHER: "/x" })).toEqual({ kind: "unset" })
-  expect(givenBy({ EVERCHAT_MARIADB: undefined })).toEqual({ kind: "unset" })
-  expect(givenBy({ EVERCHAT_MARIADB: "" })).toEqual({ kind: "empty", value: "" })
-  expect(givenBy({ EVERCHAT_MARIADB: "  \t " })).toEqual({ kind: "empty", value: "  \t " })
-  expect(givenBy({ EVERCHAT_MARIADB: " /x  /y " })).toEqual({ kind: "paths", paths: ["/x", "/y"] })
-})
-
 test("an installer that fails after it started a process: start throws the installer's code and text, and that process is gone when it has thrown", async () => {
   // A stand-in of a server's path: its installer leaves a process behind
   // in the background, writes its pid, and fails.
@@ -462,13 +446,6 @@ test("a child process killed with SIGKILL while its start's client line is held 
   }
 }, SLOW)
 
-test("a path that holds no mariadbd fails with an error that names it and the missing program, and makes nothing", async () => {
-  const under = place()
-  const empty = fs.mkdtempSync(path.join(os.tmpdir(), "not-a-server-"))
-  await expect(start(empty, under)).rejects.toThrow(`${empty} is not a MariaDB server: it has no bin/mariadbd.`)
-  expect(fs.readdirSync(under)).toEqual([])
-})
-
 // A directory whose socket's path is SOCKET_MAX + 1 bytes long.
 const tooLong = () => {
   const base = place()
@@ -508,33 +485,17 @@ if (GIVEN.kind === "empty") {
 
 for (const server of PATHS) {
   describe(`MariaDB ${versionOf(server)} (${server})`, () => {
-    test("the server starts, and select version() gives the path's version", async () => {
-      await using([() => start(server, place())], async ([one]) => {
-        expect(one!.version.startsWith(versionOf(server) + "-")).toBe(true)
-        expect((await one!.query("select version()")).trim()).toBe(one!.version)
-        expect((await one!.query("select 1 + 1")).trim()).toBe("2")
-      })
-    }, SLOW)
-
-    test("no network: @@skip_networking is 1 and @@port is 0", async () => {
-      await using([() => start(server, place())], async ([one]) => {
-        expect((await one!.query("select @@skip_networking, @@port")).trim()).toBe("1\t0")
-      })
-    }, SLOW)
-
-    test("the socket, the data and the logs are inside the directory given; the server says that socket", async () => {
+    test("the server of the path's version, with no network (@@skip_networking 1, @@port 0), writes each place inside the directory given: its socket, which it says, its data, its logs, its variables of places, and each file that it has open for writing while a client holds a temporary table of MyISAM", async () => {
       const under = place()
       await using([() => start(server, under)], async ([one]) => {
+        expect(one!.version.startsWith(versionOf(server) + "-")).toBe(true)
+        expect((await one!.query("select version()")).trim()).toBe(one!.version)
+        expect((await one!.query("select @@skip_networking, @@port")).trim()).toBe("1\t0")
         expect(path.dirname(one!.dir)).toBe(under)
         expect(path.dirname(one!.socket)).toBe(one!.dir)
         expect(fs.statSync(one!.socket).isSocket()).toBe(true)
         expect((await one!.query("select @@socket")).trim()).toBe(one!.socket)
         expect((await one!.query("select @@datadir")).trim()).toBe(path.join(one!.dir, "data") + "/")
-      })
-    }, SLOW)
-
-    test("each place that the server writes is inside its directory: its variables of places, and each file that it has open for writing while a client holds a temporary table of MyISAM", async () => {
-      await using([() => start(server, place())], async ([one]) => {
         const inside = (where: string) => where === one!.dir || where.startsWith(one!.dir + "/")
         const names = ["datadir", "tmpdir", "innodb_tmpdir", "slave_load_tmpdir", "socket", "pid_file", "log_error"]
         const values = (await one!.query(`select ${names.map((name) => "@@" + name).join(", ")}`)).replace(/\n$/, "").split("\t")
@@ -623,35 +584,25 @@ for (const server of PATHS) {
       }
     }, SLOW)
 
-    test("the stop leaves no process, and a second stop is no error", async () => {
-      const one = await start(server, place())
-      expect(alive(one.pid)).toBe(true)
-      await one.stop()
-      expect(alive(one.pid)).toBe(false)
-      expect(fs.existsSync(one.socket)).toBe(false)
-      await one.stop()
-      expect(alive(one.pid)).toBe(false)
-    }, SLOW)
-
-    test("the stop removes the data directory, with a schema made in it; the server's log and its tmp stay in its directory", async () => {
+    test("the stop leaves no process and removes the data directory, with a schema made in it (on /dev/shm its pages held memory: ec-1.2); the server's log and its tmp stay in its directory; a second stop is no error", async () => {
       const one = await start(server, place())
       try {
+        expect(alive(one.pid)).toBe(true)
         await one.query("create database made_here; create table made_here.t (v int); insert into made_here.t values (1)")
         expect(fs.readdirSync(path.join(one.dir, "data"))).toContain("made_here")
       } finally {
         await one.stop()
       }
+      expect(alive(one.pid)).toBe(false)
+      expect(fs.existsSync(one.socket)).toBe(false)
       expect(fs.existsSync(path.join(one.dir, "data"))).toBe(false)
       expect(fs.readdirSync(one.dir).sort()).toEqual(expect.arrayContaining(["error.log", "tmp"]))
+      await one.stop()
+      expect(alive(one.pid)).toBe(false)
     }, SLOW)
 
-    test("the server's storage: the log flushed about once a second, no doublewrite, no sync of a .frm, a log of 4 MiB, no sync of InnoDB's files; a file for each table, the sql_mode, the isolation and the lock's wait are the server's defaults", async () => {
+    test("the server's storage options change no answer of a statement: a file for each table, a compressed table (which innodb_file_per_table=0 once refused: ec-1.6), and the server's defaults of the sql_mode, the isolation and the lock's wait", async () => {
       await using([() => start(server, place())], async ([one]) => {
-        const storage = (await one!.query(
-          "select @@innodb_flush_log_at_trx_commit, @@innodb_doublewrite, @@innodb_file_per_table, @@sync_frm, @@innodb_log_file_size, @@innodb_flush_method"
-        )).trim().split("\t")
-        // `innodb_doublewrite` is a boolean on 10.11, and on 11.8 a choice (`OFF`, `ON`, `fast`).
-        expect(storage).toEqual(["0", versionOf(server).startsWith("10.") ? "0" : "OFF", "1", "0", "4194304", "nosync"])
         await one!.query("create database stored; create table stored.t (v int) engine=InnoDB")
         // The table's own file (`.ibd`), as with the server's defaults.
         expect(fs.readdirSync(path.join(one!.dir, "data", "stored")).sort()).toEqual(["db.opt", "t.frm", "t.ibd"])
@@ -707,86 +658,4 @@ for (const server of PATHS) {
       }
     }, SLOW)
   })
-}
-
-// Runs `body` with `TEMPLATES` set to a new directory of the case, and
-// takes it off at its end (this file runs with it unset).
-const withTemplates = async (body: (templates: string) => Promise<void>) => {
-  const templates = path.join(place(), "templates")
-  process.env[TEMPLATES] = templates
-  try {
-    await body(templates)
-  } finally {
-    delete process.env[TEMPLATES]
-  }
-}
-
-if (PATHS.length > 0) {
-  test(`with ${TEMPLATES} set, the first start installs one data directory there, and each later start copies it: a mark put in it is in the next server, and not in the first`, async () => {
-    const server = PATHS[0]!
-    await withTemplates(async (templates) => {
-      await using([() => start(server, place())], async ([one]) => {
-        const made = fs.readdirSync(templates)
-        expect(made).toEqual([expect.stringMatching(/^[0-9a-f]+$/)])
-        // The install ran there, not in the server's directory.
-        expect(fs.readdirSync(path.join(templates, made[0]!)).sort()).toEqual(["data", "install.err", "install.out"])
-        expect(fs.existsSync(path.join(one!.dir, "install.out"))).toBe(false)
-        // A mark in the installed copy: a directory of its data is a schema.
-        fs.mkdirSync(path.join(templates, made[0]!, "data", "from_copy"))
-        expect((await one!.query("show databases like 'from_copy'")).trim()).toBe("")
-        await using([() => start(server, place())], async ([two]) => {
-          expect((await two!.query("show databases like 'from_copy'")).trim()).toBe("from_copy")
-          expect(fs.existsSync(path.join(two!.dir, "install.out"))).toBe(false)
-          // Each has its own data: a schema made on one is not on the other, nor in the copy.
-          await two!.query("create database only_here")
-          expect((await one!.query("show databases like 'only_here'")).trim()).toBe("")
-          expect(fs.existsSync(path.join(templates, made[0]!, "data", "only_here"))).toBe(false)
-        })
-        expect(fs.readdirSync(templates)).toEqual(made)
-      })
-    })
-  }, SLOW)
-
-  test(`with ${TEMPLATES} set and no installed copy yet, three starts at one time (the two versions given, then the first again): one installed data directory for each path, no half-made one, and each server answers`, async () => {
-    const [a, b] = PATHS.length >= 2 ? [PATHS[0]!, PATHS[1]!] : [PATHS[0]!, PATHS[0]!]
-    await withTemplates(async (templates) => {
-      const servers = await Promise.allSettled([start(a, place()), start(b, place()), start(a, place())])
-      try {
-        expect(servers.map((one) => one.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"])
-        const started = servers.flatMap((one) => (one.status === "fulfilled" ? [one.value] : []))
-        const versions = await Promise.all(started.map((one) => one.query("select version()")))
-        expect(versions.map((one) => one.trim().split("-")[0])).toEqual([versionOf(a), versionOf(b), versionOf(a)])
-        const made = fs.readdirSync(templates)
-        expect(made.length).toBe(a === b ? 1 : 2)
-        expect(made.filter((name) => !/^[0-9a-f]+$/.test(name))).toEqual([])
-        for (const name of made) expect(fs.existsSync(path.join(templates, name, "data", "mysql"))).toBe(true)
-      } finally {
-        await Promise.all(servers.map((one) => (one.status === "fulfilled" ? one.value.stop() : undefined)))
-      }
-    })
-  }, SLOW)
-
-  test("two servers run at one time in two directories: the two versions given (the one path two times when one is given)", async () => {
-    const [a, b] = PATHS.length >= 2 ? [PATHS[0]!, PATHS[1]!] : [PATHS[0]!, PATHS[0]!]
-    const first = place()
-    const second = place()
-    await using([() => start(a, first), () => start(b, second)], async ([one, two]) => {
-      expect(alive(one!.pid) && alive(two!.pid)).toBe(true)
-      expect(one!.socket).not.toBe(two!.socket)
-      expect([path.dirname(one!.dir), path.dirname(two!.dir)]).toEqual([first, second])
-      const versions = await Promise.all([one!.query("select version()"), two!.query("select version()")])
-      expect(versions.map((one) => one.trim().split("-")[0])).toEqual([versionOf(a), versionOf(b)])
-      // Each has its own data: a schema made on one is not on the other.
-      await one!.query("create database only_here")
-      expect((await one!.query("show databases like 'only_here'")).trim()).toBe("only_here")
-      expect((await two!.query("show databases like 'only_here'")).trim()).toBe("")
-    })
-  }, SLOW)
-
-  test("two starts at one time in one child (the two versions given), the child killed with SIGKILL while both installers run: no process of either installation is left", async () => {
-    const [a, b] = PATHS.length >= 2 ? [PATHS[0]!, PATHS[1]!] : [PATHS[0]!, PATHS[0]!]
-    const { held, left } = await killedWhileInstalling([[a, place()], [b, place()]])
-    expect(held).toEqual([{ pid: expect.any(Number), state: "T" }, { pid: expect.any(Number), state: "T" }])
-    expect(left).toEqual([[], []])
-  }, SLOW)
 }

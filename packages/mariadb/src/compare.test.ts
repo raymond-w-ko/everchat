@@ -21,8 +21,8 @@
 //   then on MariaDB's.
 // - The sequence. `seeded(seed)` of the contract's model of the wake-ups
 //   (no `Math.random`), for the seeds of `SEEDS` (1 to the count of
-//   `EVERCHAT_SEEDS`: 20 at the depth `full`, 100 at `deep`), `STEPS` steps
-//   a seed. A step is one call of a member that writes (`GENERATORS`, one
+//   `seedCount`: 20 at the depth `full`, 100 at `deep`), `STEPS` steps a
+//   seed. A step is one call of a member that writes (`GENERATORS`, one
 //   for each such member of `Store`; none is left out: `NOT_GENERATED` is
 //   empty), with its arguments from the generator and from the chat that
 //   the sequence made (a row's number that is there, one that is not, one

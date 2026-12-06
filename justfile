@@ -26,17 +26,19 @@ default:
 
 # The depth of a run of the tests (AGENTS.md, "Checks"): `full`, the
 # landing's, or `deep`, for the weekly run and before a release. The depth
-# sets the count of the seeds of the seeded comparisons (`seeds`: 20 at
-# `full`, 100 at `deep`; packages/sqlite/tests/contract/store2.ts, `SEEDS`)
-# and the MariaDB servers of the MariaDB tier (`mariadb_servers`: 10.11 at
-# `full`, with the files of `mariadb_both` on 11.8 too; 10.11 and 11.8 at
-# `deep`). `just deep` is `full` at the depth `deep`; a caller sets it for
-# any recipe, as with `test_timeout`: `just depth=deep alone <file>`. The
-# value goes to the recipes that a recipe starts in the environment
-# (`EVERCHAT_DEPTH`, `EVERCHAT_SEEDS`).
+# sets the count of the seeds of the seeded comparisons (20 at `full`, 100
+# at `deep`: packages/sqlite/tests/contract/store2.ts, `seedCount`, reads
+# `EVERCHAT_DEPTH`) and the MariaDB servers of the MariaDB tier
+# (`mariadb_servers`: 10.11 at `full`, with the files of `mariadb_both` on
+# 11.8 too; 10.11 and 11.8 at `deep`). `just deep` is `full` at the depth
+# `deep`; a caller sets it for any recipe, as with `test_timeout`:
+# `just depth=deep alone <file>`. `seeds` sets another count of seeds, at
+# either depth (`just seeds=50 deep`); empty, the depth's. The values go to
+# the recipes that a recipe starts in the environment (`EVERCHAT_DEPTH`,
+# `EVERCHAT_SEEDS`).
 depth := env("EVERCHAT_DEPTH", "full")
 export EVERCHAT_DEPTH := if depth == "full" { depth } else if depth == "deep" { depth } else { error("the depth is full or deep, not " + depth) }
-seeds := env("EVERCHAT_SEEDS", if depth == "deep" { "100" } else { "20" })
+seeds := env("EVERCHAT_SEEDS", "")
 export EVERCHAT_SEEDS := seeds
 
 # The count of Bun's worker processes for `test` and `test-build`: the files
@@ -164,9 +166,9 @@ mariadb_both := "packages/mariadb/src/session.test.ts packages/mariadb/src/maria
 # the shell takes it, and the shell's children, Bun first, hold it. At most
 # two test files run at one time (`--parallel=2`, each in a worker process
 # of its own, each file isolated as with `--isolate`); a file starts one
-# server at a time, or more (tests/server.test.ts starts up to three at
-# once). The run held 1.5 to 1.8 GB at its peak, under the 3 GB cap of a
-# test run. The 2 is fixed by design, and `workers` does not apply here:
+# server at a time. At the depth `full` the run held 1.43 GB at its peak
+# (ec-7), and at `deep`, with both versions, 1.5 to 1.8 GB (ec-3), under
+# the 3 GB cap of a test run. The 2 is fixed by design, and `workers` does not apply here:
 # each file starts its own servers, so the count of files at one time is
 # bound by memory and by the count of servers, not by the cores.
 # The tests on private MariaDB servers: each file on the servers of the
@@ -245,7 +247,9 @@ full: check
     done
 
 # The deep check: `full` at the depth `deep`: the MariaDB tier on 10.11
-# and 11.8, and 100 seeds of each seeded comparison. For the weekly run and
+# and 11.8, and 100 seeds of each seeded comparison. The `just` of `full`
+# gets the depth on its command line, which wins over the `full` that this
+# one exported. For the weekly run and
 # before a release (AGENTS.md, "Checks"); `full` is the landing's. `exec`
 # makes the shell's pid that of the `just` of `full`, which a SIGTERM to
 # this `just` reaches.
