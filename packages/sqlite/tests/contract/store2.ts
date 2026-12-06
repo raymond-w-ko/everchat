@@ -63,12 +63,13 @@ let h: Harness
 // stopped by its ceiling or the person); a `stopWake` of each kind, with
 // and without `unwake`'s call, on an active row, on a stopped one and on
 // one not there; `setWakeups` off and on, also to the value it had; and the
-// clock moved on or back. The bounds: SEEDS sequences of STEPS steps each
-// (100 of 100: 10,000 steps), fixed seeds 1 to 100, in one case with its
-// own timeout (BOUND, 600 s); on SQLite it ran in about 11 s at its writing
-// (junit). On MariaDB each seed's place is a new schema: it ran in 63 s on
-// 10.11 and 52 s on 11.8 (junit, at a load average of about 20). The
-// bound ends a hang; no case asserts a time.
+// clock moved on or back. The bounds: the seeds 1 to the count of
+// `EVERCHAT_SEEDS` (`SEEDS`), and the seeds of `REACH`, sequences of STEPS
+// (100) steps each, in one case with its own timeout (BOUND, 600 s); at
+// 100 seeds on SQLite it ran in about 11 s at its writing (junit), and on
+// MariaDB, where each seed's place is a new schema, in 63 s on 10.11 and
+// 52 s on 11.8 (junit, at a load average of about 20). The bound ends a
+// hang; no case asserts a time.
 // A failure prints its seed and the whole sequence up to the step that
 // failed. It found no disagreement of the model and the store, so it has
 // no fixed case of its own; the planted faults that only it finds:
@@ -76,7 +77,28 @@ let h: Harness
 // `due` is null (ec-muncvc); `unsettledWakes` in the order of `last_turn`,
 // not of the row's id (ec-w8sgt0).
 
-export const SEEDS = Array.from({ length: 100 }, (_, k) => 1 + k)
+// The count of the seeds, from `EVERCHAT_SEEDS`: a whole number from 1 on.
+// The `justfile` sets 20 at the depth `full` and 100 at the depth `deep`
+// (AGENTS.md, "Checks"); with the variable not there, 20. The
+// comparison of the two stores (`@everchat/mariadb`, compare.test.ts) takes
+// the same seeds.
+export const seedCount = (env: Record<string, string | undefined>): number => {
+  const given = env["EVERCHAT_SEEDS"]
+  if (given === undefined) return 20
+  if (!/^[1-9][0-9]{0,5}$/.test(given)) throw new Error(`EVERCHAT_SEEDS is a whole number from 1 to 999999, not ${JSON.stringify(given)}`)
+  return Number(given)
+}
+export const SEEDS = Array.from({ length: seedCount(process.env) }, (_, k) => 1 + k)
+
+// The seeds that reach each kind of step of the case's list of reach
+// between them, run in each run beside `SEEDS`, so that the list holds at
+// any count. Some kinds are rare (a stop at two failures with a fire
+// waiting: 4 of the seeds 1 to 600), so a run of 20 seeds misses one
+// (every window of 20 seeds in 1 to 600 missed one, ec-7.1); these four
+// were found by a search of the seeds 1 to 600 for the fewest that reach
+// all 40 kinds. A change of the generator that changes their sequences
+// fails the list, and a new search finds new ones.
+export const REACH = [40, 51, 237, 411]
 export const STEPS = 100
 export const BOUND = 600_000
 
@@ -552,9 +574,10 @@ export const storeCases2 = (harness: Harness) => {
   // The comparison of the row's states
   // ----------------------------------
 
-  test(`the comparison: the page's states of a wake-up (a model with no SQL) and the store's members over SQLite agree after each step of ${SEEDS.length} seeded sequences of ${STEPS} steps over two chats: wakes, dueWakes, pendingWake, unsettledWakes, the chat's switch and the answers of pendWake, settleWake, stopWake and setWakeups, with no StoreError; a stopped row is never due or waiting, two failures are a stop, and no row waits for a count with no last turn`, async () => {
+  const seeds = [...new Set([...SEEDS, ...REACH])]
+  test(`the comparison: the page's states of a wake-up (a model with no SQL) and the store's members over SQLite agree after each step of ${seeds.length} seeded sequences (1 to ${SEEDS.length}, and ${REACH.join(", ")}) of ${STEPS} steps over two chats: wakes, dueWakes, pendingWake, unsettledWakes, the chat's switch and the answers of pendWake, settleWake, stopWake and setWakeups, with no StoreError; a stopped row is never due or waiting, two failures are a stop, and no row waits for a count with no last turn`, async () => {
     const reached = new Set<string>()
-    for (const seed of SEEDS) {
+    for (const seed of seeds) {
       const { steps, disagreement, seen } = await compareSeed(seed)
       for (const one of seen) reached.add(one)
       expect(disagreement, `seed ${seed}, its ${steps.length} steps:\n${steps.join("\n")}`).toBeNull()
