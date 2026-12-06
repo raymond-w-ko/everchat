@@ -25,7 +25,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { KINDS } from "@everchat/core/store"
 import { schema } from "@everchat/sqlite/schema"
-import { make, SCHEMA_DIR, seed, texts } from "../tests/schema.ts"
+import { grants, make, SCHEMA_DIR, seed, texts } from "../tests/schema.ts"
 import { type Server, serverPaths, start, VARIABLE, WAIT_MAX } from "../tests/server.ts"
 import { client } from "./client.ts"
 import { type Table, TABLES } from "./tables.ts"
@@ -569,7 +569,7 @@ const failingAt = (line: number | null) => {
   return { server, sent }
 }
 
-test("make sends the whole schema in one run of the client, and names what failed by the line that the client names: the file of the table there, the seed, or the schema's making", async () => {
+test("make sends the whole schema in one run of the client, and names what failed by the line that the client names: the file of the table there, the seed, the grants, or the schema's making", async () => {
   // The text of one run, and where each table's `CREATE TABLE` and the seed begin in it.
   const probe = failingAt(null)
   await expect(make(probe.server, "acme_dev")).rejects.toThrow("The schema's making failed in the schema acme_dev: ")
@@ -596,8 +596,12 @@ test("make sends the whole schema in one run of the client, and names what faile
     // The first line of the table's file, and its second.
     expect([await said(at), await said(at + 1)]).toEqual([`The file of ${name} failed in the schema acme_dev`, `The file of ${name} failed in the schema acme_dev`])
   }
+  const grantsAt = lines.indexOf(grants().split("\n")[0]!, seedAt) + 1
+  expect(grantsAt).toBeGreaterThan(seedAt)
   expect(await said(seedAt)).toBe("The seed failed in the schema acme_dev")
-  expect(await said(lines.length)).toBe("The seed failed in the schema acme_dev")
+  expect(await said(grantsAt - 1)).toBe("The seed failed in the schema acme_dev")
+  expect(await said(grantsAt)).toBe("The grants failed in the schema acme_dev")
+  expect(await said(lines.length)).toBe("The grants failed in the schema acme_dev")
 })
 
 // The cases on a server, in the form of `./client.test.ts`: the variable not

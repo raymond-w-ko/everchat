@@ -98,7 +98,7 @@
 // other seeds (`SEEDS`), more steps (`STEPS`) and wider tokens.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { Cause, Context, Effect, Exit, Layer, Option } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option, Redacted } from "effect"
 import { SqlError } from "effect/sql"
 import { TestClock } from "effect/testing"
 import * as fs from "node:fs"
@@ -129,8 +129,8 @@ import {
 } from "@everchat/core/store"
 import { chatsLayer as sqliteChatsLayer } from "@everchat/sqlite/bun"
 import { SEEDS, seeded } from "@everchat/sqlite/contract/store2"
-import { make } from "../tests/schema.ts"
-import { type Server, serverPaths, start, VARIABLE, WAIT_MAX } from "../tests/server.ts"
+import { make, texts } from "../tests/schema.ts"
+import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
 import { chatsLayer as mariadbChatsLayer } from "./mariadb.ts"
 import { errnoOf } from "./session.ts"
 
@@ -1522,11 +1522,11 @@ for (const server of PATHS) {
     // this run (outside the test clock) and closed after it.
     const withBoth = <A>(body: (lite: typeof Chats.Service, maria: typeof Chats.Service) => Effect.Effect<A, unknown>) => {
       if (started === undefined || schema === undefined || file === undefined) throw new Error("the file's server did not start")
-      const options = { socket: started.socket, user: "root", schema }
+      const options = { socket: started.socket, user: USER, password: Redacted.make(PASSWORD), schema }
       const sqlite = sqliteChatsLayer(file)
       return Effect.runPromise(Effect.scoped(Effect.gen(function*() {
         const lite = Context.get(yield* Layer.build(sqlite), Chats)
-        const maria = Context.get(yield* Layer.build(mariadbChatsLayer(options)), Chats)
+        const maria = Context.get(yield* Layer.build(mariadbChatsLayer(options, texts())), Chats)
         return yield* body(lite, maria)
       })))
     }

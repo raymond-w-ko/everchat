@@ -19,7 +19,7 @@ import net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import { type Server, serverPaths, start, VARIABLE, WAIT_MAX } from "../tests/server.ts"
-import { client, type Options } from "./client.ts"
+import { client, driverConfig, type Options, POOL, TLS_MIN } from "./client.ts"
 
 // A socket's path in a new directory, which no file has.
 const nowhere = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), "everchat-mariadb-")), "mysqld.sock")
@@ -114,6 +114,45 @@ test("a socket's absolute path that no file has reaches the driver as a socket: 
     Effect.runPromise(Effect.exit(Effect.scoped(Layer.build(client({ socket, user: "acme_reader", password: Redacted.make("a password") })))))
   )
   expect(calls).toEqual([[socket]])
+})
+
+test("a server over TCP: the driver's config has its host and port and TLS that is always verified (the authorities, the host's name, TLS 1.2 at least), with the authorities' text when given; a socket's has neither; the pool's size is the driver's most connections", () => {
+  const login = { user: "everchat", password: Redacted.make("pw"), schema: "acme_dev" }
+  const tcp = driverConfig({ ...login, host: "db.acme.test", port: 3307, tls: {}, pool: 7 })
+  expect({ host: tcp.host, port: tcp.port, max: tcp.maxConnections, pool: tcp.poolConfig }).toEqual({
+    host: "db.acme.test",
+    port: 3307,
+    max: 7,
+    pool: { ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: TLS_MIN } }
+  })
+  expect(driverConfig({ ...login, host: "db.acme.test", port: 3307, tls: { ca: "-----BEGIN CERTIFICATE-----" } }).poolConfig).toEqual({
+    ssl: { ca: "-----BEGIN CERTIFICATE-----", rejectUnauthorized: true, verifyIdentity: true, minVersion: TLS_MIN }
+  })
+  const socket = driverConfig({ ...login, socket: "/run/s.sock" })
+  expect({ host: socket.host, port: socket.port, max: socket.maxConnections, pool: socket.poolConfig }).toEqual({
+    host: undefined,
+    port: undefined,
+    max: POOL,
+    pool: { socketPath: "/run/s.sock" }
+  })
+})
+
+test("a server over TCP reaches the driver as its host and port; an empty host, a host with spaces at its ends, a port out of range and a pool of no connection are refused before the driver is called", async () => {
+  const login = { user: "everchat", password: Redacted.make("pw") }
+  const calls = await recorded(() => Effect.runPromise(Effect.exit(Effect.scoped(Layer.build(client({ ...login, host: "db.acme.test", port: 3307, tls: {} }))))))
+  expect(calls).toEqual([[3307, "db.acme.test"]])
+  for (const wrong of [{ host: "", port: 3306 }, { host: " db", port: 3306 }, { host: "db", port: 0 }, { host: "db", port: 65_536 }, { host: "db", port: 3306.5 }]) {
+    let built: Exit.Exit<unknown, SqlError.SqlError> | undefined
+    const none = await recorded(async () => {
+      built = await Effect.runPromise(Effect.exit(Effect.scoped(Layer.build(client({ ...login, ...wrong, tls: {} })))))
+    })
+    expect({ wrong, none }).toEqual({ wrong, none: [] })
+    const found = built !== undefined && Exit.isFailure(built) ? Cause.findError(built.cause) : undefined
+    const error = found !== undefined && Result.isSuccess(found) ? found.success : undefined
+    expect(error?.reason.operation).toBe("connect")
+  }
+  const none = await recorded(() => Effect.runPromise(Effect.exit(Effect.scoped(Layer.build(client({ ...login, socket: nowhere(), pool: 0 }))))))
+  expect(none).toEqual([])
 })
 
 // The cases on a server, in the form of the helper's own test

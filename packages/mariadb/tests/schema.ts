@@ -15,7 +15,8 @@
 //   `TABLES` with the server's check of references on
 //   (`foreign_key_checks = 1`), then the seed: all in one run of the
 //   client, which stops at the first statement that fails; the line that
-//   the client names tells the table. A schema's name in a test is
+//   the client names tells the table. Then the grants to the store's user
+//   (`grants()`), so that a store's layer connects as that user. A schema's name in a test is
 //   a stand-in (`acme_dev`, `acme_qa`) or a random name of the test.
 
 import fs from "node:fs"
@@ -27,6 +28,7 @@ import type { Server } from "./server.ts"
 // repository.
 export const SCHEMA_DIR = path.join(import.meta.dir, "../../../schema/mariadb/everchat")
 export const SEED = path.join(import.meta.dir, "../../../schema/mariadb-admin/seed.sql")
+export const GRANTS = path.join(import.meta.dir, "../../../schema/mariadb-admin/grants.sql")
 
 // The text of each table's file, by its name, in the order of `TABLES`.
 export const texts = (): Readonly<Record<Table, string>> =>
@@ -34,6 +36,9 @@ export const texts = (): Readonly<Record<Table, string>> =>
 
 // The seed's text.
 export const seed = (): string => fs.readFileSync(SEED, "utf8")
+
+// The text of the grants to the store's user (`USER` of `./server.ts`).
+export const grants = (): string => fs.readFileSync(GRANTS, "utf8")
 
 // A schema's name that a statement may hold with no quoting of its own.
 const NAME = /^[a-z][a-z0-9_]{0,63}$/
@@ -53,12 +58,15 @@ export const make = async (server: Server, name: string): Promise<void> => {
   }
   lines.push([text.split("\n").length, "the seed"])
   text += seed()
+  lines.push([text.split("\n").length, "the grants"])
+  text += grants()
   try {
     await server.query(text)
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : String(cause)
     const line = Number(/ at line (\d+)/.exec(message)?.[1] ?? 0)
     const where = lines.findLast(([first]) => first <= line)?.[1]
-    throw new Error(`${where === undefined ? "The schema's making" : where === "the seed" ? "The seed" : `The file of ${where}`} failed in the schema ${name}: ${message}`)
+    const what = where === undefined ? "The schema's making" : where === "the seed" ? "The seed" : where === "the grants" ? "The grants" : `The file of ${where}`
+    throw new Error(`${what} failed in the schema ${name}: ${message}`)
   }
 }

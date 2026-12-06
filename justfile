@@ -97,6 +97,15 @@ check:
 hooks:
     git config core.hooksPath tools/hooks
 
+# The hosted entry, packages/local/src/hosting.ts, which says the config's
+# form. Its environment gives the store's user and password
+# (EVERCHAT_MARIADB_USER, EVERCHAT_MARIADB_PASSWORD) and the host's secret
+# of tokens (EVERCHAT_HOST_SECRET). With no fake vendor's address it sends
+# real requests: a real run needs the owner's yes first (AGENTS.md).
+# Run the host on the store on MariaDB from its source, with a config file.
+host config:
+    bun packages/local/src/hosting.ts {{quote(config)}}
+
 # Run EverChat from its source, in this terminal.
 run *args:
     bun packages/local/src/main.ts {{args}}

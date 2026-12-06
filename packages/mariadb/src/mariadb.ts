@@ -1,11 +1,27 @@
 // The store on MariaDB
 // ====================
-// MariaDB's dialect of the shared store (`MARIADB`, the `Dialect` of
-// `@everchat/sqlite/sql`) and the layers of the tag `Chats` over it: the
-// shared store's statements, with MariaDB's own words where the two
-// databases differ, over the store's client (`./session`). MariaDB serves
-// a hosted deployment only through `Chats`: no layer of `Store` or `Reads`
-// for one chat of a file.
+// MariaDB's dialect of the shared store (`mariadbDialect(guard)`, a
+// `Dialect` of `@everchat/sqlite/sql`) and the layers of the tag `Chats`
+// over it: the shared store's statements, with MariaDB's own words where
+// the two databases differ, over the store's client (`./session`). MariaDB
+// serves a hosted deployment only through `Chats`: no layer of `Store` or
+// `Reads` for one chat of a file.
+//
+// The layers:
+//
+// - `chatsLayer(options, texts)`, the product's: the driver's client
+//   (`./client`), the store's client over it (`./session`), then, at its
+//   build and in this order, the start's check of the schema against
+//   `texts` (`./check`: the tables' files, the kinds, the binary log),
+//   which fails the build with `WrongSchema` and every difference, and the
+//   guard (`./guard`), which fails it with `GuardTaken` while another
+//   process serves the schema. Then `Chats`.
+// - `chatsFromConfig(config, texts)`: the same from the config
+//   (`./config`): the user and the password from `Credentials`, the
+//   certificate authorities' file read by `FileSystem`.
+// - `chatsLayerNoDatabase`: `Chats` over the `SqlClient` and the `Guard` in
+//   the context, with no check: for the tests and the comparison of the two
+//   stores, which make their schemas from the files.
 //
 // The dialect's rules (the package's `AGENTS.md`, "The store on MariaDB"):
 //
@@ -29,11 +45,12 @@
 //   values matches its row, changes none, and is no insert.
 // - `version`: none. `Reads.version` is SQLite's `data_version`; MariaDB has
 //   no such number, and the store fails with a `StoreError`.
-// - `ownerLive`: always false. A launch that is not ended is of an owner
-//   that lost the chat: `open` closes it as a crash and takes the chat, with
-//   no probe of a pid or a host. Only the lease (a later batch) makes this
-//   true for two processes on one chat; until then a second process takes
-//   the chat from the first.
+// - `ownerLive`: the opposite of the guard's `held` (`./guard`). While this
+//   process holds the guard, it is the one process on the schema, and a
+//   launch that is not ended is of a process that is gone: `open` closes it
+//   as a crash and takes the chat, with no probe of a pid or a host. When
+//   the guard is not held (its connection lost), such a launch is refused
+//   as live (`LaunchLive`), and the chat is not taken.
 // - `snapshotBegin`: `set transaction isolation level repeatable read;
 //   start transaction read only`, two statements in one text. The session
 //   reads at READ COMMITTED (`./session`), where each statement of a
@@ -56,12 +73,15 @@
 // tenant and a chat as texts and makes 16 bytes only of a UUID (`parsed`,
 // in the shared store).
 
-import { Clock, Effect, Layer } from "effect"
+import { Clock, Effect, FileSystem, Layer, Schema } from "effect"
 import { SqlClient, SqlError } from "effect/sql"
 import { Chats, type Pick, StoreError } from "@everchat/core/store"
 import { chatsOf, type Dialect, only } from "@everchat/sqlite/sql"
-import type { Options } from "./client.ts"
-import { errnoOf, session } from "./session.ts"
+import { check, type WrongSchema } from "./check.ts"
+import { client, type Options, POOL } from "./client.ts"
+import { type Config, Credentials, type CredentialsFailed } from "./config.ts"
+import { Guard, type GuardTaken, takeGuard } from "./guard.ts"
+import { errnoOf, sessionOver } from "./session.ts"
 
 // The text after a select of the keys that a write then changes.
 const FOR_UPDATE = " for update"
@@ -90,8 +110,13 @@ const matched = (header: unknown): Effect.Effect<number> => {
   return typeof count === "number" ? Effect.succeed(count) : Effect.die(new Error("the driver gave no count of an update's rows"))
 }
 
-// MariaDB's dialect.
-export const MARIADB: Dialect = {
+// The error that the store logs when its guard is not held.
+const notHeld = Effect.logError("the guard of this process is not held: a launch that is not ended is taken as live").pipe(
+  Effect.annotateLogs("source", "mariadb")
+)
+
+// MariaDB's dialect, with the guard of this process.
+export const mariadbDialect = (guard: typeof Guard.Service): Dialect => ({
   forUpdate: FOR_UPDATE,
   pickOf: (sql, pick) =>
     Effect.gen(function*() {
@@ -118,8 +143,9 @@ export const MARIADB: Dialect = {
         cause: new Error("the store on MariaDB has no version number: SQLite's data_version has no counterpart there")
       })
     ),
-  // No probe: the lease, a later batch, decides who holds a chat.
-  ownerLive: () => Effect.succeed(false),
+  // No probe: the guard decides whether a launch's process is gone.
+  ownerLive: () =>
+    Effect.flatMap(guard.held, (held) => (held ? Effect.succeed(false) : Effect.as(notHeld, true))),
   snapshotBegin: "set transaction isolation level repeatable read; start transaction read only",
   beforeWrite: (sql, bound) =>
     bound === null
@@ -131,11 +157,65 @@ export const MARIADB: Dialect = {
           return yield* new StoreError({ op: "lock", cause: new Error("the chat is not there: its row is gone") })
         }
       })
+})
+
+// The tag `Chats` over the `SqlClient` and the `Guard` in the context, with
+// no start's check.
+export const chatsLayerNoDatabase: Layer.Layer<Chats, never, SqlClient.SqlClient | Guard> = Layer.effect(
+  Chats,
+  Effect.gen(function*() {
+    const sql = yield* SqlClient.SqlClient
+    const guard = yield* Guard
+    return chatsOf(sql, mariadbDialect(guard))
+  })
+)
+
+// The tag `Chats` over the server of `options`, the product's: the start's
+// check of the schema against `texts` (each table's file, by its name),
+// then the guard of `options.schema`, then `Chats`. The pool has
+// `options.pool` connections for the store, and one more, the guard's. Its
+// build fails with the client's `SqlError`, `WrongSchema` or `GuardTaken`.
+export const chatsLayer = (
+  options: Options & { readonly schema: string },
+  texts: Readonly<Record<string, string>>
+): Layer.Layer<Chats, SqlError.SqlError | WrongSchema | GuardTaken> =>
+  Layer.effect(
+    Chats,
+    Effect.gen(function*() {
+      const sql = yield* SqlClient.SqlClient
+      yield* check(texts)
+      const guard = yield* takeGuard(options.schema)
+      return chatsOf(sql, mariadbDialect(guard))
+    })
+  ).pipe(Layer.provide(sessionOver), Layer.provide(client({ ...options, pool: (options.pool ?? POOL) + 1 })))
+
+// The certificate authorities' file of a config could not be read. It
+// names the field and the platform's reason, never the path or the text.
+export class CaUnreadable extends Schema.TaggedError<CaUnreadable>()("CaUnreadable", {
+  reason: Schema.String
+}) {
+  override get message() {
+    return `the file of server.tls.ca could not be read (${this.reason})`
+  }
 }
 
-// The tag `Chats` over the `SqlClient` in the context.
-export const chatsLayerNoDatabase = Layer.effect(Chats, Effect.map(SqlClient.SqlClient, (sql) => chatsOf(sql, MARIADB)))
-
-// The tag `Chats` over the store's client (`session(options)`). Its build
-// fails as the client's does.
-export const chatsLayer = (options: Options) => chatsLayerNoDatabase.pipe(Layer.provide(session(options)))
+// The tag `Chats` from a config (`./config`): `chatsLayer` over its server,
+// its schema and its pool, with the user and the password of
+// `Credentials`, and with the text of its certificate authorities' file,
+// when it names one, read by `FileSystem`.
+export const chatsFromConfig = (
+  config: Config,
+  texts: Readonly<Record<string, string>>
+): Layer.Layer<Chats, SqlError.SqlError | WrongSchema | GuardTaken | CredentialsFailed | CaUnreadable, Credentials | FileSystem.FileSystem> =>
+  Layer.unwrap(Effect.gen(function*() {
+    const login = yield* (yield* Credentials).get
+    const { server } = config
+    const common = { user: login.user, password: login.password, schema: config.schema, pool: config.pool }
+    if ("socket" in server) return chatsLayer({ ...common, socket: server.socket }, texts)
+    const path = server.tls.ca
+    const fs = yield* FileSystem.FileSystem
+    const ca = path === undefined
+      ? undefined
+      : yield* fs.readFileString(path).pipe(Effect.mapError((error) => new CaUnreadable({ reason: error.reason._tag })))
+    return chatsLayer({ ...common, host: server.host, port: server.port, tls: ca === undefined ? {} : { ca } }, texts)
+  }))

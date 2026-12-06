@@ -74,9 +74,14 @@ caller's own thread), but none in a separate Worker. So do the two new
 ones: `server` is the host with no lease and no provider, and `mcp` has
 only the version of the protocol, with no client yet. And `wakeups` has
 only its first module, `./time`: the check of a zone and the parse of a
-wake-up's time. `mariadb` has only the driver's client (`./client`), the
-list of the schema's tables (`./tables`) and the start's check of a schema
-against its files (`./check`), with no store yet.
+wake-up's time. `mariadb` has the store on MariaDB (`./store`: `Chats`,
+whose product's layer runs the start's check of the schema, `./check`, then
+the guard of one process for each schema, `./guard`), its config and
+credentials' interface (`./config`), and the driver's client over a socket
+or TCP with verified TLS (`./client`), with no lease yet and no reading of
+AWS Secrets Manager; the store's user's rights are
+`schema/mariadb-admin/grants.sql`, and the hosted entry that serves it is
+`packages/local/src/hosting.ts` (`just host <config>`).
 `cloudflare` does not exist yet.
 
 Run the full check (see "Checks") before you say that a change is done.
@@ -93,8 +98,9 @@ The rest:
 - `docs/`: the design documents.
 - `schema/mariadb/`: the schema of the store on MariaDB as `.sql` files, one
   for each table, in `skeema`'s layout, which an administrator applies; no
-  code. `schema/mariadb-admin/`: the administrator's statements of rows
-  beside it (the seed of `everchat_kind`). No `.sql` file is under
+  code. `schema/mariadb-admin/`: the administrator's statements of rows and
+  rights beside it (the seed of `everchat_kind`, the grants to the user
+  `everchat`). No `.sql` file is under
   `packages/` (`packages/mariadb/AGENTS.md`, "The schema's files").
 - `docs/notes.md`: facts about the tools that cost time to find. Read it
   before you work on the store, the inspector, or their tests.
@@ -282,7 +288,7 @@ may import:
 | `@everchat/mariadb` | the store on MariaDB | `core`, `sqlite` (its entry `./sql` only), `@effect/sql-mysql2` |
 | `@everchat/codemode` | the engine: in a worker thread, or in a separate Worker | `core`, `quickjs-wasi` |
 | `@everchat/mcp` | the client of functions from outside (MCP): the load of a server's definitions, the checks, a call | `core`, `@modelcontextprotocol/client`, `@earendil-works/pi-schema` |
-| `@everchat/local` | the terminal, the shell, the files, the inspector, the executable | `core`, `openai`, `sqlite`, `codemode`, `mcp`, `wakeups`, `@modelcontextprotocol/client` (its stdio entry), `pi-tui`, `@effect/platform-bun` |
+| `@everchat/local` | the terminal, the shell, the files, the inspector, the executable; for now `everchat serve` and the hosted entry | `core`, `openai`, `sqlite`, `codemode`, `mcp`, `wakeups`, `server` and `mariadb` (the hosts, until the stack moves to `server`), `@modelcontextprotocol/client` (its stdio entry), `pi-tui`, `@effect/platform-bun` |
 | `@everchat/server` | HTTP and WebSocket, the lease, the provider | `core`, `openai`, `mariadb`, `codemode`, `mcp` |
 | `@everchat/cloudflare` | the Durable Object of a chat | `core`, `openai`, `sqlite`, `codemode` |
 | `@everchat/wakeups` | reminders and routines, optional | `core` |
@@ -407,7 +413,10 @@ Write the new code with Effect. In particular:
   may: `packages/local/src/main.ts`, and only when the screen is not up (the
   usage and what else `effect/cli` prints, the reason why the program could not
   start, and the inspector's address), and `packages/local/src/pipe.ts`, whose
-  output is the standard output. To say something about the program's own work,
+  output is the standard output. The hosted entry,
+  `packages/local/src/hosting.ts`, is a process of its own with no screen:
+  it prints its address, the reason why it could not start, and its
+  diagnostics in logfmt. To say something about the program's own work,
   log it with Effect (`Effect.logWarning`, `Effect.logError`), with the
   module's name as the annotation `source`. The logger writes it to the table
   `log` (`packages/core/src/diagnostics.ts`). That file also says where the

@@ -16,6 +16,7 @@
     "@effect/platform-bun": "4.1.2",
     "@everchat/codemode": "workspace:*",
     "@everchat/core": "workspace:*",
+    "@everchat/mariadb": "workspace:*",
     "@everchat/mcp": "workspace:*",
     "@everchat/openai": "workspace:*",
     "@everchat/server": "workspace:*",

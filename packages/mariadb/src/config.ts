@@ -1,0 +1,151 @@
+// The config of the store on MariaDB
+// ==================================
+// What a hosted build needs to reach its MariaDB server (docs/design.md,
+// "The database"), decoded with `Schema` at the boundary (`decodeConfig`),
+// and the interface of the user's name and password (`Credentials`). The
+// person writes the config by hand; the program only reads it. It holds no
+// secret: the password comes through `Credentials`.
+//
+// The form, every field required unless it says so:
+//
+//   server   one of two:
+//            { socket }            the absolute path of the server's
+//                                  socket file, on this machine
+//            { host, port, tls }   a server over TCP: `host` its name (not
+//                                  empty, no spaces), `port` a whole number
+//                                  from 1 to 65,535, and `tls`, an object:
+//                                  `ca`, optional, the path of a PEM file of
+//                                  the certificate authorities (none: the
+//                                  system's list)
+//   schema   the schema's name: 1 to 64 letters, digits or `_`
+//   pool     the most connections of the store, a whole number from 1 to
+//            `POOL_MAX`
+//
+// TLS over TCP is always on and always verified: the server's certificate
+// must chain to a certificate authority and name the host (`./client`).
+// No field turns it off: `tls` is required with `host`, and a field that
+// is not in this list is refused, at any depth (`rejectUnauthorized`,
+// `verify`, `insecure` too), as are `tls: false` and a `tls` with a socket.
+// A fault names the field's path and what is wrong, never a value.
+//
+// `Credentials`: the user and the password, through one interface (the
+// design's: the first implementation reads AWS Secrets Manager, a later
+// task's). `Credentials.fixed` gives fixed ones, for the tests and for a
+// caller that read them itself.
+
+import { Context, Effect, Layer, type Redacted, Schema, SchemaIssue } from "effect"
+
+// The most connections of a pool.
+export const POOL_MAX = 256
+
+// A schema's name, as the config takes it: no quoting is needed.
+export const SCHEMA_NAME = /^[A-Za-z0-9_]{1,64}$/
+
+// A host's name: no space, no control character.
+const HOST = /^[^\s\x00-\x1f\x7f]{1,255}$/
+
+const Path = Schema.String.check(Schema.isMinLength(1, { message: "Expected a path that is not empty" }))
+
+const TlsSchema = Schema.Struct({
+  ca: Schema.optionalKey(Path)
+})
+
+// The two forms of a server in one struct, so that each field's fault has
+// its own path; the check says which fields go together.
+const ServerSchema = Schema.Struct({
+  socket: Schema.optionalKey(Schema.String.check(Schema.makeFilter((socket) => (socket.startsWith("/") ? undefined : "Expected an absolute path")))),
+  host: Schema.optionalKey(Schema.String.check(Schema.makeFilter((host) => (HOST.test(host) ? undefined : "Expected a host's name, not empty, with no space")))),
+  port: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65_535 }, { message: "Expected a whole number from 1 to 65,535" }))),
+  tls: Schema.optionalKey(TlsSchema)
+}).check(Schema.makeFilter((server) => {
+  if (server.socket === undefined && server.host === undefined) {
+    return "Expected socket (a server on this machine) or host, port and tls (a server over TCP)"
+  }
+  if (server.socket !== undefined) {
+    if (server.host !== undefined) return { path: ["host"], issue: "Expected socket or host, not both" }
+    const wrong = (["port", "tls"] as const).filter((field) => server[field] !== undefined)
+    return wrong.length === 0 ? undefined : wrong.map((field) => ({ path: [field], issue: "Expected only with host" }))
+  }
+  const missing = (["port", "tls"] as const).filter((field) => server[field] === undefined)
+  return missing.length === 0 ? undefined : missing.map((field) => ({
+    path: [field],
+    issue: field === "tls" ? "Expected tls with host: the store connects over TCP only with verified TLS" : "Expected a port with host"
+  }))
+}))
+
+const ConfigSchema = Schema.Struct({
+  server: ServerSchema,
+  schema: Schema.String.check(Schema.makeFilter((name) => (SCHEMA_NAME.test(name) ? undefined : "Expected 1 to 64 letters, digits or _"))),
+  pool: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: POOL_MAX }, { message: `Expected a whole number from 1 to ${POOL_MAX}` }))
+})
+
+// A server as the config gives it.
+export type ConfigServer =
+  | { readonly socket: string }
+  | { readonly host: string; readonly port: number; readonly tls: { readonly ca?: string | undefined } }
+
+export interface Config {
+  readonly server: ConfigServer
+  readonly schema: string
+  readonly pool: number
+}
+
+// The config could not be used. Each fault is one line: the field's path
+// and what is wrong, never a value.
+export class ConfigRefused extends Schema.TaggedError<ConfigRefused>()("ConfigRefused", {
+  faults: Schema.Array(Schema.String)
+}) {
+  override get message() {
+    return "the config of the store on MariaDB is refused: " + this.faults.join("; ")
+  }
+}
+
+// The default messages but the unknown field's. None of them holds the
+// input: the parse does not report it.
+const format = SchemaIssue.makeFormatterStandardSchemaV1({
+  leafHook: (issue) => (issue._tag === "UnexpectedKey" ? "Unknown field" : SchemaIssue.defaultLeafHook(issue))
+})
+
+const line = (path: ReadonlyArray<PropertyKey>, what: string) => (path.length === 0 ? what : path.map(String).join(".") + ": " + what)
+
+// The config of `input` (a value of JSON), or its faults; a fault's path
+// starts with `at`, the config's place in a larger file.
+export const decodeConfig = (input: unknown, at: ReadonlyArray<string> = []): Effect.Effect<Config, ConfigRefused> => {
+  const decoded = Schema.decodeUnknownExit(ConfigSchema)(input, { errors: "all", onExcessProperty: "error" })
+  if (decoded._tag === "Success") {
+    const { pool, schema, server } = decoded.value
+    const made: ConfigServer = server.socket !== undefined
+      ? { socket: server.socket }
+      : { host: server.host!, port: server.port!, tls: server.tls!.ca === undefined ? {} : { ca: server.tls!.ca } }
+    return Effect.succeed({ server: made, schema, pool })
+  }
+  const error = decoded.cause.reasons.find((reason) => reason._tag === "Fail")?.error
+  const faults = error === undefined
+    ? [line(at, "Expected one object")]
+    : format(error.issue).issues.map((issue) => line([...at, ...(issue.path ?? []).map((part) => (typeof part === "object" ? part.key : part))], issue.message))
+  return Effect.fail(new ConfigRefused({ faults }))
+}
+
+// The user and the password of the store's connections.
+export interface Login {
+  readonly user: string
+  readonly password: Redacted.Redacted
+}
+
+// The credentials could not be read. `reason` names what failed, never a
+// value.
+export class CredentialsFailed extends Schema.TaggedError<CredentialsFailed>()("CredentialsFailed", {
+  reason: Schema.String
+}) {
+  override get message() {
+    return "the credentials of the store on MariaDB could not be read: " + this.reason
+  }
+}
+
+export class Credentials extends Context.Service<Credentials, {
+  // The user and the password, read when the store's layer is built.
+  readonly get: Effect.Effect<Login, CredentialsFailed>
+}>()("@everchat/mariadb/config/Credentials") {
+  // Fixed credentials: a test's, or ones that the caller read itself.
+  static readonly fixed = (login: Login): Layer.Layer<Credentials> => Layer.succeed(Credentials, Credentials.of({ get: Effect.succeed(login) }))
+}

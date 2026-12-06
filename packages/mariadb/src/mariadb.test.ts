@@ -34,7 +34,7 @@
 // skip, and their name says so; set with no path in it, one case fails.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { Deferred, Effect, Exit, Fiber, Layer, Option, Scope } from "effect"
+import { Deferred, Effect, Exit, Fiber, Layer, Option, Redacted, Scope } from "effect"
 import { SqlClient, SqlError, Statement } from "effect/sql"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -43,10 +43,15 @@ import { Chats, type LaunchInput, type Pick } from "@everchat/core/store"
 import { ProcessAlive } from "@everchat/sqlite/bun"
 import { change } from "@everchat/sqlite/contract/harness"
 import { uuidBytes } from "@everchat/sqlite/sql"
-import { make } from "../tests/schema.ts"
-import { type Server, serverPaths, start, VARIABLE, WAIT_MAX } from "../tests/server.ts"
-import { chatsLayer, chatsLayerNoDatabase, MARIADB } from "./mariadb.ts"
+import { HELD } from "../tests/harness.ts"
+import { make, texts } from "../tests/schema.ts"
+import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
+import { Guard } from "./guard.ts"
+import { chatsLayer, chatsLayerNoDatabase, mariadbDialect } from "./mariadb.ts"
 import { errnoOf, session } from "./session.ts"
+
+// The dialect with a guard that is held.
+const MARIADB = mariadbDialect(Guard.of({ held: Effect.succeed(true) }))
 
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
@@ -154,13 +159,15 @@ for (const server of PATHS) {
       return name
     }
 
-    const options = (name: string) => ({ socket: one().socket, user: "root", schema: name })
+    // The store's user, with its rights on the schema `name`.
+    const options = (name: string) => ({ socket: one().socket, user: USER, password: Redacted.make(PASSWORD), schema: name })
 
     // Runs `body` with `Chats` and the store's client over the schema
     // `name`, one pool for both, built for this run and closed after it,
-    // in a scope that closes at its end: how it ended.
-    const run = <A, E>(name: string, body: Effect.Effect<A, E, Chats | SqlClient.SqlClient | Scope.Scope>) =>
-      Effect.runPromise(Effect.exit(Effect.scoped(body).pipe(Effect.provide(chatsLayerNoDatabase.pipe(Layer.provideMerge(session(options(name))))))))
+    // in a scope that closes at its end, with the guard `guard` (held with
+    // none): how it ended.
+    const run = <A, E>(name: string, body: Effect.Effect<A, E, Chats | SqlClient.SqlClient | Scope.Scope>, guard: Layer.Layer<Guard> = HELD) =>
+      Effect.runPromise(Effect.exit(Effect.scoped(body).pipe(Effect.provide(chatsLayerNoDatabase.pipe(Layer.provide(guard), Layer.provideMerge(session(options(name))))))))
 
     // The rows of a query as root, one line each.
     const lines = async (name: string, query: string) => (await one().query(`use ${name}; ${query}`)).split("\n").filter((line) => line !== "")
@@ -199,7 +206,7 @@ for (const server of PATHS) {
           events: yield* reads.eventsAfter(0, 100),
           launches: yield* reads.launches(10)
         }
-      }).pipe(Effect.provide(chatsLayer(options(name))))))
+      }).pipe(Effect.provide(chatsLayer(options(name), texts())))))
       expect(ended(got).slice(0, 2)).toBe("ok")
       if (!Exit.isSuccess(got)) return
       const { chat, written, row, messages, nodes, view, turn, calls, events, launches } = got.value

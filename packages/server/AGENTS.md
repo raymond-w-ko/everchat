@@ -107,6 +107,21 @@ as text (`with { type: "text" }`, as the inspector's), with no build step;
 `tsconfig.server.d.ts` declares such an import as a text, and `crypto.subtle`
 for its script's hash.
 
+## The hosted entry
+
+The host serves the store on MariaDB with no change of its own: the
+hosted entry, `packages/local/src/hosting.ts` (`just host <config>`), gives
+`serve` the `Chats` of `@everchat/mariadb` (`chatsFromConfig`: the start's
+check of the schema, then the guard of one process for each schema), the
+stack of `packages/local/src/hosted.ts`, Bun's server with
+`serverOptions(limits)`, and the secret of tokens from its environment,
+which a backend that makes the tokens (`./backend`) shares. It lives in
+`local`, not here, because the stack does, and this package imports no
+store, no wire and no engine ("Its imports"). The package's tests that
+need it run the entry as a process: `packages/mariadb/tests/hosted.test.ts`
+(a keyed send, a restart and the replay, two tenants, two processes), which
+imports `./backend` for its tokens and chats.
+
 ## Its design
 
 `docs/host.md`: the parts and who gives what (section 1), the life of a

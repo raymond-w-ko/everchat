@@ -1,14 +1,19 @@
 `packages/mariadb/` (`@everchat/mariadb`): the store on MariaDB, for a hosted
-deployment (`docs/design.md`, "The database"). Today it holds the driver's
-client, the store's client over it, the store on MariaDB (its dialect of
-the shared store and the layers of `Chats`), the list of the schema's
-tables and the start's check of a schema against its files; the schema
-itself is `schema/mariadb/` at the root ("The schema's files"). The root
-`AGENTS.md` holds the rules for every file.
+deployment (`docs/design.md`, "The database"). Today it holds the config
+of the store and the interface of its credentials, the driver's client (a
+socket, or TCP with verified TLS), the store's client over it, the guard
+of one process for each schema, the store on MariaDB (its dialect of the
+shared store and the layers of `Chats`, the product's with the start's
+check and the guard), the list of the schema's tables and the start's check
+of a schema against its files; the schema itself and the rights of its
+user are `schema/mariadb/` and `schema/mariadb-admin/` at the root ("The
+schema's files", "The rights"). The hosted entry that serves it is
+`packages/local/src/hosting.ts`. The root `AGENTS.md` holds the rules for
+every file.
 
 ## Files and entries
 
-- `packages/mariadb/` (`@everchat/mariadb`): the store on MariaDB. Its six
+- `packages/mariadb/` (`@everchat/mariadb`): the store on MariaDB. Its eight
   entries, no `.`:
 - `./check` (`packages/mariadb/src/check.ts`): `check(texts)`, the start's
   check of the schema that the client's connection uses against each
@@ -17,30 +22,56 @@ itself is `schema/mariadb/` at the root ("The schema's files"). The root
   texts with no effect.
 - `./client` (`packages/mariadb/src/client.ts`): `client(options)`, the
   layer of the driver's client (`@effect/sql-mysql2`'s `MysqlClient`, and
-  so `effect`'s `SqlClient`) over a server's socket file, and its type
-  `Options`: `socket` (the file's path), `user`, `password` (a `Redacted`
-  text; none for a user with no password) and `schema` (none when the
-  caller names none). No option has a default: no user, schema or path is
-  in the code. A `socket` that does not start with `/` (empty, spaces, a
-  relative path) fails the layer's build with the driver's `SqlError`
-  before the driver is called. The layer's build runs the driver's
+  so `effect`'s `SqlClient`), one pool, and its type `Options`: the server,
+  either `socket` (the file's path) or `host`, `port` and `tls` (`{ ca? }`,
+  the certificate authorities as PEM text, none for the system's list);
+  `user`, `password` (a `Redacted` text; none for a user with no
+  password), `schema` (none when the caller names none) and `pool` (the
+  most connections, `POOL` = 10 with none). No other option has a default:
+  no user, schema, path or host is in the code. `driverConfig(options)` is
+  the driver's config that it builds: over TCP always TLS, verified
+  (`rejectUnauthorized`, `verifyIdentity`: mysql2 checks the host's name
+  only with it, and `minVersion` `TLS_MIN`, TLS 1.2), with no option to
+  turn it off. A `socket` that does not start with `/` (empty, spaces, a
+  relative path), an empty host or one with spaces at its ends, a port
+  that is not a whole number from 1 to 65,535 and a pool that is not a
+  whole number over 0 fail the layer's build with the driver's `SqlError`
+  before the driver is called (the driver takes an empty socket or host as
+  TCP to `localhost`, with no TLS). The layer's build runs the driver's
   `select 1`, so a server that does not answer fails it with the driver's
   `SqlError`, not a defect. The password is in no text of that error.
+- `./config` (`packages/mariadb/src/config.ts`): the config of the store
+  ("The config and the credentials"): `decodeConfig(input, at?)`, its
+  decode with `Schema`, its type `Config` and its error `ConfigRefused`
+  (each fault a field's path and what is wrong); `Credentials`, the
+  interface of the user and the password, with `Credentials.fixed`, and its
+  error `CredentialsFailed`.
+- `./guard` (`packages/mariadb/src/guard.ts`): the guard of one process for
+  each schema ("The guard"): `takeGuard(schema)` and `guardLayer(schema)`,
+  the tag `Guard` (`held`), its error `GuardTaken`, `lockName` and
+  `WAIT_TIMEOUT`.
 - `./session` (`packages/mariadb/src/session.ts`): `session(options)`, the
   store's client ("The store's client"): the layer of `effect`'s
   `SqlClient` alone, over `client(options)` with the same `Options`, through
-  which every statement of the store goes. It sets each connection's
+  which every statement of the store goes; `sessionOver`, the same over the
+  driver's client in the context (the store's layer shares that pool with
+  the guard). It sets each connection's
   session, sends bytes as bytes and gives the errors the store's classes.
   Its constants: `SQL_MODE`, `SESSION` (the text that sets a session) and
   `CONSTRAINTS` (the errors that are a `ConstraintError`); `errnoOf(error)`
   reads the server's number of an error under its reason.
 - `./store` (`packages/mariadb/src/mariadb.ts`): the store on MariaDB ("The
-  store on MariaDB"): `MARIADB`, MariaDB's `Dialect` of the shared store
-  (`@everchat/sqlite/sql`); `chatsLayerNoDatabase`, the layer of the tag
-  `Chats` over the `SqlClient` in the context (`chatsOf(sql, MARIADB)`);
-  and `chatsLayer(options)`, the same over the store's client
-  (`session(options)`, with its `Options`). No layer of `Store` or `Reads`
-  for one chat of a file: MariaDB serves only through `Chats`.
+  store on MariaDB"): `mariadbDialect(guard)`, MariaDB's `Dialect` of the
+  shared store (`@everchat/sqlite/sql`) with the guard of the process;
+  `chatsLayer(options, texts)`, the product's layer of the tag `Chats`: the
+  driver's client, the store's client, then at its build the start's check
+  of the schema against `texts` (`WrongSchema`), then the guard of
+  `options.schema` (`GuardTaken`); `chatsFromConfig(config, texts)`, the
+  same from a `Config`, with `Credentials` and `FileSystem` (the
+  authorities' file; `CaUnreadable`); and `chatsLayerNoDatabase`, `Chats`
+  over the `SqlClient` and the `Guard` in the context, with no check, for
+  the tests and the comparison. No layer of `Store` or `Reads` for one chat
+  of a file: MariaDB serves only through `Chats`.
 - `./tables` (`packages/mariadb/src/tables.ts`): `TABLES`, the names of the
   19 tables, as a constant list in the order of the `create table`
   statements of SQLite's schema (an order in which each table's references
@@ -49,27 +80,37 @@ itself is `schema/mariadb/` at the root ("The schema's files"). The root
 - `./testing` (`packages/mariadb/tests/server.ts`): the tests' help, as
   sqlite's `./testing` is: `start`, which starts a private MariaDB server
   for a test ("The servers of the checks"), with options of `mariadbd`
-  that a case adds after the helper's own (the check's `--log-bin`). A file under the package's
+  that a case adds after the helper's own (the check's `--log-bin`), and
+  makes the store's user on it (`USER`, `everchat`, with the tests'
+  `PASSWORD`). A file under the package's
   `tests/` is a test to `tools/graph.ts`, so it may import any built-in.
 - `packages/mariadb/tests/schema.ts` (no entry): the tests' help of the
   schema, the one way in which a test of the package gets one: `texts()`,
   each table's file by its name; `seed()`, the seed's text; and
+  `grants()`, the grants' text; and
   `make(server, name)`, which makes the schema `name` on a server of
   `tests/server.ts` (as its root), runs each table's file in the order of
-  `TABLES` with `foreign_key_checks = 1`, then the seed, all in one run of
-  the client; a failure names the table's file, or the seed, by the line
-  that the client names.
+  `TABLES` with `foreign_key_checks = 1`, then the seed, then the grants,
+  all in one run of the client; a failure names the table's file, the
+  seed or the grants, by the line that the client names.
 - `packages/mariadb/tests/harness.ts` (no entry): `mariadbHarness()`, the
   `Harness` of the store's contract on MariaDB, with `open(server)` and
   `close()` of the server that its new places are on ("The contract on
-  MariaDB"). It makes a schema from `texts()` and `seed()` itself, on its
-  own connection.
+  MariaDB"). It makes a schema from `texts()`, `seed()` and `grants()`
+  itself, on its own connection. `HELD`, the layer of a guard that is held,
+  which its stores take (a place is a schema of its own, and the suites open
+  a place's reads inside its store).
+- `packages/mariadb/tests/hosted.test.ts`: the hosted entry end to end
+  ("The hosted entry, end to end").
 - The tests of one module sit next to it, in `packages/mariadb/src/`; the
   helper's own tests are `packages/mariadb/tests/server.test.ts`. The tests
   of the schema's files are `packages/mariadb/src/tables.test.ts`, and those
   of the start's check `packages/mariadb/src/check.test.ts`, and those of
   the store's client `packages/mariadb/src/session.test.ts`, and those of
-  the store `packages/mariadb/src/mariadb.test.ts`. The store's contract
+  the store `packages/mariadb/src/mariadb.test.ts`; the config's
+  `packages/mariadb/src/config.test.ts`, the guard's and the product's
+  layer's `packages/mariadb/src/guard.test.ts`, and the user's rights
+  `packages/mariadb/src/grants.test.ts`. The store's contract
   runs on MariaDB in `packages/mariadb/src/store.test.ts` (the store's
   cases and the reads' cases) and `packages/mariadb/src/tenant.test.ts`
   (the cases of two tenants, and MariaDB's own: the shape and the
@@ -85,14 +126,10 @@ Each of these is a later bead of the plan of the store on MariaDB
   driver's client (`./client`) sets nothing of the session; the store's
   client (`./session`) sets it, and holds no SQL of the store and no
   dialect.
-- No store calls the start's check yet: the store's layer will, at its
-  build.
-- No config yet: the caller names the socket, the user and the schema.
-- No lease yet, and no stage rule: two processes on one chat are not
-  refused yet ("The store on MariaDB").
-- No host and port: a connection over TCP needs TLS, which comes with the
-  config. So a socket's path that is not absolute is refused, since the
-  driver takes an empty one as TCP to port 3306 with no TLS.
+- No lease yet, and no stage rule: the guard refuses a second process on
+  a schema at its start ("The guard"), but it fences no write.
+- No implementation of `Credentials` that reads AWS Secrets Manager (a
+  later task's): the hosted entry reads the environment in its place.
 
 ## Its imports
 
@@ -107,7 +144,9 @@ or of Node. `tools/graph.ts` holds it:
   besides the package's own files.
 - The rows of the core, sqlite, codemode, server, mcp and wakeups there
   forbid `packages/mariadb/`, so only `packages/local` may import the
-  package today. The hosted entry is a later plan's.
+  package today: its hosted entry, `packages/local/src/hosting.ts`. The
+  package's tests import `@everchat/server` (its `./backend`, for a token
+  and a chat), a development dependency.
 
 The type program `packages/mariadb/tsconfig.json` checks its sources and
 its tests with the Bun types. The driver's declarations need Node's types,
@@ -151,7 +190,10 @@ test, from a server's Nix output path (`start(server, under)`):
 - on a socket file in that directory, with no TCP port
   (`--skip-networking`), and with no option file of the machine
   (`--no-defaults`);
-- as a server whose root has no password and reaches only the socket.
+- as a server whose root has no password and reaches only the socket;
+- with the store's user, `everchat` (`'everchat'@'%'`, the tests'
+  password `PASSWORD`), made once the server answers, with no right until a
+  schema's grants (`tests/schema.ts`).
 
 It gives the socket's path, the version, `query`, which runs SQL as root
 with the server's own client, and `stop`, which also removes the server's
@@ -253,14 +295,15 @@ set of files at the root of the repository, not in the package:
   makes each id from a UUID before a statement. No view, no trigger.
 - `schema/mariadb-admin/` holds the administrator's statements that are
   rows or rights, beside `skeema`'s tree (whose `lint` warns of a file of
-  rows): today `seed.sql`, the 8 rows of `everchat_kind` (the ids and names
+  rows): `grants.sql`, the rights of the store's user ("The rights"), and
+  `seed.sql`, the 8 rows of `everchat_kind` (the ids and names
   of `KINDS`). It names no schema (the administrator's client does), and it
   can run again: it adds each row that is not there, changes no row that
   is, and gives no error. It is no `insert ignore` (which cuts a text with
   no error), no `replace` and no upsert.
 
 An administrator applies them: `skeema push` in `schema/mariadb/`, then the
-seed. The server build never changes the schema. No `.sql` file is under
+seed, then the grants (once the user is there). The server build never changes the schema. No `.sql` file is under
 `packages/`: Bun runs a `.sql` file as code when a file loads it in some
 ways, so `tools/graph.ts` has no rule for one, a `.sql` file under a
 package is a fault of `just check`, and no file of a package names one by
@@ -417,10 +460,13 @@ deployment's chats are made, opened and read on a MariaDB server through
   values is one update, leaves one row and gives no error.
 - **`version`** fails with a `StoreError` that says that the store on
   MariaDB has no such number (`Reads.version` is SQLite's `data_version`).
-- **`ownerLive`** is always false: a launch that is not ended is of an
-  owner that lost the chat, and `open` closes it as a crash and takes the
-  chat, with no probe of a pid or a host. The lease makes this true for
-  two processes.
+- **`ownerLive`** is the opposite of the guard's `held` ("The guard"): while
+  the process holds its guard, it is the one process on the schema, so a
+  launch that is not ended is of a process that is gone, and `open` closes
+  it as a crash and takes the chat, with no probe of a pid or a host. When
+  the guard is not held (its connection lost), such a launch is refused as
+  live (`LaunchLive`: the host's `409 chat_elsewhere`), and the store logs
+  an error (`source` `mariadb`).
 - **`snapshotBegin`**, the text that begins a snapshot's transaction
   (`Reading.snapshot`), is `set transaction isolation level repeatable
   read; start transaction read only`. The session reads at READ COMMITTED,
@@ -456,22 +502,143 @@ of the server.
 
 What the first version does not have:
 
-- No lease: two processes on one chat are not refused yet; the second
-  closes the first's launch as a crash and takes the chat.
+- No lease: the guard refuses a second process at its start, and a
+  process that lost its guard takes no chat with an open launch; a process
+  that lost it still writes the chats that it holds.
 - No second run of a transaction after 1213, 1205 or a lost connection:
   the write fails with a `StoreError` whose cause holds the driver's
   error, and wrote nothing. A lock's wait is the server's
   `innodb_lock_wait_timeout`.
 - No limit `store` (SQLite's `Database.Limits`): a call waits as long as
-  the server's own waits.
-- No start's check at the layer's build yet, and no config.
+  the server's own waits, and a wait for a connection of a full pool as
+  long as mysql2's queue (no bound).
+
+## The config and the credentials
+
+`src/config.ts` decodes the config of the store with `Schema`
+(`decodeConfig`), at the boundary; the person writes it, the program only
+reads it, and it holds no secret. The form, each field required:
+
+- `server`: one of two. `{ socket }`, the absolute path of the server's
+  socket file; or `{ host, port, tls }`, a server over TCP: `host` its
+  name (not empty, no space), `port` a whole number from 1 to 65,535, and
+  `tls` an object with `ca` optional, the path of a PEM file of the
+  certificate authorities (none: the system's list).
+- `schema`: the schema's name, 1 to 64 letters, digits or `_`.
+- `pool`: the most connections of the store, from 1 to `POOL_MAX` (256).
+  The pool has one connection more, the guard's.
+
+TLS over TCP is always on and verified ("Files and entries", `./client`):
+`tls` is required with `host`, `tls: false` is refused, and a field that is
+not in the list is refused at any depth (`rejectUnauthorized`, `verify`,
+`insecure` too). A fault is the field's path and what is wrong, never a
+value. The server's name is checked against its certificate, so a
+deployment names its server by the name of its certificate, not by an
+address.
+
+`Credentials` is the interface of the user and the password (`get`, read
+once, at the build of the store's layer), as the design says ("One database
+user"): `Credentials.fixed` gives fixed ones (the tests'); the hosted entry
+reads two variables of its environment (`packages/local/src/hosting.ts`)
+until the implementation over AWS Secrets Manager, a later task's.
+
+`chatsFromConfig(config, texts)` (`./store`) is the store's layer of a
+config: the credentials, the authorities' file (read by `FileSystem`;
+`CaUnreadable` names the field and the platform's reason), then
+`chatsLayer`.
+
+## The guard
+
+One process at a time serves a schema (G-lite: the lease of task G
+replaces it). `chatsLayer`, after the start's check, takes the server's
+named lock `everchat-<schema>` (`lockName`) with `get_lock(name, 0)`, on one
+connection of the pool that the guard keeps out of the pool for the
+layer's life, with its `wait_timeout` at the server's most (`WAIT_TIMEOUT`):
+the server would close an idle connection after its `wait_timeout`, and
+free the lock. When another connection holds the lock, the build fails with
+`GuardTaken`, and the process does not start. At the layer's end the guard
+frees the lock, then gives the connection back.
+
+`held`, on the guard's connection (`is_used_lock(name) =
+connection_id()`), uninterruptible (a kill that takes too long destroys
+the connection, and the lock), false on any failure, is what the dialect's
+`ownerLive` asks ("The store on MariaDB"): a launch that is not ended is
+taken as a crash only while the guard is held. A server that drops the
+guard's connection (a kill, a restart, a network fault) frees the lock;
+then the process takes no chat with an open launch, and a second process
+may start. The guard fences no write: that is the lease's.
+
+The cases: `src/guard.test.ts` (a second take refused, another schema's
+passing, the lock freed at the end and at a killed connection, the layer's
+check before the guard, the takeover with the guard held and refused with
+it lost), and two processes in `tests/hosted.test.ts`.
+
+## The rights
+
+`schema/mariadb-admin/grants.sql` is the administrator's grants to the one
+user `everchat`, each table by its name, on the schema that the client
+names (no `on <schema>.*`: the user reads, writes, makes, alters and drops
+no table that is not EverChat's). From `docs/schema.html`, section 1:
+
+| Tables | Rights |
+| --- | --- |
+| `everchat_tenant`, `everchat_pick`, `everchat_head`, `everchat_turn_item`, `everchat_msg`, `everchat_image`, `everchat_msg_image`, `everchat_node`, `everchat_usage`, `everchat_event` | `select, insert` |
+| `everchat_kind` | `select` (the seed fills it) |
+| `everchat_log` | `select, insert, delete` (the old diagnostics at a launch) |
+| `everchat_chat` | `select, insert, update (pick, goal, draft, taken, seq, wakeups, updated)` |
+| `everchat_launch` | `select, insert, update (ended, why)` |
+| `everchat_turn` | `select, insert, update (status, ended, why)` |
+| `everchat_call` | `select, insert, update (status, output, size, shown, pgid, ended)` |
+| `everchat_view` | `select, insert, update (parts, batch, updated)` |
+| `everchat_approval` | `select, insert, update (status, who, answer, answered, output, ended, msg, updated)` |
+| `everchat_wake` | `select, insert, update (due, slot, pending, missed, fired, last_turn, settled, failed, stopped, why, stop_call, updated)` |
+
+So no update of the log and of the other tables that refuse one, no update
+of a row's chat, key or tenant (by any name, `_rowid` too), no delete of a
+parent of a cascade (a tenant, a chat, a launch, a head, a turn, a call, an
+image) and no `replace` (it needs delete). The start's check needs
+`select` only.
+
+`tests/server.ts` makes the user (`'everchat'@'%'`) on each private server,
+`tests/schema.ts` and the harness run the grants on each schema, and the
+store's tests (the contract, `src/mariadb.test.ts`, `src/guard.test.ts`,
+the comparison, `tests/hosted.test.ts`) run as that user. `src/grants.test.ts`
+proves what passes (the check, a read and an insert of each table, each
+column's update, the old diagnostics' delete) and what is refused, each
+with the server's number: an update of each table that refuses one (1142),
+of a column that does not change (1143), a delete of each table but the
+log of diagnostics (1142), a `replace`, an insert of a kind, a read and an
+update of a table of the product in the same schema (and `show tables`
+does not list it), and a table made, altered, dropped or truncated.
+
+## The hosted entry, end to end
+
+`tests/hosted.test.ts` runs the hosted entry
+(`packages/local/src/hosting.ts`) as a process, by its path, on a private
+server, as the store's user, with a fake vendor on this machine, over HTTP:
+
+- two tenants, each with a chat; a message with a key into each, both
+  `200` with the same numbers (`n` 1, message 0); the turns' ends; the
+  host's stop (SIGTERM) and a new host; the same key again gives the same
+  numbers with `repeat`; each chat's events from 0 are numbered 1, 2, ...
+  with no hole, with one `accepted`; each chat's messages are 0 and 1, each
+  with its own text; a token of one tenant gets `404` for the other's chat,
+  also one that names it; each launch ended (`exit`), none as a crash;
+- two processes: a second refuses to start (code 1, `GuardTaken`'s line)
+  while the first serves; after the first is killed (SIGKILL: its launch
+  stays open, its lock goes with its connection) a new one starts, and its
+  message closes the dead launch as a crash.
+
+It runs in the MariaDB tier (the package's files). `just land` runs that
+tier for a change of `packages/mariadb`, not of `local` or `server`: the
+entry's own files run it in `just full`.
 
 ## The start's check
 
 The server build never changes the schema: an administrator applies the
 files. What keeps a build from work on a schema that is not its own is
-`check(texts)` (`src/check.ts`), which the store's layer will run at its
-build: an effect that needs `effect`'s `SqlClient`, ends with nothing when
+`check(texts)` (`src/check.ts`), which the product's layer of the store
+(`chatsLayer`) runs at its build, before the guard: an effect that needs `effect`'s `SqlClient`, ends with nothing when
 the schema that the client's connection uses is the files', and fails with
 `WrongSchema` when it is not. Another failure of a statement is the
 driver's `SqlError`, passed on.
@@ -575,7 +742,10 @@ other.
   `opts.pick`), then `Chats.store` with `opts.launch`, in one scope;
   `withChats` gives `Chats` over the place; `withReads` gives `Chats.reads`
   of the place's one chat. `alive` is not read: the store on MariaDB has
-  no probe of a pid. `rows` and `write` are plain SQL in the place as the
+  no probe of a pid, and its guard is `HELD`. The store's layers connect
+  as the store's user (`everchat`), with the rights of
+  `schema/mariadb-admin/grants.sql`, which the making of each place runs.
+  `rows` and `write` are plain SQL in the place as the
   server's root, a blob back as a `Uint8Array` and a DECIMAL (a `sum`) as a
   number; `copy(from)` is a new schema from the files with every row of
   `from`, ids too, each table's rows in the order of `TABLES` with the
@@ -618,20 +788,22 @@ other.
   error (a `SqlError`), holds its class only (the error's `_tag` and `op`,
   and the reason's `_tag`) and no text of the driver: MariaDB's text of a
   duplicate key holds the key's values, the chat's row number among them.
-- **What is not proved here.** The user of every connection is the
-  server's root: the rights of a hosted deployment's user (its DELETE and
-  UPDATE, `docs/schema.html`, section 1) are the next batch's. No lease:
-  two processes on one chat are not refused, so the suites' live launches
-  of other chats prove only that a store does not touch them.
+- **What is not proved here.** The rights themselves ("The rights": their
+  own cases). No lease and a guard that is held: two processes on one chat
+  are not refused here, so the suites' live launches of other chats prove
+  only that a store does not touch them.
 
 ## Its check
 
 The scoped check of the package (the root `AGENTS.md`, "Checks"):
 `just scoped packages/mariadb/src/check.test.ts
 packages/mariadb/src/client.test.ts packages/mariadb/src/compare.test.ts
+packages/mariadb/src/config.test.ts packages/mariadb/src/grants.test.ts
+packages/mariadb/src/guard.test.ts
 packages/mariadb/src/mariadb.test.ts packages/mariadb/src/session.test.ts
 packages/mariadb/src/store.test.ts packages/mariadb/src/tables.test.ts
-packages/mariadb/src/tenant.test.ts packages/mariadb/tests/server.test.ts`,
+packages/mariadb/src/tenant.test.ts packages/mariadb/tests/hosted.test.ts
+packages/mariadb/tests/server.test.ts`,
 where the cases on a server skip. `src/compare.test.ts` is the comparison
 of the two stores.
 The cases of the store (`src/mariadb.test.ts`) are all on a server: one of

@@ -66,8 +66,13 @@
 //     open on a pooled connection.
 // - No stream: the store runs none, and `executeStream` fails.
 //
+// `session(options)` builds its own driver's client (`./client`);
+// `sessionOver` takes the one in the context, so that the store's layer
+// (`./store`) shares that pool with the guard (`./guard`).
+//
 // What it is not: no statement of the store, no dialect, and no limit of a
-// lock's wait (the server's own holds); no TCP and no TLS (`./client`).
+// lock's wait (the server's own holds); the server, TCP and TLS are the
+// driver's client's (`./client`).
 
 import { MysqlClient } from "@effect/sql-mysql2"
 import { Effect, Layer, Stream } from "effect"
@@ -241,20 +246,23 @@ const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>): SqlConnect
     )
   })
 
-// The store's client over the server's socket file: `SqlClient` alone. Its
-// build fails as `client(options)`'s does.
-export const session = (options: Options): Layer.Layer<SqlClient.SqlClient, SqlError.SqlError> =>
-  Layer.effect(
-    SqlClient.SqlClient,
-    Effect.gen(function*() {
-      const driver = yield* MysqlClient.MysqlClient
-      return yield* SqlClient.make({
-        driver: "mysql2",
-        acquirer: acquirer(driver, new WeakSet()),
-        compiler: MysqlClient.makeCompiler(),
-        releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
-        isTransaction,
-        spanAttributes: [["db.system.name", "mysql"]]
-      })
+// The store's client over the driver's client in the context: `SqlClient`
+// alone, over that one pool.
+export const sessionOver: Layer.Layer<SqlClient.SqlClient, never, MysqlClient.MysqlClient> = Layer.effect(
+  SqlClient.SqlClient,
+  Effect.gen(function*() {
+    const driver = yield* MysqlClient.MysqlClient
+    return yield* SqlClient.make({
+      driver: "mysql2",
+      acquirer: acquirer(driver, new WeakSet()),
+      compiler: MysqlClient.makeCompiler(),
+      releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
+      isTransaction,
+      spanAttributes: [["db.system.name", "mysql"]]
     })
-  ).pipe(Layer.provide([client(options), Reactivity.layer]))
+  })
+).pipe(Layer.provide(Reactivity.layer))
+
+// The store's client over the server of `options`: `SqlClient` alone. Its
+// build fails as `client(options)`'s does.
+export const session = (options: Options): Layer.Layer<SqlClient.SqlClient, SqlError.SqlError> => sessionOver.pipe(Layer.provide(client(options)))

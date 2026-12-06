@@ -54,6 +54,9 @@
 // so a start never copies one that is not whole, and two processes that
 // make it at once both end with the same one. Unset, each start installs.
 //
+// Once the server answers, `start` makes the store's user (`USER`, with
+// the tests' `PASSWORD`, at any host: `'everchat'@'%'`), with no right yet.
+//
 // It gives the socket's path, the version, `query`, which runs SQL as the
 // server's root with the server's own client (`<path>/bin/mariadb`), and
 // `stop`: SIGTERM, then a wait until the process is gone, then the removal
@@ -107,6 +110,12 @@ export const SOCKET_MAX = 107
 // that a stop waits for its end, in ms: a bound against a hang, no
 // measure of speed.
 export const WAIT_MAX = 120_000
+
+// The store's user that `start` makes on each server, as a deployment's
+// administrator does (`schema/mariadb-admin/grants.sql` names it), with the
+// tests' password. Its rights come with each schema (`./schema.ts`).
+export const USER = "everchat"
+export const PASSWORD = "everchat-tests"
 
 // The servers' paths that `env` gives: none when the variable is not set,
 // or holds only spaces.
@@ -372,6 +381,12 @@ export const start = async (server: string, under: string, extra: ReadonlyArray<
           throw new Error(`The statement failed on ${server}: ${done.err.trimEnd()}`)
         }
         return done.out
+      }
+      try {
+        await query(`create user ${USER} identified by '${PASSWORD}'`)
+      } catch (cause) {
+        await stop().catch(() => undefined)
+        throw cause
       }
       return { path: server, dir, socket, pid: child.pid, version: first.out.trim(), query, stop }
     }

@@ -18,7 +18,11 @@
 //   defect, as on SQLite. `withChats`: the tag `Chats` over the place.
 //   `withReads`: `Chats.reads` of the place's one chat; with none, a
 //   `StoreError` (op `open`), as SQLite's reads. `alive` is not read: the
-//   store on MariaDB has no probe of a pid (its `ownerLive` is false).
+//   store on MariaDB has no probe of a pid; its guard is `HELD`, so its
+//   `ownerLive` is false.
+// - The store's layers connect as the store's user (`USER` of
+//   `./server.ts`), with the rights of `schema/mariadb-admin/grants.sql`,
+//   which each place's making runs; `rows`, `write` and `copy` as root.
 // - `rows`, `write`: plain SQL in the place, as the server's root, a blob
 //   back as a `Uint8Array`. `copy(from)`: a new schema from the files, with
 //   every row of `from`, ids too: each table's rows in the order of
@@ -37,9 +41,6 @@
 // - A failed `open` leaves nothing: when a statement after the connection's
 //   reservation fails, `open` closes its scope (and so the connection)
 //   before it fails, and `close` after it has nothing to close.
-//
-// The user of every connection is the server's root: the rights of a
-// hosted deployment's user are not proved here.
 //
 // The cost: no client process for each call. For each server the harness
 // keeps one connection of the driver as root, with the store's session
@@ -62,17 +63,24 @@
 // `afterAll`, before the server's stop) closes the connection.
 
 import { MysqlClient } from "@effect/sql-mysql2"
-import { Effect, Exit, Layer, Option, Scope } from "effect"
+import { Effect, Exit, Layer, Option, Redacted, Scope } from "effect"
 import * as Reactivity from "effect/reactivity/Reactivity"
 import { SqlClient, type SqlConnection } from "effect/sql"
 import { Chats, type Options, Reads, Store, StoreError } from "@everchat/core/store"
 import { type Harness, options } from "@everchat/sqlite/contract/harness"
 import { uuidText } from "@everchat/sqlite/sql"
+import { Guard } from "../src/guard.ts"
 import { chatsLayerNoDatabase } from "../src/mariadb.ts"
 import { SESSION, session } from "../src/session.ts"
 import { TABLES } from "../src/tables.ts"
-import { seed, texts } from "./schema.ts"
-import type { Server } from "./server.ts"
+import { grants, seed, texts } from "./schema.ts"
+import { PASSWORD, type Server, USER } from "./server.ts"
+
+// The guard of a store's layer of the harness: held. A place is a schema of
+// its own, and the suites open a place's reads inside its store (two
+// layers at once), which the real guard (`../src/guard.ts`, one process
+// for each schema) would refuse; its own tests prove it.
+export const HELD = Layer.succeed(Guard, Guard.of({ held: Effect.succeed(true) }))
 
 // The tenant of a place's first launch, as the local file's is made once.
 export const TENANT = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c"
@@ -130,8 +138,9 @@ export const mariadbHarness = () => {
     return place
   }
 
-  // Makes the schema `name` with each table's file, and the seed when
-  // `seeded`. On the root's connection, inside a run of `serial`.
+  // Makes the schema `name` with each table's file, the seed when `seeded`,
+  // and the grants to the store's user. On the root's connection, inside a
+  // run of `serial`.
   const makeSchema = async (root: Root, name: string, seeded: boolean) => {
     await statement(root, `create database ${quoted(name)} default character set utf8mb4 collate utf8mb4_nopad_bin`)
     await statement(root, `use ${quoted(name)}`)
@@ -145,6 +154,7 @@ export const mariadbHarness = () => {
       }
     }
     if (seeded) await statement(root, seed())
+    await statement(root, grants())
   }
 
   // The place's schema, made at its first use. The making is read and set
@@ -165,9 +175,13 @@ export const mariadbHarness = () => {
     })
   }
 
-  // The store's layer over the place: `Chats`, and the store's client.
+  // The store's layer over the place, as the store's user: `Chats`, and
+  // the store's client.
   const layer = (name: string) =>
-    chatsLayerNoDatabase.pipe(Layer.provideMerge(session({ socket: placeOf(name).root.server.socket, user: "root", schema: name })))
+    chatsLayerNoDatabase.pipe(
+      Layer.provide(HELD),
+      Layer.provideMerge(session({ socket: placeOf(name).root.server.socket, user: USER, password: Redacted.make(PASSWORD), schema: name }))
+    )
 
   // The place's one tenant, and its one chat when it has one, by the
   // store's client (as SQLite's local layers find the file's chat).
