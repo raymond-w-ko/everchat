@@ -129,7 +129,9 @@ mariadb_118 := "/nix/store/dzxs9nkr6zyqi580gbcivncpz2n7bixl-mariadb-server-11.8.
 # of its own, each file isolated as with `--isolate`); a file starts one
 # server at a time, or more (tests/server.test.ts starts up to three at
 # once). The run held 1.5 to 1.8 GB at its peak, under the 3 GB cap of a
-# test run.
+# test run. The 2 is fixed by design, and `workers` does not apply here:
+# each file starts its own servers, so the count of files at one time is
+# bound by memory and by the count of servers, not by the cores.
 # The tests on private MariaDB servers, of 10.11 and of 11.8.
 test-mariadb: mariadb-servers
     #!/usr/bin/env sh

@@ -134,7 +134,9 @@ The rest:
   tests on the executable in 16 s, and 916 tests on MariaDB in 110 to
   115 s, the longest. One tier after another, the run takes about 170 s;
   before ec-3, with each tier's files one after another, 483 s.
-  `just workers=<n> full` sets the count of workers.
+  `just workers=<n> full` sets the count of workers of the unit and build
+  tiers; the MariaDB tier keeps its 2 files at one time by design (each
+  file starts its own servers).
 - Full check of one file: `just alone`, with the file's path from the root
   as its one argument (`just alone packages/server/src/reads.test.ts`). It
   runs the tests of that file as `just full` runs them, with no check of
