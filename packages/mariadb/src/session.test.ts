@@ -7,19 +7,23 @@
 //
 // A session's value is proved against a server that has another: before a
 // connection of a layer opens, each server's global value differs from the
-// session's for each of the four things that the session sets (`GLOBAL`:
+// session's for each of the five things that the session sets (`GLOBAL`:
 // an empty mode, `sql_quote_show_create` 0, a time zone that is not
-// `+00:00`, READ-COMMITTED), so a connection has the session's values only
-// if the layer set them; the servers' own defaults (quoting on, and
-// REPEATABLE-READ) would hide a session that leaves one out. The expected
-// values stay the test's own literals (`WANT`). The root's own connections
-// (`query`: a schema's making, a count, a kill, a change or a read of a
-// row, each a statement of its own) rely on none of the four.
+// `+00:00`, autocommit 0, READ-COMMITTED), so a connection has the
+// session's values only if the layer set them; the servers' own defaults
+// (quoting on, autocommit on, and REPEATABLE-READ) would hide a session
+// that leaves one out. The expected values stay the test's own literals
+// (`WANT`). The root's own connections (`query`: a schema's making, a
+// count, a kill, a change or a read of a row, each a statement of its own)
+// rely on none of the five: each of their writes ends with its own
+// `commit`.
 //
 // - The session (R13): every connection of a full pool, inside a
 //   transaction and outside, and one that the pool makes after the server's
 //   root killed one, has the mode (the test's own four words), the quoting,
-//   the time zone and the isolation; the session's two `set` statements run
+//   the time zone, autocommit and the isolation; a plain read outside a
+//   transaction leaves none open on its connection, and the next read
+//   there sees another connection's commit; the session's two `set` statements run
 //   at a connection's first use and none after it, counted by the server's
 //   `Com_set_option`; strict mode by what it does, on each connection of a
 //   full pool, in a transaction and outside: a value too long for its
@@ -38,7 +42,9 @@
 //   back, and the next transaction commits its own row alone; after a
 //   deadlock that a body catches, at depth 1 and at depth 2, nothing is
 //   written: the next statement is not sent, and fails with the deadlock's
-//   error, whether the body then ends well or fails. Rolled back after
+//   error, whether the body then ends well or fails; nor is a write of the
+//   same transaction that waited, in another fiber, behind the statement
+//   that the deadlock ended. Rolled back after
 //   1213, after 1205, and on 11.8 after 1020 (on 10.11 the same steps give
 //   the new row and no error); the pool's next statement runs. In a
 //   nested transaction: a deadlock of a statement at depth 1, 2 and 3 ends
@@ -104,23 +110,24 @@ const nonEmpty = (all: ReadonlyArray<Record<string, unknown>>): Rows => {
 const bytes = (...values: ReadonlyArray<number>) => new Uint8Array(values)
 
 // A session's values, as one row reads them.
-const SESSION_SQL = "select connection_id() as id, @@session.sql_mode as mode, @@session.sql_quote_show_create as quote, @@session.time_zone as zone, @@session.tx_isolation as isolation"
+const SESSION_SQL = "select connection_id() as id, @@session.sql_mode as mode, @@session.sql_quote_show_create as quote, @@session.time_zone as zone, @@session.autocommit as autocommit, @@session.tx_isolation as isolation"
 interface Session {
   readonly id: number
   readonly mode: string
   readonly quote: number
   readonly zone: string
+  readonly autocommit: number
   readonly isolation: string
 }
 // The server writes a mode's words in its own order: compared as a set.
 const words = (mode: string) => mode.split(",").sort()
 // The mode of H2, in the test's own words.
 const MODE = ["STRICT_ALL_TABLES", "SIMULTANEOUS_ASSIGNMENT", "ERROR_FOR_DIVISION_BY_ZERO", "NO_ENGINE_SUBSTITUTION"]
-const WANT = { mode: words(MODE.join(",")), quote: 1, zone: "+00:00", isolation: "REPEATABLE-READ" }
+const WANT = { mode: words(MODE.join(",")), quote: 1, zone: "+00:00", autocommit: 1, isolation: "REPEATABLE-READ" }
 const withoutId = ({ id: _, mode, ...rest }: Session) => ({ mode: words(mode), ...rest })
 // The servers' global values, set before a layer's connection opens: each
 // one another than the session's (the file's head).
-const GLOBAL = { mode: "", quote: 0, zone: "+05:30", isolation: "READ-COMMITTED" }
+const GLOBAL = { mode: "", quote: 0, zone: "+05:30", autocommit: 0, isolation: "READ-COMMITTED" }
 
 if (GIVEN === undefined) {
   const why = `the cases on a server: skipped, ${VARIABLE} is not set (just test-mariadb sets it)`
@@ -140,18 +147,18 @@ for (const server of PATHS) {
     beforeAll(async () => {
       started = await start(server, fs.mkdtempSync(path.join(os.tmpdir(), "db-")))
       // The wait of 1205, the server's own: set before any layer is built.
-      // The four things of the session, each another value than the
+      // The five things of the session, each another value than the
       // session's (`GLOBAL`, the file's head): the mode is empty, as a
       // server of a hosted deployment may have it, so strict mode too comes
       // from the session alone (the server's default holds
       // `STRICT_TRANS_TABLES`, which would refuse a long value without it).
       await started.query(
         `set global innodb_lock_wait_timeout = 1; set global sql_mode = '${GLOBAL.mode}'; set global sql_quote_show_create = ${GLOBAL.quote}; ` +
-          `set global time_zone = '${GLOBAL.zone}'; set global transaction isolation level read committed`
+          `set global time_zone = '${GLOBAL.zone}'; set global autocommit = ${GLOBAL.autocommit}; set global transaction isolation level read committed`
       )
-      const [mode, quote, zone, isolation] = (await started.query("select @@global.sql_mode, @@global.sql_quote_show_create, @@global.time_zone, @@global.tx_isolation")).replace(/\n+$/, "").split("\t")
-      if (JSON.stringify({ mode, quote: Number(quote), zone, isolation }) !== JSON.stringify(GLOBAL)) {
-        throw new Error(`the server's global values are not the file's: ${JSON.stringify({ mode, quote, zone, isolation })}`)
+      const [mode, quote, zone, autocommit, isolation] = (await started.query("select @@global.sql_mode, @@global.sql_quote_show_create, @@global.time_zone, @@global.autocommit, @@global.tx_isolation")).replace(/\n+$/, "").split("\t")
+      if (JSON.stringify({ mode, quote: Number(quote), zone, autocommit: Number(autocommit), isolation }) !== JSON.stringify(GLOBAL)) {
+        throw new Error(`the server's global values are not the file's: ${JSON.stringify({ mode, quote, zone, autocommit, isolation })}`)
       }
     }, SLOW)
     afterAll(async () => {
@@ -163,10 +170,11 @@ for (const server of PATHS) {
       return started
     }
 
-    // A new schema `name` on the server, with the statements `ddl` in it.
+    // A new schema `name` on the server, with the statements `ddl` in it,
+    // committed (the global autocommit is 0).
     const schema = async (ddl: ReadonlyArray<string>) => {
       const name = named()
-      await one().query([`create database ${name} default character set utf8mb4 collate utf8mb4_nopad_bin`, `use ${name}`, ...ddl].join("; "))
+      await one().query([`create database ${name} default character set utf8mb4 collate utf8mb4_nopad_bin`, `use ${name}`, ...ddl, "commit"].join("; "))
       return name
     }
 
@@ -268,6 +276,25 @@ for (const server of PATHS) {
       // The session's text holds two `set` statements, run at the first use.
       expect(got.value.first - before - baseline).toBe(2)
       expect(got.value.later - got.value.first - baseline).toBe(0)
+    }, SLOW)
+
+    test("on a server whose global autocommit is 0, a plain read outside a transaction leaves no transaction open on its connection, and the next read on that connection sees another connection's commit", async () => {
+      const name = await schema(["create table t (id int not null primary key, v int not null)", "insert into t values (1, 0)"])
+      const got = await run(name, Effect.gen(function*() {
+        const sql = yield* SqlClient.SqlClient
+        // Statements one after another: one connection of the pool.
+        const value = Effect.map(sql<{ v: number }>`select v from t where id = ${1}`, (rows) => rows[0]!.v)
+        const state = Effect.map(sql<{ id: number; open: number }>`select connection_id() as id, @@in_transaction as open`, (rows) => rows[0]!)
+        const before = yield* value
+        const first = yield* state
+        yield* Effect.promise(() => one().query(`update ${name}.t set v = 7 where id = 1; commit`))
+        const after = yield* value
+        const next = yield* state
+        return { before, open: first.open, after, same: next.id === first.id }
+      }))
+      expect(Exit.isSuccess(got)).toBe(true)
+      if (!Exit.isSuccess(got)) return
+      expect(got.value).toEqual({ before: 0, open: 0, after: 7, same: true })
     }, SLOW)
 
     test("ids with bytes of 0x80 and more and a last 0x00 go through sql.insert and come back by where id = ? and by sql.in, as plain Uint8Arrays", async () => {
@@ -460,7 +487,7 @@ for (const server of PATHS) {
           yield* Effect.exit(sql.withTransaction(Effect.gen(function*() {
             yield* sql`insert into mark values (${1})`
             const plain = yield* sql<{ v: number }>`select v from t where id = ${1}`
-            yield* Effect.promise(() => one().query(`update ${name}.t set v = 7 where id = 1`))
+            yield* Effect.promise(() => one().query(`update ${name}.t set v = 7 where id = 1; commit`))
             const locking = yield* sql<{ v: number }>`select v from t where id = ${1} for update`
             return { plain: plain.map((row) => row.v), locking: locking.map((row) => row.v) }
           })))
@@ -624,7 +651,7 @@ for (const server of PATHS) {
       expect(top).toEqual(["Fail DeadlockError 1213"])
       // The same connection, the layer's one: no transaction, its session.
       expect({ id: state.id, open: state.open }).toEqual({ id: connection, open: 0 })
-      expect(withoutId({ id: state.id, mode: state.mode, quote: state.quote, zone: state.zone, isolation: state.isolation })).toEqual(WANT)
+      expect(withoutId({ id: state.id, mode: state.mode, quote: state.quote, zone: state.zone, autocommit: state.autocommit, isolation: state.isolation })).toEqual(WANT)
       expect(nested).toEqual({ id: connection, inner: ["UniqueViolation", 1062] })
       expect(marks).toEqual([1, 3])
     }, SLOW)
@@ -666,7 +693,7 @@ for (const server of PATHS) {
             Effect.gen(function*() {
               yield* sql`insert into mark values (${17})`
               yield* sql`select v from t where id = ${3}`
-              yield* Effect.promise(() => one().query(`update ${name}.t set v = 7 where id = 3`))
+              yield* Effect.promise(() => one().query(`update ${name}.t set v = 7 where id = 3; commit`))
               return (yield* sql<{ v: number }>`select v from t where id = ${3} for update`).map((row) => row.v)
             }),
             changed
@@ -789,6 +816,46 @@ for (const server of PATHS) {
         other: ["ok"],
         seen: ""
       })))
+    }, SLOW)
+
+    test("a write of a transaction that waits, in another fiber, behind a statement of the same transaction that a deadlock (1213) ends is not sent: it fails with the driver's DeadlockError and its errno, the transaction fails typed, and a second connection sees no mark", async () => {
+      const name = await schema([...TABLE_T, "create table mark (n int not null primary key)"])
+      const got = await runTwo(name, (sql, other) =>
+        Effect.gen(function*() {
+          const held = { victim: yield* Deferred.make<void>(), other: yield* Deferred.make<void>() }
+          // The other side (the second layer): rows 2 to 12, then row 1.
+          const otherSide = yield* Effect.forkChild(Effect.exit(other.withTransaction(Effect.gen(function*() {
+            yield* other`update t set v = v + 1 where id between ${2} and ${12}`
+            yield* Deferred.succeed(held.other, undefined)
+            yield* Deferred.await(held.victim)
+            yield* other`update t set v = v + 1 where id = ${1}`
+          }))))
+          let ended: ReadonlyArray<string> = ["(not run)"]
+          let queued: ReadonlyArray<string> = ["(not run)"]
+          const outer = yield* Effect.exit(sql.withTransaction(Effect.gen(function*() {
+            yield* sql`insert into mark values (${1})`
+            yield* sql`update t set v = v + 1 where id = ${1}`
+            yield* Deferred.await(held.other)
+            // Each fiber starts at once, and runs until it waits: the first
+            // on the server, for row 2; the second behind it, on the
+            // connection of the same transaction. A second that ran first
+            // would end well, and the case would fail.
+            const first = yield* Effect.forkChild(Effect.exit(sql`update t set v = v + 1 where id = ${2}`), { startImmediately: true })
+            const second = yield* Effect.forkChild(Effect.exit(sql`insert into mark values (${2})`), { startImmediately: true })
+            yield* Deferred.succeed(held.victim, undefined)
+            ended = reasons(yield* Fiber.join(first))
+            queued = reasons(yield* Fiber.join(second))
+          })))
+          // A victim that ended before it held its row (a fault) lets the
+          // other go on: the case then fails by its assertions, not by a hang.
+          yield* Deferred.succeed(held.victim, undefined)
+          return { ended, queued, outer: reasons(outer), other: reasons(yield* Fiber.join(otherSide)) }
+        }))
+      const seen = (await one().query(`select n from ${name}.mark order by n`)).trim()
+      expect(Exit.isSuccess(got)).toBe(true)
+      if (!Exit.isSuccess(got)) return
+      const deadlocked = ["Fail DeadlockError 1213"]
+      expect({ ...got.value, seen }).toEqual({ ended: deadlocked, queued: deadlocked, outer: deadlocked, other: ["ok"], seen: "" })
     }, SLOW)
   })
 }

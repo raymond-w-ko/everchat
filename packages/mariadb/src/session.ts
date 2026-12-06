@@ -17,8 +17,11 @@
 //
 // - The session (R13). Before a connection runs its first statement for the
 //   layer, it runs `SESSION`: `sql_mode` is `SQL_MODE`,
-//   `sql_quote_show_create = 1`, `time_zone = '+00:00'`, and the isolation
-//   REPEATABLE READ, as one text of two statements, one round trip. The
+//   `sql_quote_show_create = 1`, `time_zone = '+00:00'`, `autocommit = 1`
+//   (a server whose global is 0 would leave a plain read's transaction
+//   open on the pooled connection, and its next reads would see an old
+//   snapshot), and the isolation REPEATABLE READ, as one text of two
+//   statements, one round trip. The
 //   layer keeps the driver's connections that have run it (by mysql2's
 //   connection of the pool, its `conn`, held weakly), and a connection that
 //   the pool makes later, after one was lost, runs it at its first use. So a
@@ -63,7 +66,15 @@
 //
 // Nothing after the end: after such an error, a statement on that
 // connection in the same taking is not sent, and fails with the `SqlError`
-// that ended the transaction (its class, its errno). A body that catches a
+// that ended the transaction (its class, its errno). Each taking has a
+// permit of its own, one statement at a time, taken before the check of the
+// end and held until the statement's error is heard: a statement that
+// waited (another fiber's, on the same transaction) checks only after the
+// one before it ended, so it is not sent after a deadlock either. The
+// driver's own permit comes after the check, and alone would let such a
+// statement through, in autocommit. A stream holds the permit until it
+// ends, so a statement of the same taking waits for the end of a stream
+// that is open (the store runs no stream). A body that catches a
 // deadlock and goes on writes nothing outside a transaction (the server
 // would take each write as a transaction of its own), the `COMMIT` of its
 // `withTransaction` is not sent, and the `withTransaction` fails with that
@@ -74,7 +85,7 @@
 // lock's wait (the server's own holds); no TCP and no TLS (`./client`).
 
 import { MysqlClient } from "@effect/sql-mysql2"
-import { Effect, Layer, Stream } from "effect"
+import { Effect, Layer, Semaphore, Stream } from "effect"
 import * as Reactivity from "effect/reactivity/Reactivity"
 import { SqlClient, type SqlConnection, SqlError } from "effect/sql"
 import { client, type Options } from "./client.ts"
@@ -84,7 +95,7 @@ export const SQL_MODE = "STRICT_ALL_TABLES,SIMULTANEOUS_ASSIGNMENT,ERROR_FOR_DIV
 
 // The text that sets a connection's session: two statements, sent at once
 // (the driver's pool allows several statements in one text).
-export const SESSION = `set session sql_mode = '${SQL_MODE}', sql_quote_show_create = 1, time_zone = '+00:00'; ` +
+export const SESSION = `set session sql_mode = '${SQL_MODE}', sql_quote_show_create = 1, time_zone = '+00:00', autocommit = 1; ` +
   "set session transaction isolation level repeatable read"
 
 // The server's errors whose reason is a `ConstraintError`.
@@ -138,9 +149,11 @@ const shaped = <A>(all: ReadonlyArray<A>, transformRows: Transform): ReadonlyArr
   transformRows === undefined ? rows(all) : (transformRows(rows(all) as ReadonlyArray<A & object>) as ReadonlyArray<A>)
 
 // The state of one taking of a connection: the error with which the
-// server ended the transaction on it, if one did.
+// server ended the transaction on it, if one did, and the taking's permit,
+// one statement at a time.
 interface State {
   ended: SqlError.SqlError | undefined
+  readonly permit: Semaphore.Semaphore
 }
 
 // A wrapped connection: the driver's, and the state of this taking of it.
@@ -155,15 +168,26 @@ const heard = (state: State) => (error: SqlError.SqlError) =>
     if (errno !== undefined && ENDS.has(errno)) state.ended = error
   })
 
-// A statement of a taking: not sent after the end (it fails with the error
-// that ended the transaction), else sent, and its error heard.
+// A statement of a taking, under the taking's permit: the check of the end,
+// the statement and the hearing of its error are one step. After the end it
+// is not sent (it fails with the error that ended the transaction), else it
+// is sent, and its error heard before the next statement of the taking
+// checks.
 const guarded = <A>(state: State, statement: () => Effect.Effect<A, SqlError.SqlError>) =>
-  Effect.suspend(() => (state.ended !== undefined ? Effect.fail(state.ended) : Effect.tapError(statement(), heard(state))))
+  state.permit.withPermit(Effect.suspend(() => (state.ended !== undefined ? Effect.fail(state.ended) : Effect.tapError(statement(), heard(state)))))
+
+// A stream of a taking, the same: the taking's permit is held from the
+// check of the end until the stream ends, fails or is stopped.
+const guardedStream = <A>(state: State, stream: () => Stream.Stream<A, SqlError.SqlError>) =>
+  Stream.unwrap(
+    Effect.map(Semaphore.takeScoped(state.permit, 1), () =>
+      state.ended !== undefined ? Stream.fail(state.ended) : Stream.tapError(stream(), heard(state)))
+  )
 
 // The driver's connection, with each statement through the three things,
 // for one taking of it.
 const wrap = (conn: SqlConnection.Connection): Wrapped => {
-  const state: State = { ended: undefined }
+  const state: State = { ended: undefined, permit: Semaphore.makeUnsafe(1) }
   return {
     state,
     execute: (sql, params, transformRows) =>
@@ -171,13 +195,11 @@ const wrap = (conn: SqlConnection.Connection): Wrapped => {
     executeRaw: (sql, params) =>
       guarded(state, () => conn.executeRaw(sql, outs(params)).pipe(Effect.map((all) => (Array.isArray(all) ? rows(all) : all)), Effect.mapError(classed))),
     executeStream: (sql, params, transformRows) =>
-      Stream.suspend(() =>
-        state.ended !== undefined ? Stream.fail(state.ended) : conn.executeStream(sql, outs(params), undefined).pipe(
+      guardedStream(state, () =>
+        conn.executeStream(sql, outs(params), undefined).pipe(
           Stream.mapArray((all) => shaped(all, transformRows) as typeof all),
-          Stream.mapError(classed),
-          Stream.tapError(heard(state))
-        )
-      ),
+          Stream.mapError(classed)
+        )),
     executeValues: (sql, params) => guarded(state, () => conn.executeValues(sql, outs(params)).pipe(Effect.map(rows), Effect.mapError(classed))),
     executeValuesUnprepared: (sql, params) =>
       guarded(state, () => conn.executeValuesUnprepared(sql, outs(params)).pipe(Effect.map(rows), Effect.mapError(classed))),

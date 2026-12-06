@@ -48,10 +48,11 @@
 //   to 255; the same key, name or number two times in a row.
 // - The comparison. After each call the two exits are equal: a success by
 //   its value (`canon`: a `Uint8Array`, a `Buffer` too, by its bytes; an
-//   `Option` by its tag and value), a failure by its tag, and for a
-//   `StoreError` by its `op` and, when its cause is the store's own plain
-//   `Error`, that text: never by a text of the database or of its driver.
-//   A defect by its plain `Error`'s text, else its class. At a seed's end,
+//   `Option` by its tag and value), a failure by every reason of its
+//   cause, in order: an error by its tag, and for a `StoreError` by its
+//   `op` and, when its cause is the store's own plain `Error`, that text:
+//   never by a text of the database or of its driver. A defect by its
+//   plain `Error`'s text, else its class. At a seed's end,
 //   after both launches ended, every member of `Reads` (through
 //   `Chats.reads`), with the arguments that the sequence makes meaningful
 //   (each row's number that it made, and one that it did not), gives
@@ -82,14 +83,15 @@
 //   give two rows are in `NOT_LISTED`, with their reason), the seeds whose
 //   answer has two rows or more; for each read that leaves rows out by a
 //   state (`STATES`), the seeds where it gave a row and left out one of the
-//   chat; each at least a share `LISTED` of the seeds. And the seeds whose
+//   chat for that state (`untoldApprovals`: a told approval); each at
+//   least a share `LISTED` of the seeds. And the seeds whose
 //   end reads a keyed message, at least a share `REACHED`.
 //
 // The generator stays in this file, with its seeds: a review runs it with
 // other seeds (`SEEDS`), more steps (`STEPS`) and wider tokens.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { Context, Effect, Exit, Layer, Option } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option } from "effect"
 import { SqlError } from "effect/sql"
 import { TestClock } from "effect/testing"
 import * as fs from "node:fs"
@@ -727,8 +729,9 @@ const MOVES: ReadonlyArray<number> = [0, 0, 1, 1000, H, WAIT, WAIT + 1, -H]
 // states as the program takes them, each with the count of the rows that
 // it can take (none: the way is closed) and how often a step takes it. The
 // approvals: a call that runs to `pendCall`; an approval answered, expired,
-// started and ended, and told of its end less often, so that the chat keeps
-// told and untold ends (`untoldApprovals`); a wake-up that a function makes
+// started and ended, and told of its end at a message (one written first,
+// if the chat has none) while another end stays untold, so that the chat
+// keeps told and untold ends (`untoldApprovals`); a wake-up that a function makes
 // or stops (`wakesOf`). The wake-ups: a turn and calls to fire them and to
 // make them, rows made, their fires waiting and fired (settled only by the
 // bag, so that some stay unsettled), and some stopped. The tree: nodes, and
@@ -742,6 +745,10 @@ const WAYS = (c: Context_): ReadonlyArray<readonly [Name, number, number]> => {
   switch (c.focus) {
     case "approvals":
       return [
+        // An end told at a message (the tell's reference needs one), while
+        // another stays untold: the chat keeps both (`untoldApprovals`).
+        ["append", untold(c).length > 0 && c.seen.count === 0 ? 1 : 0, 0.5],
+        ["tellApproval", c.seen.count > 0 && untold(c).length >= 2 ? untold(c).length : 0, 0.25],
         ["pendCall", c.seen.calls.filter((call) => call.parent !== null && call.status === "running").length, 0.5],
         ["startCall", programsRunning, 0.4],
         ["startTurn", turnsRunning === 0 ? 1 : 0, 0.3],
@@ -750,7 +757,6 @@ const WAYS = (c: Context_): ReadonlyArray<readonly [Name, number, number]> => {
         ["answerApproval", inState(c, "pending").length, 0.2],
         ["startApproval", inState(c, "yes").length, 0.2],
         ["endApproval", inState(c, "running").length, 0.3],
-        ["tellApproval", untold(c).length, 0.1],
         // A wake-up that a function's call makes or stops (`wakesOf`).
         ["makeWake", c.seen.calls.some((call) => call.parent !== null) ? 1 : 0, 0.3],
         ["stopWake", c.seen.calls.some((call) => call.parent !== null) ? active.length : 0, 0.08]
@@ -838,19 +844,23 @@ const canon = (value: unknown): unknown => {
 const ownText = (error: unknown): string =>
   error instanceof Error && Object.getPrototypeOf(error) === Error.prototype ? error.message : `(${(error as { constructor?: { name?: string } } | null)?.constructor?.name ?? typeof error})`
 
-// How a call ended, as data to compare.
-const outcome = (exit: Exit.Exit<unknown, unknown>): unknown => {
-  if (Exit.isSuccess(exit)) return { ok: canon(exit.value) }
-  const reason = exit.cause.reasons[0]
-  if (reason?._tag === "Fail") {
+// A reason of a failure's cause, as data to compare.
+const reasonOf = (reason: Cause.Reason<unknown>): unknown => {
+  if (reason._tag === "Fail") {
     const error = reason.error
     if (error instanceof StoreError) return { fail: "StoreError", op: error.op, cause: ownText(error.cause) }
     const tag = typeof error === "object" && error !== null && "_tag" in error ? String(error._tag) : ownText(error)
     return { fail: tag }
   }
-  if (reason?._tag === "Die") return { die: ownText(reason.defect) }
+  if (reason._tag === "Die") return { die: ownText(reason.defect) }
   return { interrupt: true }
 }
+
+// How a call ended, as data to compare: a success by its value, a failure
+// by every reason of its cause, in order (a store's error and a defect
+// after it are not that error alone).
+const outcome = (exit: Exit.Exit<unknown, unknown>): unknown =>
+  Exit.isSuccess(exit) ? { ok: canon(exit.value) } : { failed: exit.cause.reasons.map(reasonOf) }
 
 // A value for a message: a long text by its head and its length, bytes by
 // their count and head.
@@ -984,9 +994,12 @@ const rowId = (row: unknown): unknown =>
   typeof row === "object" && row !== null && "id" in row ? row.id : typeof row === "object" && row !== null && "wake" in row ? rowId(row.wake) : row
 
 // The reads that leave rows out by a state, each with the read of the
-// chat's whole list of that kind.
-const STATES: ReadonlyArray<{ readonly read: string; readonly whole: string }> = [
-  { read: "untoldApprovals()", whole: "approvals()" },
+// chat's whole list of that kind, and the rows of that list whose leaving
+// out counts (`out`; none: each row that the read left out): for
+// `untoldApprovals` a told approval (its message there), not one that a
+// state of no end leaves out.
+const STATES: ReadonlyArray<{ readonly read: string; readonly whole: string; readonly out?: (row: unknown) => boolean }> = [
+  { read: "untoldApprovals()", whole: "approvals()", out: (row) => typeof row === "object" && row !== null && "msg" in row && row.msg !== null },
   { read: "approvals(pending, yes)", whole: "approvals()" },
   { read: "dueWakes(now)", whole: "wakes()" },
   { read: "dueWakes(MAX)", whole: "wakes()" },
@@ -1205,11 +1218,11 @@ const runSeed = (version: string, seed: number, lite: typeof Chats.Service, mari
           } satisfies Report
         }
       }
-      for (const { read, whole } of STATES) {
+      for (const { read, whole, out } of STATES) {
         const given = (answers.get(read) ?? []) as ReadonlyArray<unknown>
         const all = (answers.get(whole) ?? []) as ReadonlyArray<unknown>
         const ids = new Set(given.map(rowId))
-        if (given.length > 0 && all.some((row) => !ids.has(rowId(row)))) reached.leftOut.push(read)
+        if (given.length > 0 && all.some((row) => !ids.has(rowId(row)) && (out === undefined || out(row)))) reached.leftOut.push(read)
       }
       return null
     })
@@ -1336,6 +1349,20 @@ if (GIVEN === undefined) {
   })
 }
 
+// The comparison itself, with no server (O4): a failure by every reason of
+// its cause, so that a store that fails with the other's error and then a
+// defect (a clean-up that died) does not compare equal to it.
+test("the comparison tells a failure by every reason of its cause, in order: a StoreError and then a defect is not that StoreError alone, nor the two in the other order", () => {
+  const error = () => new StoreError({ op: "tellApproval", cause: new Error("the chat has no approval 1") })
+  const defect = () => new Error("the rollback's defect")
+  const alone = outcome(Exit.failCause(Cause.fail(error())))
+  const both = outcome(Exit.failCause(Cause.fromReasons([Cause.makeFailReason(error()), Cause.makeDieReason(defect())])))
+  const again = outcome(Exit.failCause(Cause.fromReasons([Cause.makeFailReason(error()), Cause.makeDieReason(defect())])))
+  const swapped = outcome(Exit.failCause(Cause.fromReasons([Cause.makeDieReason(defect()), Cause.makeFailReason(error())])))
+  expect(both).toEqual({ failed: [{ fail: "StoreError", op: "tellApproval", cause: "the chat has no approval 1" }, { die: "the rollback's defect" }] })
+  expect({ alone: same(both, alone), swapped: same(both, swapped), again: same(both, again) }).toEqual({ alone: false, swapped: false, again: true })
+})
+
 for (const server of PATHS) {
   const version = versionOf(server)
   describe(`the comparison of the two stores on MariaDB ${version} (${server})`, () => {
@@ -1421,7 +1448,7 @@ for (const server of PATHS) {
           differ.map((step, j) => ({
             step: refused[j]!.step,
             sqlite: true,
-            mariadb: { fail: "StoreError", op: step.member, cause: "(SqlError)" },
+            mariadb: { failed: [{ fail: "StoreError", op: step.member, cause: "(SqlError)" }] },
             errno: OUT_OF_RANGE
           }))
         )
