@@ -11,6 +11,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { harness, newFile, options, PICK, rows, withChats, withStore, write } from "../tests/help.ts"
+import { change } from "../tests/contract/harness.ts"
 import {
   calls,
   crash,
@@ -587,26 +588,25 @@ test("the limit store: under a write lock that another connection holds, a write
   expect(rows(file, "select count(*) as n from everchat_msg")).toEqual([{ n: 0 }])
 })
 
-test("the limit store: a transaction waits at its start (BEGIN IMMEDIATE): under a held lock its body never runs, and it fails with StoreError after store", async () => {
+test("the limit store: a commit waits at its start (BEGIN IMMEDIATE): under a held lock none of its statements runs, and it fails with StoreError after store", async () => {
   const file = newFile()
   const got = await Effect.runPromise(Effect.gen(function*() {
     const store = yield* Store
-    let ran = 0
-    const body = Effect.gen(function*() {
-      ran += 1
-      yield* store.setGoal("in the transaction")
-      yield* store.append([{ kind: "user", text: "in the transaction" }])
-    })
+    const said: Array<Said> = []
     const other = holdLock(file)
-    const failed = yield* timedError(store.transaction(body))
+    const failed = yield* timedError(Effect.provideService(
+      store.commit(change({ messages: [{ kind: "user", text: "in the transaction" }], event: { _tag: "accepted", turn: { head: "{}" } } })),
+      Statement.CurrentTransformer,
+      hearing(said)
+    ))
     other.run("rollback")
     other.close()
-    return { failed, ran, goal: (yield* store.chat).goal, count: yield* store.count }
+    return { failed, said: said.length, count: yield* store.count, turns: (yield* store.turns(null, 10)).length }
   }).pipe(Effect.provide(limited(file))))
-  waitedLimit(got.failed, "transaction")
-  expect(got.ran).toBe(0)
-  expect(got.goal).toBeNull()
+  waitedLimit(got.failed, "commit")
+  expect(got.said).toBe(0)
   expect(got.count).toBe(0)
+  expect(got.turns).toBe(0)
 })
 
 test("the limit store: when the lock is free again, the next call of the same store runs at once: a write, a transaction and a snapshot", async () => {
@@ -618,7 +618,7 @@ test("the limit store: when the lock is free again, the next call of the same st
     other.run("rollback")
     other.close()
     yield* store.setGoal("next")
-    yield* store.transaction(store.append([{ kind: "user", text: "next" }]))
+    yield* store.commit(change({ messages: [{ kind: "user", text: "next" }], event: { _tag: "logged", then: [] } }))
     const snapshot = yield* store.snapshot(store.chat)
     return { failed, goal: snapshot.goal, count: yield* store.count }
   }).pipe(Effect.provide(limited(file))))
@@ -694,14 +694,11 @@ test("the limit store: a commit waits for no reader: while another connection ho
     const store = yield* Store
     const reader = new Sqlite(file, { readonly: true })
     reader.run("begin")
-    const before = reader.query("select goal from everchat_chat").all()
-    yield* store.transaction(Effect.gen(function*() {
-      yield* store.setGoal("written")
-      yield* store.append([{ kind: "user", text: "written" }])
-    }))
-    const during = reader.query("select goal from everchat_chat").all()
+    const before = reader.query("select seq from everchat_chat").all()
+    yield* store.commit(change({ messages: [{ kind: "user", text: "written" }], event: { _tag: "accepted", turn: { head: "{}" } } }))
+    const during = reader.query("select seq from everchat_chat").all()
     reader.run("commit")
-    const after = reader.query("select goal from everchat_chat").all()
+    const after = reader.query("select seq from everchat_chat").all()
     reader.close()
     return { before, during, after }
   }).pipe(Effect.provide(limited(file))))
@@ -712,9 +709,9 @@ test("the limit store: a commit waits for no reader: while another connection ho
   // write committed (`during`), and sees the write after its read (`after`).
   // No bound of time is put on the write: its time is the disk's, and on a
   // loaded machine that is not short.
-  expect(got.before).toEqual([{ goal: null }])
-  expect(got.during).toEqual([{ goal: null }])
-  expect(got.after).toEqual([{ goal: "written" }])
+  expect(got.before).toEqual([{ seq: 0 }])
+  expect(got.during).toEqual([{ seq: 0 }])
+  expect(got.after).toEqual([{ seq: 2 }])
 })
 
 test("the limit store: the open of a store waits for the lock: under a held write lock it fails with StoreError (open) after store, and opens when the lock is free", async () => {
@@ -1171,13 +1168,15 @@ test("the limit store: the store's launch, after the open, is a call of its own:
 
 // The one wait of a call that store does not bound: the store has one connection,
 // and a call waits for it while another call of the same process holds
-// it, here a transaction of 600 ms. The holder's own time bounds that
-// wait, not the store's timer (database.ts).
+// it, here a commit held 600 ms at its insert of a message. The holder's
+// own time bounds that wait, not the store's timer (database.ts).
 test("the limit store: a call waits for the connection while a transaction of the same process holds it, past store, and then runs", async () => {
   const file = newFile()
   const got = await Effect.runPromise(Effect.gen(function*() {
     const store = yield* Store
-    const holder = yield* Effect.forkChild(store.transaction(Effect.sleep("600 millis")))
+    const held: Statement.Transformer = (statement) =>
+      statement.compile()[0].startsWith("insert into everchat_msg") ? Effect.as(Effect.sleep("600 millis"), statement) : Effect.succeed(statement)
+    const holder = yield* Effect.forkChild(Effect.provideService(store.commit(change({ messages: [{ kind: "user", text: "held" }] })), Statement.CurrentTransformer, held))
     yield* Effect.sleep("20 millis")
     const write = yield* timedValue(store.setGoal("after the holder"))
     yield* Fiber.join(holder)
@@ -1256,7 +1255,7 @@ const everything = (sql: SqlClient.SqlClient) =>
   })
 
 type StoreService = typeof Store.Service
-type Writes = Exclude<keyof StoreService, keyof Reading | "launch" | "transaction">
+type Writes = Exclude<keyof StoreService, keyof Reading | "launch">
 
 const SLOT = 1_800_000_000_000
 const OTHER_PICK = { ...PICK, model: "gpt-other" }
@@ -1295,6 +1294,17 @@ const WRITE_CALLS: { readonly [K in Writes]: (s: StoreService) => Effect.Effect<
   stopWake: (s) => s.stopWake(1, "person"),
   setWakeups: (s) => s.setWakeups(false),
   addEvent: (s) => s.addEvent({ type: "accepted", msg: 0, msgLast: 0 }),
+  commit: (s) =>
+    s.commit(change({
+      messages: [{ kind: "note", text: "a commit", turn: 1 }],
+      nodes: [{ l: 0, i: 1, text: "a committed node" }],
+      views: [{ name: "seen", parts: [[0, 0]], batch: false }],
+      usage: [{ served: "compaction", node: [0, 1], pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }],
+      event: { _tag: "logged", then: [{ _tag: "addTurnItem", turn: 1, kind: "back", body: "a committed item" }, { _tag: "setWakeups", on: true }] }
+    })),
+  beginTurn: (s) => s.beginTurn({ head: "{\"a\":3}" }, 0),
+  startProgram: (s) => s.startProgram({ turn: 1, vendorId: "v2", fn: "run", input: "another program" }),
+  takeIn: (s) => s.takeIn(1, "a taken item", 1),
   addDiagnostics: (s) => s.addDiagnostics([{ level: "info", source: "test", text: "a line", created: 1 }]),
   dropDiagnostics: (s) => s.dropDiagnostics(2),
   endTurn: (s) => s.endTurn(1, "done")
@@ -1398,44 +1408,45 @@ test("the writes, swept: each member that writes runs beforeWrite once for each 
   }
   for (const row of got.rows as Array<Record<string, unknown>>) expect(row).toEqual(want(String(row.member)))
   expect(got.rows.length).toBe(Object.keys(WRITE_CALLS).length)
-  const cased = new Set([...Object.keys(WRITE_CALLS), ...Object.keys(READ_CALLS), "launch", "transaction"])
+  const cased = new Set([...Object.keys(WRITE_CALLS), ...Object.keys(READ_CALLS), "launch"])
   expect(got.members.filter((member) => !cased.has(member))).toEqual([])
 })
 
-test("the store's transaction with three writes, one of which calls another (startTurn, putHead): beforeWrite runs once, as its first statement; a failed beforeWrite leaves none of the three, and the transaction fails with its error", async () => {
+test("a commit of many steps, one of which writes a turn with its head (accepted, with a turn): beforeWrite runs once, as its first statement, and every statement runs in its one transaction; a failed beforeWrite leaves none of its rows, and the commit fails with its error", async () => {
   const file = newFile()
   const { state, dialect } = counting()
   const got = await withDialect(file, dialect, Effect.gen(function*() {
     const store = yield* Store
     const sql = yield* SqlClient.SqlClient
-    const three = store.transaction(Effect.all([
-      store.setGoal("in a transaction"),
-      store.append([{ kind: "user", text: "in a transaction" }]),
-      store.startTurn({ pick: PICK, head: "{\"t\":1}", firstMsg: 0 })
-    ]))
+    yield* store.setDraft("a draft")
+    const many = store.commit(change({
+      messages: [{ kind: "user", text: "in a commit" }],
+      key: "key-many",
+      nodes: [{ l: 0, i: 0, text: "user: in a commit" }],
+      event: { _tag: "accepted", turn: { head: "{\"t\":1}" } }
+    }))
     const before = yield* everything(sql)
     state.fail = true
-    const refused = yield* Effect.exit(three)
+    const refused = yield* Effect.exit(many)
     state.fail = false
     const kept = JSON.stringify(yield* everything(sql)) === JSON.stringify(before)
     state.seen.length = 0
     const said: Array<Said> = []
-    yield* listened(sql, said, three)
+    yield* listened(sql, said, many)
     return {
-      // The store's transaction keeps a StoreError as it is.
-      refused: Exit.isFailure(refused) ? Cause.squash(refused.cause) === refusal : "it did not fail",
+      refused: Exit.isFailure(refused) ? refusedBy(Cause.squash(refused.cause), "commit") : "it did not fail",
       kept,
       seen: state.seen.length,
       first: said[0]?.text,
       marks: said.filter((one) => one.text === BEFORE).length,
       statements: said.length,
       inTransaction: said.every((one) => one.inTransaction),
-      goal: (yield* store.chat).goal,
+      draft: (yield* store.chat).draft,
       turns: (yield* store.turns(null, 10)).length
     }
   }))
-  expect(got).toMatchObject({ refused: true, kept: true, seen: 1, first: BEFORE, marks: 1, inTransaction: true, goal: "in a transaction", turns: 1 })
-  expect(got.statements).toBeGreaterThan(4)
+  expect(got).toMatchObject({ refused: true, kept: true, seen: 1, first: BEFORE, marks: 1, inTransaction: true, draft: null, turns: 1 })
+  expect(got.statements).toBeGreaterThan(8)
 })
 
 test("no read runs beforeWrite: each member of the reads, swept, on a chat with a row of each kind, and the same reads inside a snapshot", async () => {
@@ -1948,178 +1959,178 @@ test("SQLite's dialect (W6): the launch's transaction, Chats.make and Chats.stor
   expect(await madeWith(other, null)).toEqual({ make: [...SQLITE_MAKE], store: [...SQLITE_STORE], armed: "done" })
 })
 
-// Writes after a guarded write's COMMIT (lead, ec-9e7436, W1)
-// -----------------------------------------------------------
-
-// The store's transaction with `first` and a callback of `sql.afterCommit`
-// that runs `then` (armed first when `arm`): what each part ran, the
-// statements, and the beforeWrite calls. The callback's exit is kept.
-const committed = <A>(
-  dialect: ReturnType<typeof counting> | null,
-  arm: boolean,
-  first: (s: StoreService) => Effect.Effect<unknown, unknown>,
-  then: (s: StoreService, sql: SqlClient.SqlClient) => Effect.Effect<A, unknown>,
-  read: (s: StoreService) => Effect.Effect<unknown, unknown>
-) => {
-  const file = newFile()
-  return withDialect(file, dialect === null ? null : dialect.dialect, Effect.gen(function*() {
-    const store = yield* Store
-    const sql = yield* SqlClient.SqlClient
-    // The launch's beforeWrite, with no chat (ec-9qt2rc, W6), is not this
-    // helper's.
-    if (dialect !== null) dialect.state.seen.length = 0
-    const said: Array<Said> = []
-    // Where the callback's statements start in `said`.
-    let at = -1
-    let callback: Exit.Exit<A, unknown> | undefined
-    const before = yield* read(store)
-    const outer = yield* Effect.exit(listened(sql, said, store.transaction(Effect.andThen(
-      first(store),
-      sql.afterCommit(Effect.gen(function*() {
-        at = said.length
-        if (dialect !== null && arm) dialect.state.fail = true
-        callback = yield* Effect.exit(then(store, sql))
-      }))
-    ))))
-    if (dialect !== null) dialect.state.fail = false
-    return {
-      outer: Exit.isSuccess(outer),
-      callback: callback === undefined ? "never ran" : Exit.isSuccess(callback) ? "done" : Cause.squash(callback.cause),
-      first: said.slice(0, at),
-      after: said.slice(at),
-      seen: dialect === null ? 0 : dialect.state.seen.length,
-      before,
-      read: yield* read(store)
-    }
-  }))
-}
-
 // The error of a member whose beforeWrite refused: the member's own
 // StoreError, the refusal as its cause.
 const refusedBy = (error: unknown, op: string) => error instanceof StoreError && error.op === op && error.cause === refusal
-
-const goalOf = (s: StoreService) => Effect.map(s.chat, (chat) => chat.goal)
-const countOf = (s: StoreService) => s.count
 const GOAL = "update everchat_chat set goal = ?, updated = ? where tenant = ? and id = ?"
 
-test("a statement member after the COMMIT: a write in a callback of sql.afterCommit runs beforeWrite again, as the first statement of a transaction of its own; armed, it fails with the refusal, the goal is as before, and what the first transaction wrote stays", async () => {
-  const first = (s: StoreService) => s.append([{ kind: "user", text: "in the first" }])
-  const plain = await committed(counting(), false, first, (s) => s.setGoal("after the commit"), goalOf)
-  expect(plain.outer).toBe(true)
-  expect(plain.callback).toBe("done")
-  expect(plain.seen).toBe(2)
-  expect(plain.first[0]).toEqual({ text: BEFORE, inTransaction: true })
-  expect(plain.after).toEqual([{ text: BEFORE, inTransaction: true }, { text: GOAL, inTransaction: true }])
-  expect(plain.read).toBe("after the commit")
-  const armed = await committed(counting(), true, first, (s) => s.setGoal("after the commit"), (s) => Effect.all([goalOf(s), countOf(s)]))
-  expect(armed.outer).toBe(true)
-  expect(refusedBy(armed.callback, "setGoal")).toBe(true)
-  expect(armed.seen).toBe(2)
-  expect(armed.after).toEqual([{ text: BEFORE, inTransaction: true }])
-  // The goal as before; the first transaction's message stays.
-  expect(armed.before).toEqual([null, 0])
-  expect(armed.read).toEqual([null, 1])
+// The writes of one event: all or none (store.ts, "One event, one transaction")
+// ---------------------------------------------------------------------------
+// Each member that writes the rows of one event (`commit`, `beginTurn`,
+// `startProgram`, `takeIn`) is swept: from a run with nothing broken, the
+// writes that it runs; then, on a fresh chat for each, the run with its
+// k-th write broken. A second connection, the test's own, then sees every
+// row as it was before the member, and can take the write lock at once:
+// the member left no transaction open.
+
+// Every row of every table of `file`, by a connection of the test's own.
+const dump = (file: string) => {
+  const db = new Sqlite(file, { readonly: true })
+  try {
+    const tables = db.query<{ name: string }, []>("select name from sqlite_master where type = 'table' order by name").all()
+    return Object.fromEntries(tables.map(({ name }) => [name, db.query(`select * from ${name}`).all().map((row) => JSON.stringify(row)).sort()]))
+  } finally {
+    db.close()
+  }
+}
+
+// Whether a connection of the test's own takes the write lock at once.
+const lockFree = (file: string) => {
+  const db = new Sqlite(file)
+  try {
+    db.run("pragma busy_timeout = 0")
+    db.run("begin immediate")
+    db.run("rollback")
+    return true
+  } catch {
+    return false
+  } finally {
+    db.close()
+  }
+}
+
+const SLOT_AT = 1_800_000_000_000
+
+// A chat with a row of each kind that an event's write needs: a message, a
+// running turn with a program and its function, the approval of that
+// function told no (in `TOLD`, not told yet), and a wake-up whose fire
+// waits.
+const prepared = Effect.gen(function*() {
+  const store = yield* Store
+  yield* store.append([{ kind: "user", text: "first" }])
+  const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+  const program = yield* store.startCall({ turn: turn.id, vendorId: "v1", fn: "run", input: "a program" })
+  const fn = yield* store.startCall({ turn: turn.id, parent: program, fn: "send", input: "[]" })
+  const approval = yield* store.pendCall(fn, (n) => `waits ${n}`)
+  yield* store.answerApproval(approval, { yes: false, who: "the person" })
+  made(yield* store.makeWake({ text: "wake", cron: "0 9 * * *", zone: "UTC", first: SLOT_AT }, 20))
+  yield* store.pendWake(1, { pending: SLOT_AT, missed: 0, due: SLOT_AT + H })
+  return { turn: turn.id, program, approval }
 })
 
-test("a transaction member after the COMMIT: append in a callback of sql.afterCommit runs beforeWrite again, first in its own transaction; armed, it fails with the refusal and writes nothing, and the first transaction's message stays", async () => {
-  const first = (s: StoreService) => s.append([{ kind: "user", text: "in the first" }])
-  const then = (s: StoreService) => s.append([{ kind: "user", text: "after the commit" }])
-  const plain = await committed(counting(), false, first, then, countOf)
-  expect([plain.outer, plain.callback, plain.seen]).toEqual([true, "done", 2])
-  expect(plain.after[0]).toEqual({ text: BEFORE, inTransaction: true })
-  expect(plain.after.length).toBeGreaterThan(1)
-  expect(plain.after.every((one) => one.inTransaction)).toBe(true)
-  expect([plain.before, plain.read]).toEqual([0, 2])
-  const armed = await committed(counting(), true, first, then, countOf)
-  expect(armed.outer).toBe(true)
-  expect(refusedBy(armed.callback, "append")).toBe(true)
-  expect(armed.after).toEqual([{ text: BEFORE, inTransaction: true }])
-  expect([armed.before, armed.read]).toEqual([0, 1])
-})
+type Ids = Effect.Success<typeof prepared>
 
-test("a callback that registers afterCommit again: three guarded writes, beforeWrite three times, each the first statement of its own transaction", async () => {
-  const counted = counting()
-  const got = await committed(
-    counted,
-    false,
-    (s) => s.setGoal("first"),
-    (s, sql) =>
-      s.transaction(Effect.andThen(
-        s.setDraft("second"),
-        sql.afterCommit(Effect.asVoid(Effect.exit(s.setTaken(0))))
-      )),
-    (s) => Effect.map(s.chat, (chat) => [chat.goal, chat.draft, chat.taken])
-  )
-  expect([got.outer, got.callback, got.seen]).toEqual([true, "done", 3])
-  const all = [...got.first, ...got.after]
-  expect(all).toEqual([
-    { text: BEFORE, inTransaction: true },
-    { text: GOAL, inTransaction: true },
-    { text: BEFORE, inTransaction: true },
-    { text: "update everchat_chat set draft = ?, updated = ? where tenant = ? and id = ?", inTransaction: true },
-    { text: BEFORE, inTransaction: true },
-    { text: "update everchat_chat set taken = ?, updated = ? where tenant = ? and id = ?", inTransaction: true }
-  ])
-  expect(got.read).toEqual(["first", "second", 0])
-})
+// The members of the sweep, each with what it writes on the prepared chat.
+const EVENTS: Record<string, (s: StoreService, ids: Ids) => Effect.Effect<unknown, StoreError>> = {
+  "commit, accepted with a turn": (s) =>
+    s.commit(change({
+      messages: [{ kind: "user", text: "a message" }],
+      key: "key-1",
+      nodes: [{ l: 0, i: 1, text: "user: a message" }],
+      views: [{ name: "chat", parts: [[0, 0], [0, 1]], batch: false }, { name: "seen", parts: [[0, 0]], batch: false }],
+      event: { _tag: "accepted", turn: { head: "{\"new\":1}" } }
+    })),
+  "commit, offered (a wake-up's fire)": (s) =>
+    s.commit(change({
+      messages: [{ kind: "wake", text: "a wake-up fired" }],
+      event: { _tag: "offered", turn: { head: "{\"new\":2}", steps: 3, tokens: 1000 }, write: { _tag: "fireWake", wake: 1, read: { pending: SLOT_AT, missed: 0 } } }
+    })),
+  "commit, logged (a program's end, then the turn's)": (s, ids) =>
+    s.commit(change({
+      messages: [{ kind: "tool", text: "a program", turn: ids.turn, call: ids.program }, { kind: "echo", text: "its result", turn: ids.turn, call: ids.program }],
+      usage: [{ served: "compaction", node: [0, 0], pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }],
+      event: {
+        _tag: "logged",
+        then: [
+          { _tag: "endCall", call: ids.program, end: { status: "done", output: "its result" } },
+          { _tag: "addTurnItem", turn: ids.turn, kind: "turn", body: "{}" },
+          { _tag: "addUsage", usage: { served: "turn", turn: ids.turn, pick: PICK, input: 2, cacheRead: 0, cacheWrite: 0, output: 2 } },
+          { _tag: "endTurn", turn: ids.turn, status: "done", why: null }
+        ]
+      }
+    })),
+  "commit, logged (a note that tells an approval)": (s, ids) =>
+    s.commit(change({ messages: [{ kind: "note", text: "the person said no" }], event: { _tag: "logged", then: [{ _tag: "tellApproval", approval: ids.approval }] } })),
+  "commit, logged (a note that stops a wake-up)": (s) =>
+    s.commit(change({ messages: [{ kind: "note", text: "stopped" }], event: { _tag: "logged", then: [{ _tag: "stopWake", wake: 1, why: "person" }] } })),
+  "beginTurn": (s) => s.beginTurn({ head: "{\"new\":3}" }, 0),
+  "startProgram": (s, ids) => s.startProgram({ turn: ids.turn, vendorId: "v2", fn: "run", input: "a second program" }),
+  "takeIn": (s, ids) => s.takeIn(ids.turn, "{\"kind\":\"user\"}", 0)
+}
 
-test("a callback that opens the client's transaction itself and writes in it: beforeWrite runs in it before each member's first statement; armed, nothing of it is written", async () => {
-  const then = (s: StoreService, sql: SqlClient.SqlClient) => sql.withTransaction(Effect.andThen(s.setGoal("in the callback's own"), s.append([{ kind: "user", text: "in the callback's own" }])))
-  const read = (s: StoreService) => Effect.all([goalOf(s), countOf(s)])
-  const plain = await committed(counting(), false, (s) => s.setDraft("first"), then, read)
-  // Each of its two writes is an outermost write of the store: each runs
-  // beforeWrite, in its savepoint, before its first statement.
-  expect([plain.outer, plain.callback, plain.seen]).toEqual([true, "done", 3])
-  expect(plain.after.slice(0, 3)).toEqual([{ text: BEFORE, inTransaction: true }, { text: GOAL, inTransaction: true }, { text: BEFORE, inTransaction: true }])
-  expect(plain.after.filter((one) => one.text === BEFORE).length).toBe(2)
-  expect(plain.after.every((one) => one.inTransaction)).toBe(true)
-  expect(plain.read).toEqual(["in the callback's own", 1])
-  const armed = await committed(counting(), true, (s) => s.setDraft("first"), then, read)
-  expect(armed.outer).toBe(true)
-  expect(refusedBy(armed.callback, "setGoal")).toBe(true)
-  expect(armed.after).toEqual([{ text: BEFORE, inTransaction: true }])
-  expect(armed.read).toEqual([null, 0])
-})
-
-test("SQLite's dialect: a setGoal in a callback of sql.afterCommit is the one update, in no transaction, as for a plain call", async () => {
-  const got = await committed(null, false, (s) => s.setDraft("first"), (s) => s.setGoal("after the commit"), goalOf)
-  expect([got.outer, got.callback]).toEqual([true, "done"])
-  expect(got.after).toEqual([{ text: GOAL, inTransaction: false }])
-  expect(got.read).toBe("after the commit")
-})
-
-test("two stores on one client: a write of chat B inside chat A's guarded transaction runs B's beforeWrite, with B's tenant and chat; A's runs once", async () => {
+// Runs `event` on a fresh prepared chat, with its write number `at`
+// broken (none: -1). What it wrote (`writes`), its exit, and the file as a
+// second connection sees it before and after, and whether that connection
+// then takes the write lock.
+const swept = (event: (s: StoreService, ids: Ids) => Effect.Effect<unknown, StoreError>, at: number) => {
   const file = newFile()
-  const counted = counting()
-  const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
-    const chats = yield* Chats
-    const sql = yield* SqlClient.SqlClient
-    const a = yield* chats.store(TENANT_A, yield* chats.make(TENANT_A, PICK), LAUNCH)
-    const b = yield* chats.store(TENANT_B, yield* chats.make(TENANT_B, PICK), LAUNCH)
-    counted.state.seen.length = 0
-    const said: Array<Said> = []
-    yield* listened(sql, said, a.transaction(Effect.all([a.setGoal("A's"), b.setGoal("B's"), a.setDraft("A's")])))
-    const armed = yield* Effect.exit(a.transaction(Effect.andThen(a.setGoal("A's again"), Effect.suspend(() => {
-      counted.state.fail = true
-      return b.setGoal("B's again")
-    }))))
-    counted.state.fail = false
-    return {
-      seen: counted.state.seen.map((one) => one.chat),
-      tenants: counted.state.seen.slice(0, 2).map((one) => one.tenant),
-      marks: said.filter((one) => one.text === BEFORE).length,
-      armed: Exit.isFailure(armed) && refusedBy(Cause.squash(armed.cause), "setGoal"),
-      goals: [(yield* a.chat).goal, (yield* b.chat).goal]
+  return withStore(file, Effect.gen(function*() {
+    const store = yield* Store
+    const ids = yield* prepared
+    const before = dump(file)
+    const writes: Array<string> = []
+    const breaks: Statement.Transformer = (statement, make) =>
+      Effect.sync(() => {
+        const text = statement.compile()[0]
+        if (!WRITES.test(text)) return statement
+        writes.push(text)
+        return writes.length - 1 === at ? make.unsafe(BROKEN) : statement
+      })
+    const exit = yield* Effect.exit(Effect.provideService(event(store, ids), Statement.CurrentTransformer, breaks))
+    return { writes, exit, before, after: dump(file), free: lockFree(file) }
+  }))
+}
+
+for (const [name, event] of Object.entries(EVENTS)) {
+  test(`one event, all or none: ${name}, with each of its writes broken in turn, fails with StoreError and leaves every row as it was, as a second connection sees it, with no transaction left open; whole, it writes`, async () => {
+    const whole = await swept(event, -1)
+    expect(Exit.isSuccess(whole.exit)).toBe(true)
+    expect(whole.after).not.toEqual(whole.before)
+    expect(whole.free).toBe(true)
+    // At least two writes: a split between them is what the sweep would see.
+    expect(whole.writes.length).toBeGreaterThan(1)
+    for (let at = 0; at < whole.writes.length; at++) {
+      const broken = await swept(event, at)
+      const error = Exit.isFailure(broken.exit) ? Cause.squash(broken.exit.cause) : undefined
+      expect({ at, write: whole.writes[at], error: error instanceof StoreError, same: broken.after, free: broken.free }).toEqual({
+        at,
+        write: whole.writes[at],
+        error: true,
+        same: broken.before,
+        free: true
+      })
     }
-  })).pipe(
-    Effect.provide(chatsLayerNoDatabase.pipe(Layer.provideMerge(Database.layer(file)))),
-    Effect.provideService(Dialect, counted.dialect)
-  ))
-  // A's transaction, then B's write inside it; then A's again, B's again.
-  expect(got.seen).toEqual([1, 2, 1, 2])
-  expect(got.tenants).toEqual([TENANT_A.replaceAll("-", ""), TENANT_B.replaceAll("-", "")])
-  expect(got.marks).toBe(2)
-  // B's refusal fails A's transaction whole.
-  expect(got.armed).toBe(true)
-  expect(got.goals).toEqual(["A's", "B's"])
+  })
+}
+
+test("one event, interrupted: a commit interrupted between two of its writes leaves every row as it was, as a second connection sees it, and no transaction open; the store's next commit is written", async () => {
+  const file = newFile()
+  const got = await withStore(file, Effect.gen(function*() {
+    const store = yield* Store
+    yield* prepared
+    const before = dump(file)
+    const reached = yield* Deferred.make<void>()
+    // The commit waits, for ever, before the insert of its node: its
+    // message and its event are written, in its open transaction.
+    const held: Statement.Transformer = (statement) =>
+      statement.compile()[0].startsWith("insert into everchat_node")
+        ? Effect.andThen(Deferred.succeed(reached, undefined), Effect.as(Effect.never, statement))
+        : Effect.succeed(statement)
+    const commit = store.commit(change({
+      messages: [{ kind: "user", text: "cut" }],
+      nodes: [{ l: 0, i: 1, text: "user: cut" }],
+      event: { _tag: "accepted", turn: { head: "{}" } }
+    }))
+    const fiber = yield* Effect.forkChild(Effect.provideService(commit, Statement.CurrentTransformer, held))
+    yield* Deferred.await(reached)
+    const during = lockFree(file)
+    yield* Fiber.interrupt(fiber)
+    const after = { rows: dump(file), free: lockFree(file) }
+    const next = yield* store.commit(change({ messages: [{ kind: "user", text: "next" }], event: { _tag: "accepted", turn: null } }))
+    return { before, during, after, next: next.messages.map((message) => message.text), count: yield* store.count }
+  }))
+  expect(got.during).toBe(false)
+  expect(got.after).toEqual({ rows: got.before, free: true })
+  expect(got.next).toEqual(["next"])
+  expect(got.count).toBe(2)
 })

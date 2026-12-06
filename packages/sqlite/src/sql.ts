@@ -46,7 +46,7 @@
 //   wrote: SQLite reads the old row, MariaDB the new value. Bind the value
 //   from the selected row, or assign that column last.
 
-import { Clock, Context, Data, Effect, Exit, Option, Schema } from "effect"
+import { Clock, Data, Effect, Exit, Option, Schema } from "effect"
 import { SqlClient, SqlError, type Statement } from "effect/sql"
 import {
   ANSWER_MAX,
@@ -56,7 +56,9 @@ import {
   type ApprovalEnd,
   ApprovalStatus,
   type CallEnd,
+  type Change,
   Chats,
+  type Committed,
   type Event,
   Kind,
   KINDS,
@@ -73,6 +75,9 @@ import {
   type NewImage,
   type NewMessage,
   type NewNode,
+  type NewProgram,
+  type NoteWrite,
+  type OfferWrite,
   type NewTurn,
   type NewUsage,
   type NewWake,
@@ -89,6 +94,7 @@ import {
   Store,
   StoreError,
   type Turn,
+  type TurnStart,
   type UsageFilter,
   type UsageRecord,
   type UnsettledWake,
@@ -439,7 +445,7 @@ export interface Dialect {
 export class PickRaced extends Data.TaggedError("PickRaced")<{ readonly pick: Pick }> {}
 
 // Whether `error` is `PickRaced`, bare or under one or more of the store's
-// errors (a member inside the store's `transaction`).
+// errors (a step of a `commit`, under the commit's own).
 const raced = (error: unknown): boolean => error instanceof PickRaced || (error instanceof StoreError && raced(error.cause))
 
 // The most runs of one write after a pick's race. Not two: a run can fail
@@ -447,15 +453,14 @@ const raced = (error: unknown): boolean => error instanceof PickRaced || (error 
 // two new picks, a turn's and the compactor's).
 const RUNS = 3
 
-// Runs `effect`, the outermost transaction of a write, again when a pick's
-// race failed it (`PickRaced`, `raced`), at most RUNS runs in all, with no
-// wait between them. "Outermost": no transaction of the client is open
-// around it (the client's own transaction service, not the mark of
-// `writer`); inside one it runs once, and its failure goes up to the
-// outermost. A run that failed committed nothing; the next one begins a new
-// transaction, after the other's commit, so its snapshot has the pick. Each
-// statement and each effect of the body runs again; `sql.afterCommit` drops
-// the callbacks of a run that failed. The last run's failure is the
+// Runs `effect`, the transaction of a write, again when a pick's race
+// failed it (`PickRaced`, `raced`), at most RUNS runs in all, with no wait
+// between them. A store's member is never inside another's; inside a
+// transaction of the client that is not the store's (a test's), it runs
+// once, and its failure goes up. A run that failed committed nothing; the
+// next one begins a new transaction, after the other's commit, so its
+// snapshot has the pick. The body is the store's own statements, so a run
+// again repeats no effect of a caller. The last run's failure is the
 // write's: the member's `StoreError` over `PickRaced`.
 const again = <A, E, R>(sql: SqlClient.SqlClient, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
   Effect.flatMap(Effect.serviceOption(sql.transactionService), (open) => {
@@ -475,71 +480,29 @@ export interface ViewWrite {
 }
 
 // The writer of a store whose tenant and chat are `bound` (lead, ec-dwjz,
-// R4): every member that writes goes through it, a read never.
-// `"transaction"`: the member's statements in one transaction (a
-// savepoint inside another); `"statement"`: one statement, in no
-// transaction of its own. With none of the dialect's `beforeWrite`, each
-// member runs exactly as it is, with no mark.
+// R4): every member that writes goes through it, a read never. A write is
+// flat (store.ts, "One event, one transaction"): `"transaction"`, the
+// member's statements in one transaction of their own; `"statement"`, one
+// statement, in no transaction. The member's body is the store's own
+// statements, one after another: it calls no other member, so it opens no
+// savepoint. With the dialect's `beforeWrite` (lead, ec-9e7436, W1), each
+// write is a transaction that runs it as its first statement, and writes
+// nothing when it fails.
 //
-// With a `beforeWrite` (lead, ec-9e7436, W1 and W2): a write of the store
-// is a write inside a guarded write only while that write's body runs,
-// from after its `beforeWrite` to the end of its member, before the COMMIT
-// or the ROLLBACK. There it runs as with none (the store's `transaction`,
-// a member that calls another), so `beforeWrite` runs once, first. Each
-// other write is an outermost write: it opens its own transaction, runs
-// `beforeWrite` as its first statement, and writes nothing when that
-// fails. So is a write in a callback of `sql.afterCommit` (which runs
-// after the COMMIT, with the rest of the write's context), a write that
-// such a callback's own transaction holds (then in its savepoint, as a
-// write inside a transaction that is not this store's write: a snapshot,
-// another store's), and a write of a callback that registers
-// `afterCommit` again. The way: the outermost write puts into its body's
-// context a mark of that one write (`Mark`: the store, and whether the
-// body still runs), and closes it when the body ends, by any exit, inside
-// the transaction, so before the COMMIT, the ROLLBACK and each
-// `afterCommit` callback. A write that finds its store's mark closed,
-// another store's mark, or none, is an outermost write. The client's own
-// transaction service is not read for the mark.
+// An error of a statement fails the body, and the transaction rolls back
+// whole; nothing in the store catches it and goes on. An interruption of
+// the body rolls it back too (Effect's `withTransaction`).
 //
-// A pick's race (`PickRaced`, `again`): a write of `"transaction"` with no
-// transaction of the client open around it runs once more, at most RUNS
-// runs in all, when a pick's race failed it, bare or under the store's
-// error; so does the store's `transaction`, which is such a write. Inside
-// an open transaction (the store's, or one that is not the store's own) it
-// runs once and fails, and its failure goes up to the outermost. With the
-// pick there, a write sends the statements of a single run.
+// A pick's race (`PickRaced`, `again`): the whole write runs once more, at
+// most RUNS runs in all, when a pick's race failed it. The body is the
+// store's own statements, so a run again repeats no effect of a caller.
 export const writer = (sql: SqlClient.SqlClient, dialect: Dialect, bound: Bound) => {
   const before = dialect.beforeWrite
-  // This store, as its marks name it.
-  const own = {}
   return <A, E, R>(how: "transaction" | "statement", effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | SqlError.SqlError | StoreError, R> => {
-    const alone = how === "transaction" ? sql.withTransaction(effect) : effect
-    if (before === undefined) return how === "transaction" ? again(sql, alone) : alone
-    return again(sql, Effect.gen(function*() {
-      const mark = yield* Writing
-      if (mark !== null && mark.store === own && mark.open) return yield* alone
-      const write: Mark = { store: own, open: true }
-      return yield* sql.withTransaction(
-        Effect.andThen(
-          before(sql, bound),
-          Effect.provideService(effect, Writing, write).pipe(Effect.ensuring(Effect.sync(() => {
-            write.open = false
-          })))
-        )
-      )
-    }))
+    if (before === undefined) return how === "transaction" ? again(sql, sql.withTransaction(effect)) : effect
+    return again(sql, sql.withTransaction(Effect.andThen(before(sql, bound), effect)))
   }
 }
-
-// The mark of one guarded write (`writer`): its store, and `open` while
-// its body runs.
-interface Mark {
-  readonly store: object
-  open: boolean
-}
-
-// The guarded write that the fiber runs inside, if any (`writer`).
-const Writing = Context.Reference<Mark | null>("everchat/store/Writing", { defaultValue: () => null })
 
 // The tables whose rows the program numbers with `n`, from 1 in each chat.
 type Numbered =
@@ -1176,18 +1139,28 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
     yield* write("statement", sql`update everchat_chat set goal = ${goal === null ? null : goal.toWellFormed()}, updated = ${yield* now} where tenant = ${tenant} and id = ${chat}`)
   }, failed("setGoal"))
 
+  // Each member that another event's transaction also writes has its
+  // statements as a step (`...Step`): the member runs its step in a
+  // transaction of its own (`write`), and `commit`, `beginTurn`,
+  // `startProgram` and `takeIn` run the steps of their event one after
+  // another in theirs. A step opens no transaction and calls no member.
+  const draftStep = (draft: string | null) =>
+    Effect.flatMap(now, (at) => sql`update everchat_chat set draft = ${draft === null ? null : draft.toWellFormed()}, updated = ${at} where tenant = ${tenant} and id = ${chat}`)
+
+  const takenStep = (i: number) =>
+    Effect.flatMap(now, (at) => sql`update everchat_chat set taken = ${i}, updated = ${at} where tenant = ${tenant} and id = ${chat}`)
+
   const setDraft = Effect.fn("Store.setDraft")(function*(draft: string | null) {
-    yield* write("statement", sql`update everchat_chat set draft = ${draft === null ? null : draft.toWellFormed()}, updated = ${yield* now} where tenant = ${tenant} and id = ${chat}`)
+    yield* write("statement", draftStep(draft))
   }, failed("setDraft"))
 
   const setTaken = Effect.fn("Store.setTaken")(function*(i: number) {
-    yield* write("statement", sql`update everchat_chat set taken = ${i}, updated = ${yield* now} where tenant = ${tenant} and id = ${chat}`)
+    yield* write("statement", takenStep(i))
   }, failed("setTaken"))
 
   // A write of the value that the chat has changes nothing, `updated` too.
-  // A transaction of its own, or a savepoint in a note's.
-  const setWakeups = Effect.fn("Store.setWakeups")(function*(on: boolean) {
-    return yield* write("transaction", Effect.gen(function*() {
+  const wakeupsStep = (on: boolean) =>
+    Effect.gen(function*() {
       const value = on ? 1 : 0
       const keys = yield* sql<{ id: number }>`
         select id from everchat_chat where tenant = ${tenant} and id = ${chat} and wakeups <> ${value}${sql.literal(dialect.forUpdate)}`
@@ -1196,7 +1169,10 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
         update everchat_chat set wakeups = ${value}, updated = ${yield* now}
         where tenant = ${tenant} and ${sql.in("id", keys.map((key) => key.id))}`
       return true
-    }))
+    })
+
+  const setWakeups = Effect.fn("Store.setWakeups")(function*(on: boolean) {
+    return yield* write("transaction", wakeupsStep(on))
   }, failed("setWakeups"))
 
   // The log
@@ -1211,15 +1187,16 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   // starts a message: when the chat's last row continues (`more` 1), a
   // keyed append fails before its first insert (one read by the table's
   // key); one with no key may continue that message.
-  const append = Effect.fn("Store.append")(function*(messages: ReadonlyArray<NewMessage>, given?: string | null) {
-    const key = given ?? null
-    if (key !== null && !SENDER_KEY.test(key)) {
-      return yield* Effect.fail(new Error("the sender's key is not 1 to 128 bytes of visible ASCII"))
-    }
-    if (key !== null && messages.length === 0) {
-      return yield* Effect.fail(new Error("the sender's key has no message"))
-    }
-    return yield* write("transaction", Effect.gen(function*() {
+  // The checks of a key that need no statement, before the transaction.
+  const keyCheck = (messages: ReadonlyArray<NewMessage>, key: string | null) =>
+    key !== null && !SENDER_KEY.test(key)
+      ? Effect.fail(new Error("the sender's key is not 1 to 128 bytes of visible ASCII"))
+      : key !== null && messages.length === 0
+      ? Effect.fail(new Error("the sender's key has no message"))
+      : Effect.void
+
+  const appendStep = (messages: ReadonlyArray<NewMessage>, key: string | null) =>
+    Effect.gen(function*() {
       const created = yield* now
       const first = yield* nextMessage(sql, chat)
       if (key !== null && first > 0) {
@@ -1249,14 +1226,19 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
         written.push({ ...row, kind: message.kind, more: row.more === 1 })
       }
       return written
-    }))
+    })
+
+  const append = Effect.fn("Store.append")(function*(messages: ReadonlyArray<NewMessage>, given?: string | null) {
+    const key = given ?? null
+    yield* keyCheck(messages, key)
+    return yield* write("transaction", appendStep(messages, key))
   }, failed("append"))
 
   // The tree
   // --------
 
-  const putNodes = Effect.fn("Store.putNodes")(function*(nodes: ReadonlyArray<NewNode>) {
-    return yield* write("transaction", Effect.gen(function*() {
+  const nodesStep = (nodes: ReadonlyArray<NewNode>) =>
+    Effect.gen(function*() {
       const created = yield* now
       const written: Array<Node> = []
       for (const node of nodes) {
@@ -1266,15 +1248,20 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
         written.push(row)
       }
       return written
-    }))
+    })
+
+  const putNodes = Effect.fn("Store.putNodes")(function*(nodes: ReadonlyArray<NewNode>) {
+    return yield* write("transaction", nodesStep(nodes))
   }, failed("putNodes"))
 
   // The views
   // ---------
 
+  const viewStep = (view: View) =>
+    Effect.flatMap(now, (at) => dialect.putView(sql, { chat, name: view.name, parts: JSON.stringify(view.parts), batch: view.batch ? 1 : 0, created: at, updated: at }))
+
   const putView = Effect.fn("Store.putView")(function*(view: View) {
-    const at = yield* now
-    yield* write("statement", dialect.putView(sql, { chat, name: view.name, parts: JSON.stringify(view.parts), batch: view.batch ? 1 : 0, created: at, updated: at }))
+    yield* write("statement", viewStep(view))
   }, failed("putView"))
 
   // The images
@@ -1294,22 +1281,25 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   // The heads
   // ---------
 
-  const putHead = Effect.fn("Store.putHead")(function*(body: string) {
-    const hash = new Bun.CryptoHasher("sha256").update(body).digest("hex")
-    return yield* write("transaction", Effect.gen(function*() {
+  const headStep = (body: string) =>
+    Effect.gen(function*() {
+      const hash = new Bun.CryptoHasher("sha256").update(body).digest("hex")
       const have = yield* sql<{ n: number }>`select n from everchat_head where chat = ${chat} and hash = ${hash}`
       if (have[0] !== undefined) return have[0].n
       const n = yield* next(sql, chat, "everchat_head")
       yield* sql`insert into everchat_head ${sql.insert({ chat, n, hash, body, created: yield* now })}`
       return n
-    }))
+    })
+
+  const putHead = Effect.fn("Store.putHead")(function*(body: string) {
+    return yield* write("transaction", headStep(body))
   }, failed("putHead"))
 
   // The usage
   // ---------
 
-  const addUsage = Effect.fn("Store.addUsage")(function*(usage: NewUsage) {
-    yield* write("transaction", Effect.gen(function*() {
+  const usageStep = (usage: NewUsage) =>
+    Effect.gen(function*() {
       const pick = yield* pickId(usage.pick)
       const n = yield* next(sql, chat, "everchat_usage")
       yield* sql`insert into everchat_usage ${
@@ -1332,7 +1322,10 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
           created: yield* now
         })
       }`
-    }))
+    })
+
+  const addUsage = Effect.fn("Store.addUsage")(function*(usage: NewUsage) {
+    yield* write("transaction", usageStep(usage))
   }, failed("addUsage"))
 
   // Turns
@@ -1340,48 +1333,77 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
 
   // The ceiling is checked before the transaction, as `answerApproval`
   // checks its bounds; the schema's checks are the second guard.
-  const startTurn = Effect.fn("Store.startTurn")(function*(turn: NewTurn) {
-    const steps = turn.steps ?? null
-    const tokens = turn.tokens ?? null
+  const ceilingCheck = (steps: number | null, tokens: number | null) => {
     const whole = (value: number | null) => value !== null && Number.isSafeInteger(value) && value > 0
-    if ((steps === null) !== (tokens === null) || (steps !== null && !(whole(steps) && whole(tokens)))) {
-      return yield* Effect.fail(new Error(`a turn's ceiling is both steps and tokens, each a whole number over 0, or neither, not ${steps} steps and ${tokens} tokens`))
-    }
-    return yield* write("transaction", Effect.gen(function*() {
-      const pick = yield* pickId(turn.pick)
-      const head = yield* putHead(turn.head)
+    return (steps === null) !== (tokens === null) || (steps !== null && !(whole(steps) && whole(tokens)))
+      ? Effect.fail(new Error(`a turn's ceiling is both steps and tokens, each a whole number over 0, or neither, not ${steps} steps and ${tokens} tokens`))
+      : Effect.void
+  }
+
+  // `pick` null: the launch's, else the chat's, read here.
+  const turnStep = (turn: Omit<NewTurn, "pick"> & { readonly pick: Pick | null }) =>
+    Effect.gen(function*() {
+      const pick = turn.pick !== null
+        ? yield* pickId(turn.pick)
+        : launch.pick !== undefined
+        ? yield* pickId(launch.pick)
+        : (yield* only(yield* sql<{ pick: number }>`select pick from everchat_chat where tenant = ${tenant} and id = ${chat}`)).pick
+      const head = yield* headStep(turn.head)
       const n = yield* next(sql, chat, "everchat_turn")
       yield* sql`insert into everchat_turn ${
-        sql.insert({ chat, n, agent: turn.agent ?? null, status: "running", pick, head, first_msg: turn.firstMsg, launch: launch.id, created: yield* now, steps, tokens })
+        sql.insert({
+          chat,
+          n,
+          agent: turn.agent ?? null,
+          status: "running",
+          pick,
+          head,
+          first_msg: turn.firstMsg,
+          launch: launch.id,
+          created: yield* now,
+          steps: turn.steps ?? null,
+          tokens: turn.tokens ?? null
+        })
       }`
       return yield* only(yield* turnRows(sql, chat, " and t.n = ?", [n]))
-    }))
+    })
+
+  const startTurn = Effect.fn("Store.startTurn")(function*(turn: NewTurn) {
+    yield* ceilingCheck(turn.steps ?? null, turn.tokens ?? null)
+    return yield* write("transaction", turnStep(turn))
   }, failed("startTurn"))
 
+  const endStep = (id: number, status: "done" | "stopped" | "failed", why: string | null) =>
+    Effect.flatMap(now, (at) =>
+      sql`
+        update everchat_turn set status = ${status}, ended = ${at}, why = ${why === null ? null : why.toWellFormed()}
+        where chat = ${chat} and n = ${id} and status = 'running'`)
+
   const endTurn = Effect.fn("Store.endTurn")(function*(id: number, status: "done" | "stopped" | "failed", why: string | null = null) {
-    yield* write("statement", sql`
-      update everchat_turn set status = ${status}, ended = ${yield* now}, why = ${why === null ? null : why.toWellFormed()}
-      where chat = ${chat} and n = ${id} and status = 'running'`)
+    yield* write("statement", endStep(id, status, why))
   }, failed("endTurn"))
 
   // A turn's items: its own coordinate `n`, from 0 in each turn, as a
   // message's `i` (docs/schema.html, section 1: a key of a chat's own
   // coordinates).
-  const addTurnItem = Effect.fn("Store.addTurnItem")(function*(turn: number, kind: "user" | "turn" | "back", body: string) {
-    return yield* write("transaction", Effect.gen(function*() {
+  const itemStep = (turn: number, kind: "user" | "turn" | "back", body: string) =>
+    Effect.gen(function*() {
       const row = yield* only(
         yield* sql<{ n: number }>`select coalesce(max(n), -1) + 1 as n from everchat_turn_item where chat = ${chat} and turn = ${turn}`
       )
       yield* sql`insert into everchat_turn_item ${sql.insert({ chat, turn, n: row.n, kind, body: body.toWellFormed(), created: yield* now })}`
       return row.n
-    }))
+    })
+
+  const addTurnItem = Effect.fn("Store.addTurnItem")(function*(turn: number, kind: "user" | "turn" | "back", body: string) {
+    return yield* write("transaction", itemStep(turn, kind, body))
   }, failed("addTurnItem"))
 
   // Calls
   // -----
 
-  const startCall = Effect.fn("Store.startCall")(function*(call: NewCall) {
-    return yield* write("transaction", Effect.gen(function*() {
+  const callStep = (call: NewCall) =>
+    Effect.gen(function*() {
       const n = yield* next(sql, chat, "everchat_call")
       yield* sql`insert into everchat_call ${
         sql.insert({
@@ -1398,15 +1420,23 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
         })
       }`
       return n
-    }))
+    })
+
+  const startCall = Effect.fn("Store.startCall")(function*(call: NewCall) {
+    return yield* write("transaction", callStep(call))
   }, failed("startCall"))
 
+  const callEndStep = (id: number, end: CallEnd) =>
+    Effect.gen(function*() {
+      const output = end.output.toWellFormed()
+      const size = bytes(output)
+      yield* sql`
+        update everchat_call set status = ${end.status}, output = ${output}, size = ${size}, shown = ${end.shown ?? size}, pgid = null, ended = ${yield* now}
+        where chat = ${chat} and n = ${id} and status = 'running'`
+    })
+
   const endCall = Effect.fn("Store.endCall")(function*(id: number, end: CallEnd) {
-    const output = end.output.toWellFormed()
-    const size = bytes(output)
-    yield* write("statement", sql`
-      update everchat_call set status = ${end.status}, output = ${output}, size = ${size}, shown = ${end.shown ?? size}, pgid = null, ended = ${yield* now}
-      where chat = ${chat} and n = ${id} and status = 'running'`)
+    yield* write("statement", callEndStep(id, end))
   }, failed("endCall"))
 
   const setCallPgid = Effect.fn("Store.setCallPgid")(function*(id: number, pgid: number) {
@@ -1540,8 +1570,8 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
 
   // The message is the chat's own: the reference (chat, msg) refuses
   // another chat's.
-  const tellApproval = Effect.fn("Store.tellApproval")(function*(n: number, msg: number) {
-    yield* write("transaction", Effect.gen(function*() {
+  const tellStep = (n: number, msg: number) =>
+    Effect.gen(function*() {
       const found = yield* oneApproval(n)
       if (Option.isNone(found)) return yield* Effect.fail(new Error(`the chat has no approval ${n}`))
       const row = found.value
@@ -1554,7 +1584,10 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
         only
       )
       yield* sql`update everchat_approval set msg = ${msg}, updated = ${yield* now} where chat = ${chat} and n = ${key.n}`
-    }))
+    })
+
+  const tellApproval = Effect.fn("Store.tellApproval")(function*(n: number, msg: number) {
+    yield* write("transaction", tellStep(n, msg))
   }, failed("tellApproval"))
 
   // Wake-ups
@@ -1646,8 +1679,8 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   // - `missed`, `fired`, `failed` 0 or more: `fired` grows, `missed` goes no
   //   lower than 0, `failed` is not written.
   // - The guards: no column of the make, nor the chat or `n`, is written.
-  const fireWake = Effect.fn("Store.fireWake")(function*(n: number, turn: number, read: WakeRead) {
-    yield* write("transaction", Effect.gen(function*() {
+  const fireStep = (n: number, turn: number, read: WakeRead) =>
+    Effect.gen(function*() {
       const [row] = yield* wakeRows(sql, chat, " and n = ?", [n])
       if (row === undefined) return yield* Effect.fail(new Error(`the chat has no wake-up ${n}`))
       if (row.stopped !== null) return yield* Effect.fail(new Error(`the wake-up ${n} stopped, and has no fire`))
@@ -1675,7 +1708,10 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
             why = case when cron is null then 'fired' end,
             updated = ${at}
         where chat = ${chat} and n = ${key.n}`
-    }))
+    })
+
+  const fireWake = Effect.fn("Store.fireWake")(function*(n: number, turn: number, read: WakeRead) {
+    yield* write("transaction", fireStep(n, turn, read))
   }, failed("fireWake"))
 
   // The firer's count of a wake turn's end (docs/wakeups.md, section 7): a
@@ -1693,9 +1729,9 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   // selected row: the update reads no column that it writes (the rule at
   // the store's head), and the answer tells whether this call stopped it.
   // The chat's switch is not read (lead, ec-hvsq7, M13).
-  const settleWake = Effect.fn("Store.settleWake")(function*(n: number, turn: number, end: WakeEnd) {
-    if (end !== "done" && end !== "failed" && end !== "kept") return yield* Effect.die(new Error(`a wake turn's end is done, failed or kept, not ${String(end)}`))
-    return yield* write("transaction", Effect.gen(function*() {
+  const settleStep = (n: number, turn: number, end: WakeEnd) =>
+    Effect.gen(function*() {
+      if (end !== "done" && end !== "failed" && end !== "kept") return yield* Effect.die(new Error(`a wake turn's end is done, failed or kept, not ${String(end)}`))
       const [row] = yield* sql<{ n: number; failed: number; stopped: number | null }>`
         select n, failed, stopped from everchat_wake
         where chat = ${chat} and n = ${n} and last_turn = ${turn} and settled = 0${sql.literal(dialect.forUpdate)}`
@@ -1708,7 +1744,11 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
         update everchat_wake set failed = ${failed}, settled = 1${stop}, updated = ${at}
         where chat = ${chat} and n = ${row.n}`
       return { settled: true, stopped: stops } satisfies Settled
-    }))
+    })
+
+  const settleWake = Effect.fn("Store.settleWake")(function*(n: number, turn: number, end: WakeEnd) {
+    if (end !== "done" && end !== "failed" && end !== "kept") return yield* Effect.die(new Error(`a wake turn's end is done, failed or kept, not ${String(end)}`))
+    return yield* write("transaction", settleStep(n, turn, end))
   }, failed("settleWake"))
 
   // A stop by the model (`unwake`, with its call) or by the person: a
@@ -1718,10 +1758,15 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   // false. A call goes only with
   // `unwake` (the check `stop_call is null or (why is not null and why =
   // 'unwake')` is the second guard).
-  const stopWake = Effect.fn("Store.stopWake")(function*(n: number, why: WakeStop, call: number | null = null) {
-    if (why !== "unwake" && why !== "person") return yield* Effect.die(new Error(`a wake-up is stopped by unwake or the person, not ${String(why)}`))
-    if (why === "person" && call !== null) return yield* Effect.fail(new Error("the person's stop of a wake-up has no call"))
-    return yield* write("transaction", Effect.gen(function*() {
+  const stopCheck = (why: WakeStop, call: number | null) =>
+    why !== "unwake" && why !== "person"
+      ? Effect.die(new Error(`a wake-up is stopped by unwake or the person, not ${String(why)}`))
+      : why === "person" && call !== null
+      ? Effect.fail(new Error("the person's stop of a wake-up has no call"))
+      : Effect.void
+
+  const stopStep = (n: number, why: WakeStop, call: number | null) =>
+    Effect.gen(function*() {
       const at = yield* now
       const changed = yield* sql<{ n: number }>`
         select n from everchat_wake where chat = ${chat} and n = ${n} and stopped is null${sql.literal(dialect.forUpdate)}`
@@ -1731,7 +1776,11 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
         set stopped = ${at}, why = ${why}, stop_call = ${call}, due = null, pending = null, missed = 0, updated = ${at}
         where chat = ${chat} and ${sql.in("n", changed.map((row) => row.n))}`
       return true
-    }))
+    })
+
+  const stopWake = Effect.fn("Store.stopWake")(function*(n: number, why: WakeStop, call: number | null = null) {
+    yield* stopCheck(why, call)
+    return yield* write("transaction", stopStep(n, why, call))
   }, failed("stopWake"))
 
   // Events
@@ -1752,18 +1801,163 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   }
 
   // The chat's next event number is its `seq` plus 1; the row and the new
-  // `seq` are written together, in the caller's transaction when there is
-  // one (docs/schema.html, sections 4 and 7).
-  const addEvent = Effect.fn("Store.addEvent")(function*(event: NewEvent) {
-    return yield* write("transaction", Effect.gen(function*() {
+  // `seq` are written together, in the transaction of what the event
+  // reports (docs/schema.html, sections 4 and 7).
+  const eventStep = (event: NewEvent) =>
+    Effect.gen(function*() {
       const row = yield* only(yield* sql<{ seq: number }>`select seq from everchat_chat where tenant = ${tenant} and id = ${chat}`)
       const n = row.seq + 1
       const created = yield* now
       yield* sql`insert into everchat_event ${sql.insert({ chat, n, type: event.type, ...reported(event), created })}`
       yield* sql`update everchat_chat set seq = ${n}, updated = ${created} where tenant = ${tenant} and id = ${chat}`
       return n
-    }))
+    })
+
+  const addEvent = Effect.fn("Store.addEvent")(function*(event: NewEvent) {
+    return yield* write("transaction", eventStep(event))
   }, failed("addEvent"))
+
+  // The writes of one event
+  // -----------------------
+
+  // The first page of a commit, for a write that needs it.
+  const firstOf = (written: ReadonlyArray<Message>, what: string) =>
+    written[0] === undefined ? Effect.die(new Error(`${what} needs the first page, and the commit logged none`)) : Effect.succeed(written[0].i)
+
+  // A `NoteWrite` or an `OfferWrite`, as a step, after the pages `written`
+  // of the note or the offer; `turn` is the offer's turn (null for a note).
+  const ownStep = (own: NoteWrite | OfferWrite, written: ReadonlyArray<Message>, turn: number | null) =>
+    Effect.gen(function*() {
+      switch (own._tag) {
+        case "tellApproval":
+          return yield* tellStep(own.approval, yield* firstOf(written, "an approval's tell"))
+        case "fireWake":
+          if (turn === null) return yield* Effect.die(new Error("a wake-up's fire is the write of an offer, which starts a turn"))
+          return yield* fireStep(own.wake, turn, own.read)
+        case "settleWake":
+          yield* settleStep(own.wake, own.turn, own.end)
+          return
+        case "stopWake":
+          yield* stopCheck(own.why, own.call ?? null)
+          yield* stopStep(own.wake, own.why, own.call ?? null)
+          return
+        case "setWakeups":
+          yield* wakeupsStep(own.on)
+          return
+      }
+    })
+
+  // A turn and its `start` event, as steps.
+  const beginStep = (start: TurnStart, firstMsg: number) =>
+    Effect.gen(function*() {
+      const turn = yield* turnStep({ ...start, firstMsg, pick: null })
+      return { turn, n: yield* eventStep({ type: "start", turn: turn.id }) }
+    })
+
+  // A step of a commit, whose failure names the member of its name (`op`),
+  // as that member's own does; `stepped` keeps those errors, so that the
+  // commit gives them as they are, and names its own (`commit`) for the
+  // rest (the dialect's `beforeWrite`, the begin, the commit).
+  const stepped = new WeakSet<StoreError>()
+  const as = (op: string) => <A, E, R>(step: Effect.Effect<A, E, R>) =>
+    Effect.mapError(step, (cause) => {
+      const error = new StoreError({ op, cause })
+      stepped.add(error)
+      return error
+    })
+
+  // The steps of a change, in the order of `Change` (store.ts). The checks
+  // that need no statement come first, before the transaction. A step's
+  // failure is a `StoreError` that names its member (`append`,
+  // `tellApproval`, ...); one of the transaction itself (its begin, its
+  // commit) names `commit`.
+  const commit = Effect.fn("Store.commit")(function*(change: Change) {
+    const event = change.event
+    yield* as("append")(keyCheck(change.messages, change.key))
+    if (event !== null && event._tag !== "logged" && event.turn !== null) yield* as("startTurn")(ceilingCheck(event.turn.steps ?? null, event.turn.tokens ?? null))
+    return yield* write("transaction", Effect.gen(function*() {
+      const written = change.messages.length === 0 && change.key === null ? [] : yield* as("append")(appendStep(change.messages, change.key))
+      if (written[0] !== undefined && change.from !== undefined && written[0].i !== change.from) {
+        return yield* Effect.die(new Error(`the log gave message ${written[0].i}, and the memory expected ${change.from}`))
+      }
+      if (change.nodes.length > 0) yield* as("putNodes")(nodesStep(change.nodes))
+      for (const view of change.views) yield* as("putView")(viewStep(view))
+      for (const usage of change.usage) yield* as("addUsage")(usageStep(usage))
+      const events: Array<number> = []
+      let turn: Turn | null = null
+      if (event === null) return { messages: written, events, turn } satisfies Committed
+      const event1 = (one: NewEvent) => as("addEvent")(eventStep(one))
+      const pages = Effect.forEach(written, (message) => event1({ type: "message", msg: message.i, msgLast: message.i }))
+      const begin = (start: TurnStart, first: number) =>
+        Effect.gen(function*() {
+          const begun = yield* as("startTurn")(turnStep({ ...start, firstMsg: first, pick: null }))
+          turn = begun
+          events.push(yield* event1({ type: "start", turn: begun.id }))
+          return begun.id
+        })
+      switch (event._tag) {
+        case "logged":
+          events.push(...(yield* pages))
+          for (const then of event.then) {
+            switch (then._tag) {
+              case "endTurn":
+                yield* as("endTurn")(endStep(then.turn, then.status, then.why))
+                events.push(yield* event1({ type: "end", turn: then.turn }))
+                break
+              case "endCall":
+                yield* as("endCall")(callEndStep(then.call, then.end))
+                break
+              case "addTurnItem":
+                yield* as("addTurnItem")(itemStep(then.turn, then.kind, then.body))
+                break
+              case "addUsage":
+                yield* as("addUsage")(usageStep(then.usage))
+                break
+              default:
+                yield* as(then._tag)(ownStep(then, written, null))
+            }
+          }
+          break
+        case "accepted": {
+          const first = yield* firstOf(written, "an accepted message")
+          events.push(yield* event1({ type: "accepted", msg: first, msgLast: written[written.length - 1]!.i }))
+          if (event.turn !== null) {
+            yield* as("setDraft")(draftStep(null))
+            yield* begin(event.turn, first)
+          }
+          break
+        }
+        case "offered": {
+          const first = yield* firstOf(written, "an offer")
+          events.push(...(yield* pages))
+          const id = yield* begin(event.turn, first)
+          yield* as(event.write._tag)(ownStep(event.write, written, id))
+          break
+        }
+      }
+      return { messages: written, events, turn } satisfies Committed
+    }))
+  }, Effect.mapError((cause) => (cause instanceof StoreError && stepped.has(cause) ? cause : new StoreError({ op: "commit", cause }))))
+
+  const beginTurn = Effect.fn("Store.beginTurn")(function*(start: TurnStart, firstMsg: number) {
+    yield* ceilingCheck(start.steps ?? null, start.tokens ?? null)
+    return yield* write("transaction", beginStep(start, firstMsg))
+  }, failed("beginTurn"))
+
+  const startProgram = Effect.fn("Store.startProgram")(function*(program: NewProgram) {
+    return yield* write("transaction", Effect.gen(function*() {
+      const id = yield* callStep(program)
+      return { id, n: yield* eventStep({ type: "call", turn: program.turn, call: id }) }
+    }))
+  }, failed("startProgram"))
+
+  const takeIn = Effect.fn("Store.takeIn")(function*(turn: number, body: string, last: number) {
+    return yield* write("transaction", Effect.gen(function*() {
+      const n = yield* itemStep(turn, "user", body)
+      yield* takenStep(last)
+      return n
+    }))
+  }, failed("takeIn"))
 
   // Diagnostics
   // -----------
@@ -1795,17 +1989,13 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
     return rows.length
   }, failed("dropDiagnostics"))
 
-  const transaction = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | StoreError, R> =>
-    Effect.mapError(
-      write("transaction", effect),
-      (error): E | StoreError =>
-        SqlError.isSqlError(error) ? new StoreError({ op: "transaction", cause: error }) : error
-    )
-
   return Store.of({
     ...read,
     launch,
-    transaction,
+    commit,
+    beginTurn,
+    startProgram,
+    takeIn,
     setPick,
     setGoal,
     setDraft,

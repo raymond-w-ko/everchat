@@ -50,9 +50,10 @@
 // that waits (after a failed turn) does not hold an offer back: the offer's
 // turn takes it in, in its first item, in the order of the messages. Not
 // after a stop: the offer waits for the next end or the next `ready`. An
-// offer is logged with its turn in one transaction (`offer`): its pages and
-// their `message` events, the turn and its `start`, then the source's own
-// `write`. Several sources are one (`Source.inOrder`), asked in the order
+// offer is logged with its turn in one transaction (`offer`, the store's
+// `commit`): its pages and their `message` events, the turn and its
+// `start`, then the source's own `write`, a write named as data
+// (`OfferWrite`: an approval told, a wake-up fired). Several sources are one (`Source.inOrder`), asked in the order
 // given. A chat with no source pays one test at a turn's end. An offer may
 // carry a ceiling of steps and tokens, kept on its turn's row: the turn
 // ends stopped (`CEILING`) when it reaches it, also after a restart, and
@@ -80,7 +81,13 @@
 // after a restart, sends the same bytes and reads the vendor's cache.
 //
 // What each event writes, each in one transaction (docs/schema.html,
-// section 9):
+// section 9), which is one member of the store: `commit` for the events
+// that log a message (the message, the offer, the step's end, the program's
+// end, the turn's end, the note), `beginTurn` for the turn that a waiting
+// message starts, `takeIn` for the first item and a steer, `startProgram`
+// for a program's start. The loop names the writes of an event as data
+// (`Logged`, `Then`); it never runs an effect of its own inside the
+// transaction.
 //
 //   a message, and no turn runs    msg, turn (running)
 //   a source's offer               msg, turn (running), the source's row
@@ -112,9 +119,10 @@
 // end, in every stack. And `note`: a note
 // from outside a turn (a no, an expiry), logged with its `message` event
 // under the loop's lock, whether a turn runs or not, and with its caller's
-// `write` (which marks the approval's row as told) in the same transaction,
-// after its pages and their events, as a source's `write` in an offer's: a
-// failed `write` logs no page of the note and no event. It starts no turn
+// `write` (`NoteWrite`: the approval's row told, a wake-up settled or
+// stopped, the wake-ups' switch) in the same transaction, after its pages
+// and their events, as a source's `write` in an offer's: a failed `write`
+// logs no page of the note and no event. It starts no turn
 // and steers none: the model reads it in the view of a later request.
 //
 // A restart (section 8): each call that still runs is closed as cut, with a
@@ -181,7 +189,24 @@ import { Limit } from "./limit.ts"
 import { Memory, type Said } from "./memory.ts"
 import type { Call, Head, Item, Reply, Result } from "./request.ts"
 import { Sandbox } from "./sandbox.ts"
-import { type Call as CallRow, type Event, type Kind, type Message, SENDER_KEY, Store, StoreError, type Turn } from "./store.ts"
+import {
+  type Begun,
+  type Call as CallRow,
+  type CallEnd,
+  type Committed,
+  type Event,
+  type Kind,
+  type Logged,
+  type Message,
+  type NoteWrite,
+  type OfferWrite,
+  SENDER_KEY,
+  Store,
+  StoreError,
+  type Then,
+  type Turn,
+  type TurnStart
+} from "./store.ts"
 
 // This module's diagnostics name it as their source (diagnostics.ts).
 const diagnostic = Effect.annotateLogs("source", "turn")
@@ -317,10 +342,11 @@ export interface Options {
 
 // A message that a source outside a turn gives: its kind (a key of
 // `HEADS` but `user` and `work`; another is a defect), its text, and the
-// source's own write, which marks its row. `write` runs in the transaction
-// that logs the message and starts its turn, with the message's first page
-// and that turn. A failed `write` fails that transaction, and stops the
-// memory for the launch (memory.ts, `pushWith`). The turn's first item
+// source's own write, which marks its row, as data (`OfferWrite`): the
+// store writes it in the transaction that logs the message and starts its
+// turn, with the message's first page and that turn. A failed `write`
+// fails that transaction, and stops the memory for the launch (memory.ts,
+// `pushWith`). The turn's first item
 // takes the message in with the person's messages that wait before it
 // (after a failed turn), in their order, under the header of its kind.
 // `ceiling`: the most steps and tokens that the turn may use, both whole
@@ -336,7 +362,7 @@ export interface Options {
 export interface Offer {
   readonly kind: Kind
   readonly text: string
-  readonly write: (first: Message, turn: Turn) => Effect.Effect<void, StoreError>
+  readonly write: OfferWrite
   readonly ceiling?: { readonly steps: number; readonly tokens: number } | undefined
 }
 
@@ -406,13 +432,14 @@ export class Turns extends Context.Service<Turns, {
   stop(why?: string): Effect.Effect<void>
   // A note from outside a turn (a no, an expiry), with its `message`
   // event, under the loop's lock: it gives the note's first page. `write`,
-  // if given, runs with that first page in the note's one transaction,
-  // after its pages and their events (as a source's `write` in an offer's):
+  // if given (`NoteWrite`, data), is written with that first page in the
+  // note's one transaction, after its pages and their events (as a
+  // source's `write` in an offer's):
   // when it fails, the note fails whole, with no page and no event written,
   // and the memory stops for the launch, as after every failed write. It
   // starts no turn and steers none. Not from inside the loop's lock (a
-  // source's `write`): it would wait for itself.
-  note(text: string, write?: (first: Message) => Effect.Effect<void, StoreError>): Effect.Effect<Message, StoreError>
+  // source's `next`): it would wait for itself.
+  note(text: string, write?: NoteWrite): Effect.Effect<Message, StoreError>
   // The source (`Source`) has something: with no turn running, its offer
   // is logged and starts its turn. While a turn runs it does nothing: that
   // turn's end asks the source. With no source, it does nothing. A stopped
@@ -506,19 +533,21 @@ export class Turns extends Context.Service<Turns, {
         // nothing is written then; the write, the publish and `next` are the
         // memory's one step (memory.ts, `apply`), so nothing interrupts them
         // between the commit and the publish.
-        const recordPush = <B, A>(
+        // `event`: what the store writes with the messages (`Logged`);
+        // `shape` gives the result and the events from what it wrote.
+        const recordPush = <A>(
           said: ReadonlyArray<Said>,
-          also: (written: Array<Message>) => Effect.Effect<B, StoreError>,
+          event: Logged,
           key: string | null,
-          shape: (written: Array<Message>, more: B) => readonly [A, ReadonlyArray<TurnEvent>],
+          shape: (committed: Committed) => readonly [A, ReadonlyArray<TurnEvent>],
           next: (result: A) => Effect.Effect<void> = () => Effect.void
         ): Effect.Effect<A, StoreError> =>
           order.withPermits(1)(Effect.suspend(() => {
             let out: { readonly result: A } | null = null
             return Effect.map(
-              memory.pushWith(said, also, key, (written, more) =>
+              memory.pushWith(said, event, key, (committed) =>
                 Effect.gen(function*() {
-                  const [result, events] = shape(written, more)
+                  const [result, events] = shape(committed)
                   out = { result }
                   for (const event of events) {
                     yield* emit(event)
@@ -529,21 +558,24 @@ export class Turns extends Context.Service<Turns, {
             )
           }))
 
+        // The `message` events of the pages that a commit wrote, each page
+        // with its own, as the store numbered them first.
+        const messageEvents = (committed: Committed): Array<TurnEvent> =>
+          committed.messages.map((message, k): TurnEvent => ({ type: "message", n: committed.events[k]!, message }))
+
         // Messages in the log, each page with its `message` row, then more
-        // writes of the same event, in one transaction. `then` gives the
-        // events that come after the messages' (a turn's `end`).
-        const log = <B>(said: ReadonlyArray<Said>, also: Effect.Effect<B, StoreError>, then: (more: B) => ReadonlyArray<TurnEvent> = () => []) =>
-          recordPush(
-            said,
-            (written) =>
-              Effect.gen(function*() {
-                const numbers = yield* Effect.forEach(written, (message) => store.addEvent({ type: "message", msg: message.i, msgLast: message.i }))
-                return [numbers, yield* also] as const
-              }),
-            null,
-            (written, [numbers, more]) =>
-              [more, [...written.map((message, k): TurnEvent => ({ type: "message", n: numbers[k]!, message })), ...then(more)]] as const
-          )
+        // writes of the same event (`then`), in one transaction. A turn's
+        // end (`endTurn`) gives its `end` event after the messages'.
+        const log = (said: ReadonlyArray<Said>, then: ReadonlyArray<Then> = []) =>
+          recordPush(said, { _tag: "logged", then }, null, (committed) => {
+            const events = messageEvents(committed)
+            for (const one of then) {
+              if (one._tag === "endTurn") {
+                events.push({ type: "end", n: committed.events[committed.messages.length]!, turn: one.turn, status: one.status, why: one.why })
+              }
+            }
+            return [committed, events] as const
+          })
 
         // The messages that no request has taken in: the person's and the agents' reports.
         const waiting = Effect.flatMap(store.chat, (chat) => store.messagesAfter(chat.taken, ["user", "work"]))
@@ -603,7 +635,7 @@ export class Turns extends Context.Service<Turns, {
             .join("\n\n")
           const kept: Kept = { kind: "user", blocks: [...(yield* memory.view(from)), { text: header + text, mark: true }] }
           const last = messages[messages.length - 1]?.i ?? turn.firstMsg
-          yield* store.transaction(Effect.andThen(keep(turn.id, kept), store.setTaken(last)))
+          yield* store.takeIn(turn.id, JSON.stringify(kept), last)
           return kept
         })
 
@@ -639,7 +671,7 @@ export class Turns extends Context.Service<Turns, {
             return null
           }
           const kept: Kept = { kind: "user", blocks: texts(messages, 0).map((text) => ({ text, mark: false })) }
-          yield* store.transaction(Effect.andThen(keep(turn.id, kept), store.setTaken(last.i)))
+          yield* store.takeIn(turn.id, JSON.stringify(kept), last.i)
           return kept
         })
 
@@ -654,11 +686,7 @@ export class Turns extends Context.Service<Turns, {
             : status === "stopped"
             ? why ?? "Stopped."
             : null
-          yield* log(
-            note === null ? [] : [{ kind: "note", text: note, turn: turn.id }],
-            Effect.andThen(store.endTurn(turn.id, status, why), store.addEvent({ type: "end", turn: turn.id })),
-            (n) => [{ type: "end", n, turn: turn.id, status, why }]
-          )
+          yield* log(note === null ? [] : [{ kind: "note", text: note, turn: turn.id }], [{ _tag: "endTurn", turn: turn.id, status, why }])
         })
 
         // The functions that program `id` called.
@@ -667,8 +695,9 @@ export class Turns extends Context.Service<Turns, {
         // A program's end: its `tool` and `echo`, then a note for each call
         // of it that waits for a person's answer, then a note for each
         // wake-up that a call of it made or stopped, in the order of those
-        // calls, each with its event, and `also`, in one transaction.
-        const ended = (turn: number, id: number, input: string, echo: string, also: Effect.Effect<void, StoreError>) =>
+        // calls, each with its event, and the call's end, in one
+        // transaction.
+        const ended = (turn: number, id: number, input: string, echo: string, end: CallEnd) =>
           Effect.gen(function*() {
             const waiting = yield* store.approvalsOf(id)
             const wakes = yield* store.wakesOf(id)
@@ -679,7 +708,7 @@ export class Turns extends Context.Service<Turns, {
                 ...waiting.map((approval) => ({ kind: "note" as const, text: waits(approval), turn, call: id })),
                 ...wakes.map((of) => ({ kind: "note" as const, text: wakeNote(of), turn, call: id }))
               ],
-              also
+              [{ _tag: "endCall", call: id, end }]
             )
           })
 
@@ -689,13 +718,12 @@ export class Turns extends Context.Service<Turns, {
         // the model gave it.
         const program = Effect.fnUntraced(function*(turn: Turn, call: Call) {
           const shown = call.input.toWellFormed()
-          const id = yield* record(store.transaction(Effect.gen(function*() {
-            const id = yield* store.startCall({ turn: turn.id, vendorId: call.id, fn: call.name, input: shown })
-            const n = yield* store.addEvent({ type: "call", turn: turn.id, call: id })
-            return [id, [{ type: "call", n, turn: turn.id, call: id, program: shown }]] as const
-          })))
+          const id = yield* record(Effect.map(
+            store.startProgram({ turn: turn.id, vendorId: call.id, fn: call.name, input: shown }),
+            ({ id, n }) => [id, [{ type: "call", n, turn: turn.id, call: id, program: shown }]] as const
+          ))
           const close = (status: "done" | "failed" | "cut", output: string, text: string, bytes?: number) =>
-            ended(turn.id, id, call.input, text, store.endCall(id, { status, output, shown: bytes }))
+            ended(turn.id, id, call.input, text, { status, output, shown: bytes })
           // The person stopped the turn: the call is closed, with the list
           // of its functions. The sandbox has closed those by then. The
           // program's own stop leaves the call running, for the next launch
@@ -767,12 +795,15 @@ export class Turns extends Context.Service<Turns, {
           const kept: Kept = { kind: "turn", output: [...got.output], calls: [...got.calls] }
           yield* log(
             got.text.trim() === "" ? [] : [{ kind: "asst", text: got.text, turn: turn.id }],
-            Effect.gen(function*() {
-              yield* keep(turn.id, kept)
-              if (got.usage !== null) {
-                yield* store.addUsage({ served: "turn", turn: turn.id, pick: got.pick, request: got.request, ...got.usage, expected: got.cache?.expected ?? null })
-              }
-            })
+            [
+              { _tag: "addTurnItem", turn: turn.id, kind: kept.kind, body: JSON.stringify(kept) },
+              ...(got.usage === null
+                ? []
+                : [{
+                  _tag: "addUsage" as const,
+                  usage: { served: "turn" as const, turn: turn.id, pick: got.pick, request: got.request, ...got.usage, expected: got.cache?.expected ?? null }
+                }])
+            ]
           )
           if (got.stop !== "done") {
             yield* end(turn, "failed", got.stop === "max" ? "the model reached the most tokens it may write" : "the vendor's content filter stopped the reply")
@@ -824,19 +855,17 @@ export class Turns extends Context.Service<Turns, {
           }
         })
 
-        // A new turn's row and its `start` row, in the caller's transaction,
-        // with an offer's ceiling, if any.
-        const begin = (firstMsg: number, ceiling?: Offer["ceiling"]) =>
-          Effect.gen(function*() {
-            const chat = yield* store.chat
-            const pick = store.launch.pick ?? chat.pick
-            const head = JSON.stringify(options.head)
-            const turn = yield* store.startTurn(
-              ceiling === undefined ? { pick, head, firstMsg } : { pick, head, firstMsg, steps: ceiling.steps, tokens: ceiling.tokens }
-            )
-            return { turn, n: yield* store.addEvent({ type: "start", turn: turn.id }) }
-          })
-        const started = (begun: { readonly turn: Turn; readonly n: number }): TurnEvent => ({ type: "start", n: begun.n, turn: begun.turn.id })
+        // A new turn, as the store writes it (`TurnStart`), with an offer's
+        // ceiling, if any: its pick is the launch's, else the chat's, read
+        // in the transaction that writes it.
+        const begin = (ceiling?: Offer["ceiling"]): TurnStart => {
+          const head = JSON.stringify(options.head)
+          return ceiling === undefined ? { head } : { head, steps: ceiling.steps, tokens: ceiling.tokens }
+        }
+        const started = (begun: Begun): TurnEvent => ({ type: "start", n: begun.n, turn: begun.turn.id })
+        // The turn that a commit started, and its `start` event, the last
+        // event of the commit.
+        const begunOf = (committed: Committed): Begun => ({ turn: committed.turn!, n: committed.events[committed.events.length - 1]! })
 
         // The source's offer, under the loop's `lock`, with no turn running:
         // nothing with no source, or with nothing offered (null). Else, in
@@ -867,23 +896,9 @@ export class Turns extends Context.Service<Turns, {
             }
             return yield* recordPush(
               [{ kind: offered.kind, text: offered.text }],
-              (written) =>
-                Effect.gen(function*() {
-                  const first = written[0]
-                  if (first === undefined) {
-                    return yield* Effect.die(new Error("a source's message logged no page"))
-                  }
-                  const numbers = yield* Effect.forEach(written, (message) => store.addEvent({ type: "message", msg: message.i, msgLast: message.i }))
-                  const begun = yield* begin(first.i, ceiling)
-                  yield* offered.write(first, begun.turn)
-                  return [numbers, begun] as const
-                }),
+              { _tag: "offered", turn: begin(ceiling), write: offered.write },
               null,
-              (written, [numbers, begun]) =>
-                [
-                  begun.turn,
-                  [...written.map((message, k): TurnEvent => ({ type: "message", n: numbers[k]!, message })), started(begun)]
-                ] as const,
+              (committed) => [committed.turn!, [...messageEvents(committed), started(begunOf(committed))]] as const,
               next
             )
           })
@@ -914,7 +929,7 @@ export class Turns extends Context.Service<Turns, {
                 }
                 // Its turn and its `start`, in one transaction. The draft
                 // stays: it is what the person typed after that message.
-                return yield* record(Effect.map(store.transaction(begin(next.i)), (begun) => [begun.turn, [started(begun)]] as const))
+                return yield* record(Effect.map(store.beginTurn(begin(), next.i), (begun) => [begun.turn, [started(begun)]] as const))
               })
               current = yield* lock.withPermits(1)(following)
             }
@@ -1024,26 +1039,16 @@ export class Turns extends Context.Service<Turns, {
             // message in the log that `told` did not get.
             const [sent] = yield* recordPush(
               [{ kind: "user", text }],
-              (written) =>
-                Effect.gen(function*() {
-                  const first = written[0]
-                  const last = written[written.length - 1]
-                  if (first === undefined || last === undefined) {
-                    return yield* Effect.die(new Error("a message of the person logged no page"))
-                  }
-                  const accepted = yield* store.addEvent({ type: "accepted", msg: first.i, msgLast: last.i })
-                  if (!idle) {
-                    return [accepted, null] as const
-                  }
-                  yield* store.setDraft(null)
-                  return [accepted, yield* begin(first.i)] as const
-                }),
+              { _tag: "accepted", turn: idle ? begin() : null },
               key ?? null,
-              (written, [accepted, begun]) =>
-                [
-                  [{ messages: written, accepted, repeat: false } satisfies Sent, begun?.turn ?? null] as const,
-                  [{ type: "accepted", n: accepted, messages: written }, ...(begun === null ? [] : [started(begun)])]
-                ] as const,
+              (committed) => {
+                const accepted = committed.events[0]!
+                const begun = committed.turn === null ? null : begunOf(committed)
+                return [
+                  [{ messages: committed.messages, accepted, repeat: false } satisfies Sent, begun?.turn ?? null] as const,
+                  [{ type: "accepted", n: accepted, messages: committed.messages }, ...(begun === null ? [] : [started(begun)])]
+                ] as const
+              },
               ([sent, turn]) => Effect.andThen(turn === null ? Effect.void : launch(turn), told(sent))
             )
             return sent
@@ -1051,22 +1056,13 @@ export class Turns extends Context.Service<Turns, {
 
         // A note from outside a turn: its pages, each with its `message`
         // event, then the caller's `write` with the first page, in one
-        // transaction, under the lock.
-        const note = (text: string, write?: (first: Message) => Effect.Effect<void, StoreError>): Effect.Effect<Message, StoreError> =>
+        // transaction, under the lock. A text always logs one page at least.
+        const note = (text: string, write?: NoteWrite): Effect.Effect<Message, StoreError> =>
           lock.withPermits(1)(recordPush(
             [{ kind: "note", text }],
-            (written) =>
-              Effect.gen(function*() {
-                const first = written[0]
-                if (first === undefined) {
-                  return yield* Effect.die(new Error("a note logged no page"))
-                }
-                const numbers = yield* Effect.forEach(written, (message) => store.addEvent({ type: "message", msg: message.i, msgLast: message.i }))
-                if (write !== undefined) yield* write(first)
-                return numbers
-              }),
+            { _tag: "logged", then: write === undefined ? [] : [write] },
             null,
-            (written, numbers) => [written[0]!, written.map((message, k): TurnEvent => ({ type: "message", n: numbers[k]!, message }))] as const
+            (committed) => [committed.messages[0]!, messageEvents(committed)] as const
           ))
 
         const stop = (why = "Stopped.") =>
@@ -1119,7 +1115,7 @@ export class Turns extends Context.Service<Turns, {
           }
           for (const call of open.filter((row) => row.parent === null)) {
             const text = (yield* limit.show(call.id, cutText(CUT, yield* functionsOf(turn.id, call.id)))).text
-            yield* ended(turn.id, call.id, call.input, text, store.endCall(call.id, { status: "cut", output: text }))
+            yield* ended(turn.id, call.id, call.input, text, { status: "cut", output: text })
           }
         }
         const [cut] = yield* store.runningTurns(null)

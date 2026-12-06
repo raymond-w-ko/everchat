@@ -26,8 +26,8 @@ import {
   WAKE_FAILURES,
   type Wake
 } from "@everchat/core/store"
-import { type Harness, options, PICK } from "./harness.ts"
-import { CEILING_WHY, H, launches, owners, T0 } from "./store1.ts"
+import { change, type Harness, options, PICK } from "./harness.ts"
+import { CEILING_WHY, fire, H, launches, owners, T0 } from "./store1.ts"
 
 // The harness of the store under test: `storeCases2` sets it, before it
 // registers a case.
@@ -349,12 +349,8 @@ export const compareSeed = (seed: number) => {
           if (got.value !== want) return `pendWake gave ${got.value}, the model ${want}`
           if (want) seen.add("a newer slot between the read and the fire")
         }
-        steps.push(`chat ${c + 1}: the offer: startTurn, fireWake(${given.id}) at ${now - T0}`)
-        const got = yield* step(store.transaction(Effect.gen(function*() {
-          const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
-          yield* store.fireWake(given.id, turn.id, handed)
-          return turn.id
-        })))
+        steps.push(`chat ${c + 1}: the offer: its page, startTurn, fireWake(${given.id}) at ${now - T0}`)
+        const got = yield* step(fire(store, given.id, handed))
         if (!got.ok) return `a StoreError: ${got.error}`
         chat.turns += 1
         if (got.value !== chat.turns) return `the offer's turn is ${got.value}, the model's ${chat.turns}`
@@ -509,24 +505,16 @@ const eventRows = (file: string) =>
 export const story = (store: typeof Store.Service, rounds: number) =>
   Effect.gen(function*() {
     for (let r = 1; r <= rounds; r++) {
-      const turn = yield* store.transaction(Effect.gen(function*() {
-        const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: yield* store.count })
-        yield* store.addEvent({ type: "start", turn: turn.id })
-        return turn.id
+      const turn = (yield* store.beginTurn({ head: "{}" }, yield* store.count)).turn.id
+      yield* store.commit(change({
+        messages: [{ kind: "user", text: `one ${r}`, turn }, { kind: "user", text: `two ${r}`, turn }],
+        event: { _tag: "accepted", turn: null }
       }))
-      yield* store.transaction(Effect.gen(function*() {
-        const said = yield* store.append([{ kind: "user", text: `one ${r}`, turn }, { kind: "user", text: `two ${r}`, turn }])
-        yield* store.addEvent({ type: "accepted", msg: said[0]!.i, msgLast: said[1]!.i })
+      yield* store.startProgram({ turn, vendorId: `v${r}`, fn: "run", input: `program ${r}` })
+      yield* store.commit(change({ messages: [{ kind: "asst", text: `reply ${r}`, turn }], event: { _tag: "logged", then: [] } }))
+      yield* store.commit(change({
+        event: { _tag: "logged", then: [{ _tag: "endTurn", turn, status: r % 2 === 0 ? "failed" : "done", why: r % 2 === 0 ? `why ${r}` : null }] }
       }))
-      yield* store.transaction(Effect.gen(function*() {
-        const call = yield* store.startCall({ turn, vendorId: `v${r}`, fn: "run", input: `program ${r}` })
-        yield* store.addEvent({ type: "call", turn, call })
-      }))
-      yield* store.transaction(Effect.gen(function*() {
-        const [reply] = yield* store.append([{ kind: "asst", text: `reply ${r}`, turn }])
-        yield* store.addEvent({ type: "message", msg: reply!.i, msgLast: reply!.i })
-      }))
-      yield* store.transaction(Effect.andThen(store.endTurn(turn, r % 2 === 0 ? "failed" : "done", r % 2 === 0 ? `why ${r}` : null), store.addEvent({ type: "end", turn })))
     }
   })
 
@@ -534,10 +522,14 @@ export const story = (store: typeof Store.Service, rounds: number) =>
 // on the first, and its `accepted` event, in one transaction. Its
 // `accepted` number.
 export const keyedSay = (store: typeof Store.Service, texts: ReadonlyArray<string>, key: string | null) =>
-  store.transaction(Effect.gen(function*() {
-    const said = yield* store.append(texts.map((text, k) => ({ kind: "user" as const, text, more: k < texts.length - 1 })), key)
-    return yield* store.addEvent({ type: "accepted", msg: said[0]!.i, msgLast: said[said.length - 1]!.i })
-  }))
+  Effect.map(
+    store.commit(change({
+      messages: texts.map((text, k) => ({ kind: "user" as const, text, more: k < texts.length - 1 })),
+      key,
+      event: { _tag: "accepted", turn: null }
+    })),
+    (committed) => committed.events[0]!
+  )
 
 // The counts of the chat's messages and events, and its seq.
 const counts = async (file: string) =>
@@ -743,7 +735,7 @@ export const storeCases2 = (harness: Harness) => {
       yield* Effect.sleep("5 millis")
       const numbers = [
         yield* store.addEvent({ type: "start", turn: turn.id }),
-        yield* store.transaction(store.addEvent({ type: "end", turn: turn.id })),
+        yield* store.addEvent({ type: "end", turn: turn.id }),
         yield* store.addEvent({ type: "start", turn: turn.id })
       ]
       return { before, numbers, after: (yield* store.chat).updated }
@@ -811,7 +803,7 @@ export const storeCases2 = (harness: Harness) => {
     expect(await h.rows(file, "select seq from everchat_chat")).toEqual([{ seq: 2 }])
   })
 
-  test("addEvent: a transaction that fails after addEvent leaves no row, and seq and updated as they were", async () => {
+  test("addEvent: a commit that fails after a turn's end and its event leaves no row, and seq, updated and the turn as they were", async () => {
     const file = h.newFile()
     const failed = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
@@ -819,14 +811,12 @@ export const storeCases2 = (harness: Harness) => {
       yield* store.addEvent({ type: "start", turn: turn.id })
       const before = yield* Effect.promise(() => h.rows(file, "select seq, updated from everchat_chat"))
       yield* Effect.sleep("5 millis")
-      const error = yield* Effect.flip(store.transaction(Effect.gen(function*() {
-        yield* store.addEvent({ type: "end", turn: turn.id })
-        yield* store.endTurn(turn.id, "done")
-        return yield* Effect.fail("no" as const)
-      })))
+      const error = (yield* Effect.flip(store.commit(change({
+        event: { _tag: "logged", then: [{ _tag: "endTurn", turn: turn.id, status: "done", why: null }, { _tag: "stopWake", wake: 1, why: "person", call: 1 }] }
+      })))).op
       return { error, before, after: yield* Effect.promise(() => h.rows(file, "select seq, updated from everchat_chat")), status: Option.map(yield* store.turn(turn.id), (t) => t.status) }
     }))
-    expect(failed.error).toBe("no")
+    expect(failed.error).toBe("stopWake")
     expect(failed.after).toEqual(failed.before)
     expect(failed.after).toEqual([{ seq: 1, updated: expect.any(Number) }])
     expect(failed.status).toEqual(Option.some("running"))

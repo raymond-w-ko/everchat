@@ -102,10 +102,8 @@ const fork = (channel: Channel, client: Client, read: (after: number, limit: num
 const withEvents = <A, E>(count: number, effect: (store: typeof Store.Service) => Effect.Effect<A, E>) =>
   Effect.gen(function*() {
     const store = yield* Store
-    yield* store.transaction(Effect.gen(function*() {
-      const turn = yield* store.startTurn({ pick: options().pick, head: "{}", firstMsg: 0 })
-      for (let k = 0; k < count; k++) yield* store.addEvent({ type: "start", turn: turn.id })
-    }))
+    const turn = yield* store.startTurn({ pick: options().pick, head: "{}", firstMsg: 0 })
+    for (let k = 0; k < count; k++) yield* store.addEvent({ type: "start", turn: turn.id })
     return yield* effect(store)
   }).pipe(Effect.provide(storeLayer(newFile(), options())))
 

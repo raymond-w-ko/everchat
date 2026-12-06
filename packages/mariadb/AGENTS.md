@@ -430,13 +430,12 @@ What the first version does not have:
 - No second run of a transaction after 1020, 1213 or 1205: the write fails
   with a `StoreError` whose cause holds the server's error, and wrote
   nothing. A lock's wait is the server's `innodb_lock_wait_timeout`. The
-  one exception is a pick's race (`pickOf`, `PickRaced`): the outermost
-  transaction of the write (a member of the store with no transaction of
-  the client open around it, the store's `transaction`, a launch,
-  `Chats.make`) runs again, each of its statements and each effect of its
-  body, at most three runs in all, with no wait between them: a run can
-  meet the race of another pick than the run before it (a body that
-  brings two new picks). A third run that fails so ends the write with
+  one exception is a pick's race (`pickOf`, `PickRaced`): the
+  transaction of the write (a member of the store, a launch,
+  `Chats.make`) runs again whole, each of its statements, at most three
+  runs in all, with no wait between them: a run can meet the race of
+  another pick than the run before it (a commit that brings two new
+  picks). A third run that fails so ends the write with
   the member's `StoreError` over `PickRaced`. Inside a transaction that is
   not the store's own, the write runs once and fails with its
   `StoreError` over `PickRaced`.

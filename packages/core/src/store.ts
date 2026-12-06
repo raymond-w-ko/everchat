@@ -11,10 +11,18 @@
 //   launch. When the store's scope closes, it ends that launch. If another
 //   process of this host still runs with the file, the store does not start
 //   (`LaunchLive`).
-// - One event, one transaction. Each operation that writes more than one row
-//   is one transaction. `transaction` joins several operations into one: use
-//   it for an event that needs more than one operation. Inside it, an error
-//   (of the store, or the caller's own) takes back every write.
+// - One event, one transaction. Each member that writes is one flat
+//   transaction (no savepoint), owned by the store: its statements run in
+//   order, on one connection, with no fork, no stream and no call out of
+//   the store. A caller never passes an effect into a transaction: an event
+//   that writes more than one member's rows names them as data (`commit`,
+//   `beginTurn`, `startProgram`, `takeIn`), and the store writes them all
+//   or none. An error that ends the transaction (a refused statement, a
+//   deadlock, a lost connection) fails the whole member, and no write of it
+//   stays; the store never catches such an error and goes on. An
+//   interrupted member rolls back, and leaves no transaction open. What the
+//   caller does outside the store (a publish, a message to another fiber)
+//   goes after the member returns.
 // - Text is well formed. SQLite writes a lone surrogate as U+FFFD, so the
 //   store makes each text well formed before the write, and gives back what
 //   it wrote. `size` is the length of that text in UTF-8 bytes.
@@ -582,6 +590,108 @@ export class NoChat extends Schema.TaggedError<NoChat>()("NoChat", {}) {
   }
 }
 
+// The writes of one event
+// -----------------------
+
+// A new turn, as the turn loop starts it: its head (JSON) and its ceiling
+// (`NewTurn`). Its pick is the launch's, else the chat's, read in the
+// transaction that writes the turn; its first message is given beside it
+// (`beginTurn`), or is the first page of the commit that starts it.
+export interface TurnStart {
+  readonly head: string
+  readonly steps?: number | null | undefined
+  readonly tokens?: number | null | undefined
+}
+
+// What a note from outside a turn writes on its own row (`Turns.note`),
+// after its pages and their events, in the note's transaction: the
+// approval told by the note's first page (`tellApproval`), a wake turn's
+// end counted (`settleWake`), a wake-up stopped (`stopWake`), or the chat's
+// switch of its wake-ups (`setWakeups`). Each does what the member of its
+// name does, as a step of that transaction; its answer is not given.
+export type NoteWrite =
+  | { readonly _tag: "tellApproval"; readonly approval: number }
+  | { readonly _tag: "settleWake"; readonly wake: number; readonly turn: number; readonly end: WakeEnd }
+  | { readonly _tag: "stopWake"; readonly wake: number; readonly why: WakeStop; readonly call?: number | null | undefined }
+  | { readonly _tag: "setWakeups"; readonly on: boolean }
+
+// What a source writes on its own row (turn.ts, `Offer`), in the offer's
+// transaction, after the turn's row: the approval told by the offer's
+// first page (`tellApproval`), or the wake-up's fire, which started that
+// turn (`fireWake`).
+export type OfferWrite =
+  | { readonly _tag: "tellApproval"; readonly approval: number }
+  | { readonly _tag: "fireWake"; readonly wake: number; readonly read: WakeRead }
+
+// A write of a logged event after its pages and their `message` events
+// (`Logged`): the end of a turn with its `end` event (`endTurn`), the end
+// of a program's call (`endCall`), a turn's item (`addTurnItem`), the
+// usage of a request (`addUsage`), or a note's own write (`NoteWrite`).
+export type Then =
+  | { readonly _tag: "endTurn"; readonly turn: number; readonly status: "done" | "stopped" | "failed"; readonly why: string | null }
+  | { readonly _tag: "endCall"; readonly call: number; readonly end: CallEnd }
+  | { readonly _tag: "addTurnItem"; readonly turn: number; readonly kind: "user" | "turn" | "back"; readonly body: string }
+  | { readonly _tag: "addUsage"; readonly usage: NewUsage }
+  | NoteWrite
+
+// The event that a change of the memory is part of (`Change.event`), and
+// what it writes after the change's pages:
+// - `logged`: each page with its own `message` event, then each of `then`,
+//   in its order (a turn's message, a program's end, a turn's end, a note).
+// - `accepted`: the person's message: one `accepted` event for all its
+//   pages; with `turn` (no turn runs), the draft cleared, the new turn
+//   (`TurnStart`) and its `start` event.
+// - `offered`: a source's message: each page with its `message` event, the
+//   new turn, whose first message is the first page, and its `start`, then
+//   the source's write (`OfferWrite`).
+export type Logged =
+  | { readonly _tag: "logged"; readonly then: ReadonlyArray<Then> }
+  | { readonly _tag: "accepted"; readonly turn: TurnStart | null }
+  | { readonly _tag: "offered"; readonly turn: TurnStart; readonly write: OfferWrite }
+
+// One change of the memory (memory.ts), and its event: written by `commit`
+// in one transaction, in this order: the pages (`append`, with `key` on the
+// first), the nodes (`putNodes`), the views (`putView`, each), the usage
+// (`addUsage`, each), then what the event writes (`Logged`). With no event,
+// only the memory's rows: a compaction's node and its usage, or the views.
+// `from`, when given: the id that the first page must take, as the memory
+// counts the log; a page of another id is a defect, and nothing is written.
+export interface Change {
+  readonly from?: number | undefined
+  readonly messages: ReadonlyArray<NewMessage>
+  readonly key: string | null
+  readonly nodes: ReadonlyArray<NewNode>
+  readonly views: ReadonlyArray<View>
+  readonly usage: ReadonlyArray<NewUsage>
+  readonly event: Logged | null
+}
+
+// What a `commit` wrote: the pages as written, the numbers of the events
+// that it wrote, in their order (`logged`: each page's `message`, then a
+// turn's `end`; `accepted`: the `accepted`, then the turn's `start`;
+// `offered`: each page's `message`, then the turn's `start`), and the turn
+// that it started, if any.
+export interface Committed {
+  readonly messages: Array<Message>
+  readonly events: Array<number>
+  readonly turn: Turn | null
+}
+
+// A turn as `beginTurn` started it, with the number of its `start` event.
+export interface Begun {
+  readonly turn: Turn
+  readonly n: number
+}
+
+// A program of the model, as `startProgram` writes its call: its turn, the
+// vendor's id of the call, the tool's name, and the program.
+export interface NewProgram {
+  readonly turn: number
+  readonly vendorId: string
+  readonly fn: string
+  readonly input: string
+}
+
 // The services
 // ------------
 
@@ -713,13 +823,27 @@ export class Store extends Context.Service<Store, Reading & {
   // This launch.
   readonly launch: Launch
 
-  // Runs `effect` as one transaction. If it fails, nothing that it wrote
-  // stays. A store may run `effect` more than once, each run in its own
-  // transaction, and all but the last rolled back whole: so `effect` holds
-  // the store's calls and pure values only, and what the caller does
-  // outside the store (a publish, a message to another fiber, a change of
-  // its own state) goes after the transaction.
-  transaction<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | StoreError, R>
+  // The writes of one event (the head comment, "One event, one
+  // transaction"). Each is one transaction: when a step fails, nothing of
+  // it stays.
+  //
+  // `commit`: a change of the memory and its event (`Change`, `Logged`).
+  // The steps are those of the members of their names, with their checks:
+  // a key of another form, a second key, a ceiling out of its bounds, an
+  // approval that `tellApproval` refuses, a fire that `fireWake` refuses,
+  // each fails the whole commit. A `then` or an offer's write that needs
+  // the first page, with no page, is a defect.
+  commit(change: Change): Effect.Effect<Committed, StoreError>
+  // `beginTurn`: a new turn (`TurnStart`), whose first message is
+  // `firstMsg`, and its `start` event.
+  beginTurn(start: TurnStart, firstMsg: number): Effect.Effect<Begun, StoreError>
+  // `startProgram`: a program's call, as it starts (`running`, no parent),
+  // and its `call` event; it gives the call's id and the event's number.
+  startProgram(program: NewProgram): Effect.Effect<{ readonly id: number; readonly n: number }, StoreError>
+  // `takeIn`: the turn takes in the messages up to message `last`: its item
+  // of the kind `user` (`body`), and the chat's `taken` set to `last`; it
+  // gives the item's number.
+  takeIn(turn: number, body: string, last: number): Effect.Effect<number, StoreError>
 
   setPick(pick: Pick): Effect.Effect<void, StoreError>
   setGoal(goal: string | null): Effect.Effect<void, StoreError>
@@ -827,8 +951,9 @@ export class Store extends Context.Service<Store, Reading & {
   pendWake(id: number, pend: WakePend): Effect.Effect<boolean, StoreError>
 
   // The fire of the wake-up `id`, which started the turn `turn`, of the
-  // slot that a source read (`read`, from `pendingWake`): an offer's
-  // `write`, in its transaction, after the turn's row. `slot` becomes
+  // slot that a source read (`read`, from `pendingWake`), in one
+  // transaction; an offer's write `fireWake` is the same step, in the
+  // offer's `commit`, after the turn's row. `slot` becomes
   // `read.pending`, `fired` grows by 1, `lastTurn` is `turn`, and the
   // row's end is not counted yet (`settled` false). When `pending` is
   // still `read.pending`, the fire goes (`pending` null, `missed` 0); when
@@ -843,8 +968,8 @@ export class Store extends Context.Service<Store, Reading & {
   fireWake(id: number, turn: number, read: WakeRead): Effect.Effect<void, StoreError>
 
   // The count of the end of the turn `turn`, the last fire of the wake-up
-  // `id` (`WakeEnd`), in one transaction (inside a note's, as its
-  // `write`). It changes only a row whose `lastTurn` is `turn` and whose
+  // `id` (`WakeEnd`), in one transaction (a note's write `settleWake` is
+  // the same step, in the note's `commit`). It changes only a row whose `lastTurn` is `turn` and whose
   // end is not counted, else nothing (a late or a second settle): `failed`
   // as `end` says, and `settled` true. When `failed` reaches
   // `WAKE_FAILURES`, the same statement stops an active row, why `failed`,
@@ -854,7 +979,8 @@ export class Store extends Context.Service<Store, Reading & {
   settleWake(id: number, turn: number, end: WakeEnd): Effect.Effect<Settled, StoreError>
 
   // The stop of the active wake-up `id` (`WakeStop`), in one transaction
-  // (inside a note's, as its `write`): `stopped` the clock's time, `why`,
+  // (a note's write `stopWake` is the same step, in the note's `commit`):
+  // `stopped` the clock's time, `why`,
   // `stopCall` the call of `unwake` (none for the person), and nothing
   // left to fire (`due`, `pending` null, `missed` 0). It gives whether it
   // stopped the row: a row that is not active, or not there, changes
@@ -862,9 +988,11 @@ export class Store extends Context.Service<Store, Reading & {
   stopWake(id: number, why: WakeStop, call?: number | null): Effect.Effect<boolean, StoreError>
 
   // An event's row, with the chat's next event number (its `seq` plus 1),
-  // which it gives back; `seq` becomes that number. An event's row belongs
-  // in the transaction of what it reports: call it inside `transaction`,
-  // with that write. Alone, it is a transaction of its own.
+  // which it gives back; `seq` becomes that number, in one transaction. An
+  // event's row belongs in the transaction of what it reports: `commit`,
+  // `beginTurn` and `startProgram` write theirs. Alone, it is for an event
+  // whose rows are written already: the `start` of a cut turn that goes on
+  // at a restart.
   addEvent(event: NewEvent): Effect.Effect<number, StoreError>
 
   // `addDiagnostics` writes them in one transaction, in the order given.

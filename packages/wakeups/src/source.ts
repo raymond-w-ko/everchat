@@ -76,7 +76,7 @@ export const next = (store: Store["Service"]): Effect.Effect<Offer | null, Store
       kind: "wake",
       text: fireText(wake, read, now),
       ceiling: WAKE_CEILING,
-      write: (_first, turn) => store.fireWake(wake.id, turn.id, read)
+      write: { _tag: "fireWake", wake: wake.id, read }
     } satisfies Offer
   })
 

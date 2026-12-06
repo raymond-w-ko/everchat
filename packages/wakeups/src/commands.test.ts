@@ -9,6 +9,7 @@
 
 import { expect, test } from "bun:test"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { Statement } from "effect/sql"
 import { TestClock } from "effect/testing"
 import * as path from "node:path"
 import { compactor, fakeWire, newFile, options, reply, rows, wireError } from "@everchat/local/testing"
@@ -22,7 +23,7 @@ import { head } from "@everchat/core/head"
 import { Memory } from "@everchat/core/memory"
 import type { Reply, Request } from "@everchat/core/request"
 import { Sandbox } from "@everchat/core/sandbox"
-import { type NewWake, Store, StoreError, type Wake } from "@everchat/core/store"
+import { type Change, type NewWake, Store, StoreError, type Wake } from "@everchat/core/store"
 import { Turns } from "@everchat/core/turn"
 import { OFF_TEXT, ON_TEXT, type Row, stopText, Wakeups } from "./commands.ts"
 import { stoppedText } from "./firer.ts"
@@ -57,7 +58,8 @@ interface Asked {
 
 const asked = (): Asked => ({ notes: [], readies: 0, writes: [] })
 
-// The service's turn loop: the real one, with each note and `ready` kept.
+// The service's turn loop: the real one, with each note, each note's write
+// (in `a.writes`) and `ready` kept.
 const turnsOf = (a: Asked): Layer.Layer<Turns, never, Turns> =>
   Layer.effect(
     Turns,
@@ -65,18 +67,19 @@ const turnsOf = (a: Asked): Layer.Layer<Turns, never, Turns> =>
       const real = yield* Turns
       return Turns.of({
         ...real,
-        note: (text, write) => Effect.andThen(Effect.sync(() => a.notes.push(text)), real.note(text, write)),
+        note: (text, write) =>
+          Effect.andThen(
+            Effect.sync(() => {
+              a.notes.push(text)
+              if (write?._tag === "stopWake") a.writes.push(`stopWake ${write.wake} ${write.why}`)
+              if (write?._tag === "setWakeups") a.writes.push(`setWakeups ${write.on}`)
+            }),
+            real.note(text, write)
+          ),
         ready: Effect.andThen(Effect.sync(() => a.readies++), real.ready)
       })
     })
   )
-
-// The service's store: the one that every part reads, with its writes kept.
-const storeOf = (a: Asked): Layer.Layer<Store, never, Store> =>
-  over((real) => ({
-    stopWake: (id, why, call) => Effect.andThen(Effect.sync(() => a.writes.push(`stopWake ${id} ${why}`)), real.stopWake(id, why, call)),
-    setWakeups: (on) => Effect.andThen(Effect.sync(() => a.writes.push(`setWakeups ${on}`)), real.setWakeups(on))
-  }))
 
 type Run = (program: string) => Effect.Effect<{ output: string; failed: boolean }>
 
@@ -103,7 +106,7 @@ const withService = <A, E>(
     Layer.provideMerge(memory),
     Layer.provide(Layer.mergeAll(asking, sandbox, limit))
   )
-  const service = Wakeups.layer.pipe(Layer.provide(Layer.merge(turnsOf(a), storeOf(a))), Layer.provideMerge(turns))
+  const service = Wakeups.layer.pipe(Layer.provide(turnsOf(a)), Layer.provideMerge(turns))
   return Effect.runPromise(
     Effect.andThen(TestClock.setTime(T0), effect.pipe(Effect.provide(service))).pipe(
       Effect.provide(TestClock.layer()),
@@ -137,6 +140,9 @@ const failure = (exit: Exit.Exit<unknown, unknown>) => {
   const error = Cause.squash(exit.cause)
   return error instanceof StoreError ? `StoreError ${error.op}` : String(error)
 }
+
+// The tags of the writes of a note's commit.
+const writes = (change: Change): Array<string> => change.event?._tag === "logged" ? change.event.then.map((then) => then._tag) : []
 
 // A gate: `reached` is done when the held member is called, which then
 // waits for `open`. `after`: the member runs first, and its result waits.
@@ -176,12 +182,20 @@ test("a stop: the exact note, the row stopped by the person with nothing left to
   expect(a).toEqual({ notes: ["Wake-up 1 stopped by the person."], readies: 0, writes: ["stopWake 1 person"] })
 })
 
-test("a stop is one transaction: a fault in the note's transaction after the stop's statement leaves no note and the row active, its fire still waiting", async () => {
+// A store whose commits run a broken statement in place of each statement
+// that starts with `head`; the other statements are as they are.
+const breaking = (head: string) =>
+  over((real) => ({
+    commit: (change) =>
+      Effect.provideService(real.commit(change), Statement.CurrentTransformer, (statement, make) =>
+        Effect.sync(() => (statement.compile()[0].trimStart().startsWith(head) ? make.unsafe("insert into the_disk_is_gone values (1)") : statement)))
+  }))
+
+test("a stop is one transaction: a fault in the note's transaction at the stop's statement, after the note's page and its event, leaves no note and the row active, its fire still waiting", async () => {
   const file = newFile()
   const a = asked()
-  const fault = new StoreError({ op: "stopWake", cause: new Error("a fault after the stop's statement") })
-  // The stop's statement runs, then its write fails, inside the note.
-  const store = over((real) => ({ stopWake: (id, why, call) => Effect.andThen(real.stopWake(id, why, call), Effect.fail(fault)) }))
+  // The note's page and its event are written, then the stop's update fails.
+  const store = breaking("update everchat_wake")
   const got = await withService(file, a, Effect.gen(function*() {
     const store = yield* Store
     const wakeups = yield* Wakeups
@@ -242,12 +256,11 @@ test("off and on: the exact notes; while off the source gives nothing; after on,
   expect(a.writes).toEqual(["setWakeups false", "setWakeups true"])
 })
 
-test("off and on are one transaction each: a fault in the note's transaction after the switch's statement leaves no note and the switch as it was", async () => {
+test("off and on are one transaction each: a fault in the note's transaction at the switch's statement, after the note's page and its event, leaves no note and the switch as it was", async () => {
   for (const on of [false, true]) {
     const file = newFile()
     const a = asked()
-    const fault = new StoreError({ op: "setWakeups", cause: new Error("a fault after the switch's statement") })
-    const store = over((real) => ({ setWakeups: (value) => (value === on ? Effect.andThen(real.setWakeups(value), Effect.fail(fault)) : real.setWakeups(value)) }))
+    const store = breaking("update everchat_chat set wakeups")
     const got = await withService(file, a, Effect.gen(function*() {
       const store = yield* Store
       const wakeups = yield* Wakeups
@@ -359,7 +372,7 @@ test("the lock, the stop first: the note's write held inside the loop's lock, th
     yield* Fiber.join(offer)
     yield* turns.idle
     return { waiting, stopped }
-  }), { store: over((real) => ({ stopWake: (id, why, call) => held(write, real.stopWake(id, why, call)) })) })
+  }), { store: over((real) => ({ commit: (change) => (writes(change).includes("stopWake") ? held(write, real.commit(change)) : real.commit(change)) })) })
   expect(got).toEqual({ waiting: { offer: true, stop: true, log: [] }, stopped: "stopped" })
   expect(messages(file)).toEqual(["0 note -"])
   expect(turnRows(file)).toEqual([])
@@ -394,7 +407,7 @@ test("a row changed since the read: the firer's stop at two failures commits bet
     read.hold = true
     const stop = yield* Effect.forkChild(wakeups.stop(1), { startImmediately: true })
     yield* Deferred.await(read.reached)
-    yield* turns.note(stoppedText(1), () => Effect.asVoid(store.settleWake(1, 2, "failed")))
+    yield* turns.note(stoppedText(1), { _tag: "settleWake", wake: 1, turn: 2, end: "failed" })
     yield* Deferred.succeed(read.open, undefined)
     return { before, stopped: yield* Fiber.join(stop) }
   }), { wire, store: over((real) => ({ wakes: (filter) => held(read, real.wakes(filter)) })) })

@@ -16,6 +16,7 @@
 
 import { expect, test } from "bun:test"
 import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Latch, Layer, Logger, PubSub, Queue, Result } from "effect"
+import { Statement } from "effect/sql"
 import { TestClock } from "effect/testing"
 import * as path from "node:path"
 import { compactor, fakeWire, newFile, options, reply, rows, wireError } from "@everchat/local/testing"
@@ -29,7 +30,7 @@ import { head } from "@everchat/core/head"
 import { Memory } from "@everchat/core/memory"
 import type { Reply, Request } from "@everchat/core/request"
 import { Sandbox } from "@everchat/core/sandbox"
-import { type NewDiagnostic, type NewWake, Store, StoreError, WAKE_FAILURES, type WakeEnd, type WakePend } from "@everchat/core/store"
+import { type Change, type NewDiagnostic, type NewWake, type NoteWrite, type OfferWrite, Store, StoreError, WAKE_FAILURES, type WakeEnd, type WakePend } from "@everchat/core/store"
 import { CEILING, Source, type TurnEvent, Turns } from "@everchat/core/turn"
 import { endOf, firer, SLEEP, stoppedText } from "./firer.ts"
 import { DAY, HOUR, source, WAKE_CEILING } from "./source.ts"
@@ -100,21 +101,39 @@ const over = (change: (real: Store["Service"]) => Partial<Store["Service"]>): La
     })
   )
 
+// The settle or the fire that a commit writes, if any: a note's write
+// (`settleWake`), or an offer's (`fireWake`).
+const writeOf = (change: Change): NoteWrite | OfferWrite | null => {
+  const event = change.event
+  if (event?._tag === "offered") return event.write
+  if (event?._tag !== "logged") return null
+  return event.then.find((then): then is NoteWrite => then._tag === "settleWake") ?? null
+}
+
 // The store that every part reads, with the firer's members watched: the
 // fiber of each settle's read, the `pendWake` calls, and the settles and
-// the fires as they are written.
+// the fires as they are written (alone, or as the write of a note or of an
+// offer).
 const watched = (w: Watch) =>
-  over((real) => ({
-    unsettledWakes: () => Effect.andThen(keep(w), real.unsettledWakes()),
-    pendWake: (id, pend) => Effect.andThen(Effect.sync(() => w.pends.push([id, pend])), real.pendWake(id, pend)),
-    settleWake: (id, turn, end) =>
-      Effect.tap(real.settleWake(id, turn, end), () =>
-        Effect.map(real.wakes(), (all) => {
-          w.settles.push([id, turn, end, all.find((one) => one.id === id)!.failed])
-          w.order.push(`settle ${id}`)
-        })),
-    fireWake: (id, turn, read) => Effect.tap(real.fireWake(id, turn, read), () => Effect.sync(() => w.order.push(`fire ${id}`)))
-  }))
+  over((real) => {
+    const settled = (id: number, turn: number, end: WakeEnd) =>
+      Effect.map(real.wakes(), (all) => {
+        w.settles.push([id, turn, end, all.find((one) => one.id === id)!.failed])
+        w.order.push(`settle ${id}`)
+      })
+    return {
+      unsettledWakes: () => Effect.andThen(keep(w), real.unsettledWakes()),
+      pendWake: (id, pend) => Effect.andThen(Effect.sync(() => w.pends.push([id, pend])), real.pendWake(id, pend)),
+      settleWake: (id, turn, end) => Effect.tap(real.settleWake(id, turn, end), () => settled(id, turn, end)),
+      commit: (change) =>
+        Effect.tap(real.commit(change), () => {
+          const write = writeOf(change)
+          if (write?._tag === "settleWake") return settled(write.wake, write.turn, write.end)
+          if (write?._tag === "fireWake") return Effect.sync(() => w.order.push(`fire ${write.wake}`))
+          return Effect.void
+        })
+    }
+  })
 
 // The firer's clock: the `TestClock`, with each sleep told before it starts.
 const clockOf = (w: Watch): Layer.Layer<never> =>
@@ -993,18 +1012,30 @@ test("the settle before a fire (M4), at a start: the approvals' ready before the
 // The note at two failures (M5)
 // -----------------------------
 
+// A store whose commit of a note with a settle (a commit with
+// `settleWake`) runs a broken statement in place of the first that starts
+// with `head`; the other statements, and the other writes, are as they are.
+const brokenNote = (head: string) =>
+  over((real) => ({
+    commit: (change) => {
+      if (writeOf(change)?._tag !== "settleWake") return real.commit(change)
+      let broken = false
+      return Effect.provideService(real.commit(change), Statement.CurrentTransformer, (statement, make) =>
+        Effect.sync(() => {
+          if (broken || !statement.compile()[0].trimStart().startsWith(head)) return statement
+          broken = true
+          return make.unsafe("insert into the_disk_is_gone values (1)")
+        }))
+    }
+  }))
+
 // The faults of the note's one transaction: in its `write` (the row's
 // stop, `settleWake`), and in its own page's `message` event, before its
 // `write` runs. A stop written in a transaction of its own would survive the
 // second and leave the row stopped with no note, for ever.
 const noteFaults: ReadonlyArray<readonly [string, Layer.Layer<Store, never, Store>]> = [
-  ["in its write, settleWake", over(() => ({ settleWake: () => Effect.fail(new StoreError({ op: "settleWake", cause: new Error("the disk is gone") })) }))],
-  [
-    "in its own page's message event, before its write",
-    over((real) => ({
-      addEvent: (event) => (event.type === "message" ? Effect.fail(new StoreError({ op: "addEvent", cause: new Error("the disk is gone") })) : real.addEvent(event))
-    }))
-  ]
+  ["in its write, settleWake", brokenNote("update everchat_wake")],
+  ["in its own page's message event, before its write", brokenNote("insert into everchat_event")]
 ]
 
 for (const [where, faulty] of noteFaults) {
@@ -1023,14 +1054,13 @@ for (const [where, faulty] of noteFaults) {
     expect(messages(file)).toEqual(before)
     expect(wakeRow(file, 1)).toEqual({ due: T0 + 3 * HOUR, slot: T0 + HOUR, pending: T0 + 2 * HOUR, missed: 0, fired: 2, last_turn: 2, settled: 0, failed: 1, stopped: 0, why: null })
     // The row and the log above are the claim: no settle committed, and the
-    // stop went with the note. `w.settles` records a settle when
-    // `settleWake` returns (not when its transaction commits): here none
-    // returned, as the fault came in it or before it ran.
+    // stop went with the note. `w.settles` records a settle when its commit
+    // returns: here none returned.
     expect(w.settles).toEqual([])
     const lines = diagnostics(w)
     expect(lines.length).toBe(1)
     expect(lines[0]!.split("\n")[0]).toBe("error a round of the wake-ups failed: the next round tries again")
-    expect(lines[0]).toContain("the disk is gone")
+    expect(lines[0]).toContain("the_disk_is_gone")
     // The next launch: the one note, then a round with nothing to settle.
     const v = watch()
     const rounds = await launch(file, v, Effect.gen(function*() {
@@ -1059,7 +1089,7 @@ test("a row that the person stopped between its fire and its turn's second faile
     const turns = yield* Turns
     yield* rested(w)
     yield* Deferred.await(sandbox.started)
-    yield* turns.note("Wake-up 1 stopped by the person.", () => Effect.asVoid(store.stopWake(1, "person")))
+    yield* turns.note("Wake-up 1 stopped by the person.", { _tag: "stopWake", wake: 1, why: "person" })
     yield* Deferred.succeed(sandbox.open, undefined)
     yield* turns.idle
     yield* after(w, w.last)
@@ -1128,7 +1158,7 @@ for (const listen of [true, false]) {
       const turns = yield* Turns
       yield* rested(w)
       yield* Deferred.await(sandbox.started)
-      yield* turns.note("The person turned the wake-ups off.", () => Effect.asVoid(store.setWakeups(false)))
+      yield* turns.note("The person turned the wake-ups off.", { _tag: "setWakeups", on: false })
       yield* Deferred.succeed(sandbox.open, undefined)
       yield* turns.idle
       const slept = listen ? yield* woke(w) : yield* after(w, w.last)
@@ -1169,7 +1199,7 @@ test("the settle while off (M13), a restart before the settle: the first round, 
     yield* store.pendWake(2, { pending: T0 + HOUR, missed: 1, due: T0 + 2 * HOUR })
     yield* turns.ready
     yield* turns.idle
-    yield* turns.note("The person turned the wake-ups off.", () => Effect.asVoid(store.setWakeups(false)))
+    yield* turns.note("The person turned the wake-ups off.", { _tag: "setWakeups", on: false })
   }), { at: T0 + 10 * M, firer: false, wire: script("fail", "fail", "fail") })
   expect([wakeRow(file, 1), wakeRow(file, 2)]).toMatchObject([{ last_turn: 2, settled: 0, failed: 1 }, { last_turn: 3, settled: 0, failed: 0 }])
   const w = watch()
@@ -1182,7 +1212,7 @@ test("the settle while off (M13), a restart before the settle: the first round, 
     yield* walk(w, 4 * HOUR + 20 * M)
     const off = { pends: [...w.pends], wakes: texts(file, "wake").length }
     // On, as the command: its note, then ready; the next round pends.
-    yield* turns.note("The person turned the wake-ups on.", () => Effect.asVoid(store.setWakeups(true)))
+    yield* turns.note("The person turned the wake-ups on.", { _tag: "setWakeups", on: true })
     yield* turns.ready
     yield* after(w, w.last)
     yield* turns.idle

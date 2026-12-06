@@ -4,7 +4,7 @@
 
 import * as assert from "node:assert/strict"
 import { test } from "node:test"
-import { Deferred, Effect, Exit, Fiber, Layer, PubSub } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, PubSub } from "effect"
 import { pending, waits, WAITS_INPUT } from "./functions.ts"
 import { TestClock } from "effect/testing"
 import * as path from "node:path"
@@ -380,7 +380,7 @@ test("a listener gets the events in the order of their numbers: a message of the
       return Memory.of({
         ...real,
         pushWith: (said, also, key, then) =>
-          real.pushWith(said, also, key, (written, more) =>
+          real.pushWith(said, also, key, (committed) =>
             Effect.gen(function*() {
               const say = window.say
               if (say !== null && said[0]?.kind === "asst") {
@@ -389,7 +389,7 @@ test("a listener gets the events in the order of their numbers: a message of the
                 const fiber = yield* Effect.forkDetach(say)
                 yield* Effect.race(Fiber.await(fiber), Effect.sleep("100 millis"))
               }
-              if (then !== undefined) yield* then(written, more)
+              if (then !== undefined) yield* then(committed)
             }))
       })
     })
@@ -740,11 +740,11 @@ test("a message that is interrupted while its log writes is logged, its `start` 
       Memory.of({
         ...real,
         pushWith: (said, also, key, then) =>
-          said[0]?.kind !== "user" ? real.pushWith(said, also, key, then) : real.pushWith(said, also, key, (written, more) =>
+          said[0]?.kind !== "user" ? real.pushWith(said, also, key, then) : real.pushWith(said, also, key, (committed) =>
             Effect.gen(function*() {
               yield* Deferred.succeed(inside, undefined)
               yield* Effect.sleep("50 millis")
-              if (then !== undefined) yield* then(written, more)
+              if (then !== undefined) yield* then(committed)
             }))
       }))
   )
@@ -767,13 +767,15 @@ test("a message that is interrupted while its log writes is logged, its `start` 
 // for it, and that wait can be interrupted.
 
 // Holds the memory's lock until `gate`: a note's write whose `then` waits
-// (`then` runs under the lock). It returns once the lock is held.
+// (`then` runs under the lock). It returns once the lock is held. The note
+// is written with its `message` event, through the memory alone: the turn
+// loop does not publish that event.
 const hold = (gate: Deferred.Deferred<void>) =>
   Effect.gen(function*() {
     const memory = yield* Memory
     const held = Deferred.makeUnsafe<void>()
     const fiber = yield* Effect.forkDetach(
-      memory.pushWith([{ kind: "note", text: "held" }], () => Effect.void, null, () => Effect.andThen(Deferred.succeed(held, undefined), Deferred.await(gate)))
+      memory.pushWith([{ kind: "note", text: "held" }], { _tag: "logged", then: [] }, null, () => Effect.andThen(Deferred.succeed(held, undefined), Deferred.await(gate)))
     )
     yield* Deferred.await(held)
     return fiber
@@ -806,18 +808,19 @@ test("a message cut while it waits for the memory's lock logs nothing and takes 
   }).pipe(Effect.ensuring(Deferred.succeed(gate, undefined)))))
   assert.equal(got.waits, true)
   assert.ok(got.exit !== undefined && Exit.hasInterrupts(got.exit))
-  // The held note alone: no message of the say, no event, no turn.
-  assert.deepStrictEqual(got.after, [{ msgs: 1, events: 0, turns: 0 }])
+  // The held note alone, with its event: no message of the say, no event
+  // of it, no turn.
+  assert.deepStrictEqual(got.after, [{ msgs: 1, events: 1, turns: 0 }])
   assert.equal(got.heard, 0)
   assert.equal(got.sent.repeat, false)
-  assert.equal(got.sent.accepted, 1)
+  assert.equal(got.sent.accepted, 2)
   assert.deepStrictEqual(rows(file, "select i, text, sender_key from everchat_msg where i < 2 order by i"), [
     { i: 0, text: "held", sender_key: null },
     { i: 1, text: "hello", sender_key: "key-1" }
   ])
   assert.deepStrictEqual(rows(file, "select count(*) as n from everchat_msg where text = 'hello'"), [{ n: 1 }])
-  assert.deepStrictEqual(events(file).map((row) => [row.n, row.type]), [[1, "accepted"], [2, "start"], [3, "message"], [4, "end"]])
-  assert.deepStrictEqual(events(file), reported(got.later))
+  assert.deepStrictEqual(events(file).map((row) => [row.n, row.type]), [[1, "message"], [2, "accepted"], [3, "start"], [4, "message"], [5, "end"]])
+  assert.deepStrictEqual(events(file).slice(1), reported(got.later))
   counted(file)
 })
 
@@ -863,7 +866,7 @@ test("a turn cut while a log of it waits for the memory's lock leaves no row of 
   assert.equal(stuck, false)
   // No row of the step's log: no message, no event, no usage; the turn runs.
   assert.deepStrictEqual(messages(file).map((m) => [m.kind, m.text]), [["user", "hello"], ["note", "held"]])
-  assert.deepStrictEqual(events(file).map((row) => [row.n, row.type]), [[1, "accepted"], [2, "start"]])
+  assert.deepStrictEqual(events(file).map((row) => [row.n, row.type]), [[1, "accepted"], [2, "start"], [3, "message"]])
   assert.deepStrictEqual(rows(file, "select count(*) as n from everchat_usage"), [{ n: 0 }])
   assert.deepStrictEqual(turns(file), [{ id: 1, status: "running", why: null, first_msg: 0 }])
   assert.deepStrictEqual(items(file), ["user"])
@@ -872,7 +875,7 @@ test("a turn cut while a log of it waits for the memory's lock leaves no row of 
   await withTurns(file, again, noPrograms, Turns.use((turnsService) => turnsService.idle))
   assert.equal(again.sent.length, 1)
   assert.deepStrictEqual(messages(file).map((m) => [m.kind, m.text]), [["user", "hello"], ["note", "held"], ["asst", "Hi again."]])
-  assert.deepStrictEqual(events(file).map((row) => [row.n, row.type]), [[1, "accepted"], [2, "start"], [3, "start"], [4, "message"], [5, "end"]])
+  assert.deepStrictEqual(events(file).map((row) => [row.n, row.type]), [[1, "accepted"], [2, "start"], [3, "message"], [4, "start"], [5, "message"], [6, "end"]])
   counted(file)
   assert.deepStrictEqual(turns(file), [{ id: 1, status: "done", why: null, first_msg: 0 }])
 })
@@ -890,11 +893,11 @@ test("`told` gets the `Sent` of a say interrupted while its log writes, though i
       Memory.of({
         ...real,
         pushWith: (said, also, key, then) =>
-          said[0]?.kind !== "user" || said[0].text !== "hello" ? real.pushWith(said, also, key, then) : real.pushWith(said, also, key, (written, more) =>
+          said[0]?.kind !== "user" || said[0].text !== "hello" ? real.pushWith(said, also, key, then) : real.pushWith(said, also, key, (committed) =>
             Effect.gen(function*() {
               yield* Deferred.succeed(inside, undefined)
               yield* Effect.sleep("50 millis")
-              if (then !== undefined) yield* then(written, more)
+              if (then !== undefined) yield* then(committed)
             }))
       }))
   )
@@ -1344,16 +1347,16 @@ test("the notes of the calls that wait are in the program's own transaction: whe
   const file = newFile()
   const wire = fakeWire((asked) => runs(asked, "call_1", "await send()"))
   const holder: { store: Store["Service"] | null } = { store: null }
-  // The store refuses a write of a page that says that a call waits.
+  // The store refuses a commit of a page that says that a call waits.
   const refusing = Layer.effect(
     Store,
     Store.useSync((real) =>
       Store.of({
         ...real,
-        append: (written, key) =>
-          written.some((message) => message.kind === "note" && message.text.includes("waits for a person"))
+        commit: (change) =>
+          change.messages.some((message) => message.kind === "note" && message.text.includes("waits for a person"))
             ? Effect.fail(new StoreError({ op: "append", cause: new Error("refused") }))
-            : real.append(written, key)
+            : real.commit(change)
       }))
   )
   await withTurns(file, wire, pends(holder), Effect.gen(function*() {
@@ -1422,34 +1425,23 @@ test("Turns.note with no turn running: the note and its message event, and no tu
   assert.ok(!JSON.stringify(wire.sent).includes("expired after 7 days"))
 })
 
-test("Turns.note with a write: the write gets the note's first page, after its pages and their events, in the note's transaction; a write that fails leaves no page of the note, no event and none of its own writes, and the note fails", async () => {
+test("Turns.note with a write: the write is in the note's transaction; a write that fails leaves no page of the note and no event, and the note fails", async () => {
   const file = newFile()
   const wire = fakeWire((asked) => says(asked, "Done."))
-  const seen: Array<{ readonly first: number; readonly pages: ReadonlyArray<number>; readonly events: ReadonlyArray<number | null> }> = []
   const got = await withTurns(file, wire, noPrograms, Effect.gen(function*() {
     const turnsService = yield* Turns
-    const store = yield* Store
-    // A write that reads what the note wrote, and writes a row of its own.
-    const kept = yield* turnsService.note("Approval 3: the person said no.", (first) =>
-      Effect.gen(function*() {
-        const pages = yield* store.messages(0, 10)
-        const events = yield* store.eventsAfter(0, 10)
-        seen.push({ first: first.i, pages: pages.map((m) => m.i), events: events.map((e) => (e.type === "message" ? e.message.i : null)) })
-        yield* store.setGoal("told " + first.i)
-      }))
-    // A write that writes, then fails.
-    const lost = yield* Effect.exit(turnsService.note("Approval 4 expired after 7 days.", (first) =>
-      Effect.andThen(store.setGoal("lost " + first.i), Effect.fail(new StoreError({ op: "tellApproval", cause: new Error("refused") })))))
+    // A write of its own: the chat's wake-ups off.
+    const kept = yield* turnsService.note("Wake-ups are off.", { _tag: "setWakeups", on: false })
+    // A write that fails: approval 4 does not exist.
+    const lost = yield* Effect.exit(turnsService.note("Approval 4 expired after 7 days.", { _tag: "tellApproval", approval: 4 }))
     return { kept, lost }
   }))
-  assert.deepStrictEqual([got.kept.i, got.kept.kind, got.kept.text], [0, "note", "Approval 3: the person said no."])
-  // The write saw the note's page and its event, with the page it was given.
-  assert.deepStrictEqual(seen, [{ first: 0, pages: [0], events: [0] }])
-  assert.ok(Exit.isFailure(got.lost))
-  // The failed note: no page, no event, and its write's row rolled back.
-  assert.deepStrictEqual(messages(file).map((m) => [m.i, m.kind, m.text]), [[0, "note", "Approval 3: the person said no."]])
+  assert.deepStrictEqual([got.kept.i, got.kept.kind, got.kept.text], [0, "note", "Wake-ups are off."])
+  assert.deepStrictEqual(rows(file, "select wakeups from everchat_chat"), [{ wakeups: 0 }])
+  assert.equal(Exit.isFailure(got.lost) ? (Cause.squash(got.lost.cause) as StoreError).op : "it did not fail", "tellApproval")
+  // The failed note: no page and no event.
+  assert.deepStrictEqual(messages(file).map((m) => [m.i, m.kind, m.text]), [[0, "note", "Wake-ups are off."]])
   assert.deepStrictEqual(events(file).map((row) => [row.type, row.msg]), [["message", 0]])
-  assert.deepStrictEqual(rows(file, "select goal from everchat_chat"), [{ goal: "told 0" }])
   assert.equal(wire.sent.length, 0)
 })
 

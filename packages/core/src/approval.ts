@@ -115,7 +115,7 @@ export class Approvals extends Context.Service<Approvals, {
       // A note to the chat for a row's end that starts no turn; its `write`
       // marks the row as told with the note's first page, in the note's one
       // transaction.
-      const tell = (approval: Approval, note: string) => turns.note(note, (first) => store.tellApproval(approval.id, first.i))
+      const tell = (approval: Approval, note: string) => turns.note(note, { _tag: "tellApproval", approval: approval.id })
       const noted = (approval: Approval, note: string) =>
         tell(approval, note).pipe(
           Effect.catchCause((cause) => diagnostic(Effect.logError(`the note of approval ${approval.id} was not logged`, cause)))
@@ -238,7 +238,7 @@ export class Approvals extends Context.Service<Approvals, {
       const next: Effect.Effect<Offer | null, StoreError> = Effect.gen(function*() {
         const approval = (yield* store.untoldApprovals()).find((one) => ENDED.includes(one.status))
         if (approval === undefined) return null
-        return { kind: "late", text: yield* lateText(limit, approval), write: (first) => store.tellApproval(approval.id, first.i) } satisfies Offer
+        return { kind: "late", text: yield* lateText(limit, approval), write: { _tag: "tellApproval", approval: approval.id } } satisfies Offer
       })
       return Source.of({ next })
     })

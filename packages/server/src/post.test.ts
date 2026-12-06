@@ -86,14 +86,14 @@ const wrap = (real: typeof Chats.Service, w: World) =>
     store: (tenant, chat, launch) =>
       Effect.map(w.gone ? Effect.fail(new NoChat()) : real.store(tenant, chat, launch), (store) => ({
         ...store,
-        append: (messages, key) =>
-          Effect.gen(function*() {
+        commit: (change) =>
+          change.messages.length === 0 ? store.commit(change) : Effect.gen(function*() {
             w.appends += 1
             if (w.fail) {
               w.fail = false
               return yield* new StoreError({ op: "append", cause: new Error("the test's fault with SECRET-TEXT") })
             }
-            const written = yield* store.append(messages, key)
+            const written = yield* store.commit(change)
             const after = w.after
             w.after = undefined
             if (after !== undefined) yield* after
@@ -559,7 +559,8 @@ test("a client that ends its request after the commit: the message is logged onc
       const w = world()
       const b = yield* build(w)
       const chat = yield* b.real.make(TENANT_A, PICK)
-      // The append is written; then it waits 5 s inside its transaction.
+      // The message is committed; then the commit waits 5 s, under the
+      // memory's lock.
       const { clock, pending } = yield* countingClock
       w.after = Effect.provideService(Effect.sleep("5 seconds"), Clock.Clock, clock)
       const request = yield* Effect.forkChild(b.post(chat, { body: json({ text: "hello" }), headers: { "idempotency-key": "key-gone" } }))

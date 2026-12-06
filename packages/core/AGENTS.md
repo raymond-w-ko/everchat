@@ -97,6 +97,28 @@ lock is cut as the close begins, not after the turn's call in flight. A
 write that holds the lock ends first. A node whose compaction was cut stays
 not built, and the next launch's load asks for it again.
 
+## The store's writes: one event, one flat transaction
+
+The store (`packages/core/src/store.ts`, a seam) owns each transaction.
+Each member that writes is one flat transaction (no savepoint), short, and
+sequential: its steps run in order on one connection. A caller never
+passes an effect into a transaction; there is no `transaction` member.
+
+- The writes of one event are data. The memory's change and its event go
+  to `commit` (`Change`, with `Logged`: `logged` and its `Then` writes,
+  `accepted`, `offered`); a note's write is a `NoteWrite`, a source's an
+  `OfferWrite`. The other writes of more than one step have their own
+  member: `beginTurn` (the turn that a waiting message starts, with its
+  `start`), `startProgram` (a program's call, with its `call` event) and
+  `takeIn` (a turn's item of the person's messages, with `taken`).
+- Nothing of a caller runs inside the transaction: no fork, no stream, no
+  side effect. A publish goes after the commit (the memory's `then`, the
+  turn loop's `publish`).
+- An error that ends the transaction fails the whole member; nothing in
+  the store catches it and goes on. A pick's race on MariaDB runs the whole
+  member again (`packages/sqlite/AGENTS.md`, "The one form").
+- An interrupted member rolls back and leaves no transaction open.
+
 ## A message from outside a turn: the source
 
 The turn loop (`packages/core/src/turn.ts`) has one way in besides the
@@ -109,7 +131,8 @@ and a write: no timer, no table and no approval.
 - The shape: `Source { next }` gives an `Offer { kind, text, write }` or
   null. The kind is a key of `HEADS` but `user` and `work` (`late` and
   `wake`); another is a defect. The source decides before `next` returns;
-  its `write` only marks its own row.
+  its `write` only marks its own row, and is data, not an effect
+  (`OfferWrite` of `store.ts`: `tellApproval` or `fireWake`).
 - More than one source: `Source.inOrder(...layers)` joins the layers of
   several into one `Source`. It builds each in its own scope, in the order
   given, with the one memo map of its build (as `Layer.mergeAll` does), so
@@ -133,8 +156,9 @@ and a write: no timer, no table and no approval.
   an offer back, and the offer's turn takes it in, in its first item,
   before the offer's message. With nothing offered the row rests: the
   person must speak again.
-- One transaction holds the offer's message (its pages and their `message`
-  events), the new turn and its `start`, and the source's `write` with the
+- One transaction (the store's `commit`) holds the offer's message (its
+  pages and their `message` events), the new turn and its `start`, and the
+  source's `write` with the
   message's first page and that turn. A failed write fails it all, and
   stops the memory for the launch, as every failed write does.
 - The turn's first item takes the messages after `taken` of the kinds of
@@ -193,13 +217,15 @@ turn loop, which alone writes a message with its event:
   each program's end, in every stack.
 - `Turns.note(text, write?)`: a note from outside a turn (a no, an
   expiry), logged with its `message` event under the loop's lock, whether a
-  turn runs or not; it gives the note's first page. `write`, if given, runs
-  with that first page in the note's one transaction, after its pages and
-  their events, as a source's `write` runs in an offer's: a `write` that
+  turn runs or not; it gives the note's first page. `write`, if given (data:
+  `NoteWrite` of `store.ts`, `tellApproval`, `settleWake`, `stopWake` or
+  `setWakeups`), is written with that first page in the note's one
+  transaction, after its pages and their events, as a source's `write` is
+  in an offer's: a `write` that
   fails fails it all, with no page and no event of the note written (and
   the memory stops for the launch, as after every failed write). It starts
   no turn and steers none. Not from inside the loop's lock (a source's
-  `write`): it would wait for itself.
+  `next`): it would wait for itself.
 
 ## Approval
 

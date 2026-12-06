@@ -53,7 +53,7 @@ import { beforeAll, expect, test } from "bun:test"
 import { Cause, Effect, Exit, Option, type Scope } from "effect"
 import { TestClock } from "effect/testing"
 import { Chats, type Kind, type LaunchInput, NoChat, type Pick, type Reading, Store, WAIT } from "@everchat/core/store"
-import { type Harness, options } from "./harness.ts"
+import { change, type Harness, options } from "./harness.ts"
 
 type StoreService = typeof Store.Service
 
@@ -342,11 +342,11 @@ const fill = (store: StoreService, side: Side) =>
       const firstMsg = yield* tried(at("count", t), store.count, messagesOf(side) * (t - 1))
       const turn = yield* tried(
         at("startTurn", t),
-        store.transaction(Effect.gen(function*() {
+        Effect.gen(function*() {
           const turn = yield* store.startTurn({ pick, head: `{"${tag}":${t}}`, firstMsg })
           yield* store.addEvent({ type: "start", turn: turn.id })
           return turn.id
-        })),
+        }),
         t
       )
       yield* tried(at("addTurnItem", t), store.addTurnItem(turn, "user", `${tag} item ${t}.0`), 0)
@@ -354,11 +354,11 @@ const fill = (store: StoreService, side: Side) =>
       if (k > A.k) yield* tried(at("addTurnItem", t), store.addTurnItem(turn, "back", `${tag} item ${t}.2`), 2)
       const program = yield* tried(
         at("startCall", t),
-        store.transaction(Effect.gen(function*() {
+        Effect.gen(function*() {
           const call = yield* store.startCall({ turn, vendorId: `${tag} v${t}`, fn: "run", input: `${tag} program ${t}` })
           yield* store.addEvent({ type: "call", turn, call })
           return call
-        })),
+        }),
         3 * t - 2
       )
       const child = yield* tried(at("startCall", t), store.startCall({ turn, parent: program, fn: "read", input: `${tag} read ${t}` }), 3 * t - 1)
@@ -366,7 +366,7 @@ const fill = (store: StoreService, side: Side) =>
       const approval = yield* tried(at("pendCall", t), store.pendCall(pended, (n) => `${tag} waits as approval ${n}`), t)
       yield* tried(
         at("append", t),
-        store.transaction(Effect.gen(function*() {
+        Effect.gen(function*() {
           const said = yield* store.append([
             ...Array.from({ length: pagesOf(side) }, (_, p) => ({
               kind: "user" as const,
@@ -379,7 +379,7 @@ const fill = (store: StoreService, side: Side) =>
             { kind: "echo", text: `${tag} reads ${t}`, turn, call: child }
           ], `key-${t}`)
           yield* store.addEvent({ type: "accepted", msg: said[0]!.i, msgLast: said[said.length - 1]!.i })
-        })),
+        }),
         undefined
       )
       if (t >= 2) {
@@ -414,29 +414,29 @@ const fill = (store: StoreService, side: Side) =>
     const firstMsg = yield* tried(at("count", last), store.count, messagesOf(side) * k)
     const turn = yield* tried(
       at("startTurn", last),
-      store.transaction(Effect.gen(function*() {
+      Effect.gen(function*() {
         const turn = yield* store.startTurn({ pick, head: `{"${tag}":${last}}`, firstMsg, steps: 20, tokens: 2_000_000 + k })
         yield* store.addEvent({ type: "start", turn: turn.id })
         return turn.id
-      })),
+      }),
       last
     )
     yield* tried(
       at("append", last),
-      store.transaction(Effect.gen(function*() {
+      Effect.gen(function*() {
         const [said] = yield* store.append([{ kind: "asst", text: `${tag} answers ${last}`, turn }])
         yield* store.addEvent({ type: "message", msg: said!.i, msgLast: said!.i })
-      })),
+      }),
       undefined
     )
     const otherwise = k + 1
     yield* tried(at("pendWake", otherwise), store.pendWake(otherwise, { pending: 7, missed: 0, due: null }), false)
     yield* tried(
       at("fireWake", otherwise),
-      store.transaction(Effect.andThen(
+      Effect.andThen(
         store.append([{ kind: "wake", text: `${tag} fires 1`, more: true, turn }, { kind: "wake", text: `${tag} fires 2`, turn }]),
         store.fireWake(otherwise, turn, { pending: 7, missed: 0 })
-      )),
+      ),
       undefined
     )
     yield* tried(at("pendWake", 2), store.pendWake(2, { pending: side === A ? 120_000 : 110_000, missed: side === A ? 2 : 3, due: 180_000 }), false)
@@ -447,7 +447,7 @@ const fill = (store: StoreService, side: Side) =>
     if (ends(side)) {
       yield* tried(
         at("endTurn", last),
-        store.transaction(Effect.andThen(store.endTurn(turn, "done", `${tag} why ${last}`), store.addEvent({ type: "end", turn }))),
+        Effect.andThen(store.endTurn(turn, "done", `${tag} why ${last}`), store.addEvent({ type: "end", turn })),
         0
       )
     }
@@ -780,10 +780,36 @@ type Write = Exclude<keyof StoreService, keyof Reading>
 // third, B's second).
 const WRITES: { readonly [K in Write]: (s: StoreService) => Calls } = {
   launch: (s) => [Effect.sync(() => s.launch)],
-  transaction: (s) => [
-    s.transaction(Effect.all([s.setGoal("in a transaction"), s.append([{ kind: "note", text: "in a transaction", turn: 1 }])])),
-    Effect.flip(s.transaction(Effect.andThen(s.setDraft("taken back"), Effect.fail("no"))))
+  commit: (s) => [
+    s.commit(change({
+      messages: [{ kind: "note", text: "a commit", turn: 1 }],
+      nodes: [{ l: 0, i: 4, text: "a committed 0.4" }],
+      views: [{ name: "chat", parts: [[2, 0]], batch: true }],
+      usage: [{ served: "turn", turn: 1, pick: A.pick, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }],
+      event: {
+        _tag: "logged",
+        then: [
+          { _tag: "endTurn", turn: 2, status: "done", why: "a committed end" },
+          { _tag: "endCall", call: 1, end: { status: "done", output: "a committed end" } },
+          { _tag: "addTurnItem", turn: 1, kind: "back", body: "a committed item" },
+          { _tag: "settleWake", wake: 3, turn: 3, end: "failed" },
+          { _tag: "stopWake", wake: 1, why: "person" },
+          { _tag: "setWakeups", on: false }
+        ]
+      }
+    })),
+    s.commit(change({ messages: [{ kind: "user", text: "a keyed commit", turn: 2 }], key: "key-4", event: { _tag: "accepted", turn: { head: "{}" } } })),
+    s.commit(change({ messages: [{ kind: "user", text: "a key A has" }], key: "key-1", event: { _tag: "accepted", turn: null } })),
+    s.commit(change({ messages: [{ kind: "note", text: "a told approval" }], event: { _tag: "logged", then: [{ _tag: "tellApproval", approval: 2 }] } })),
+    s.commit(change({
+      messages: [{ kind: "wake", text: "an offer" }],
+      event: { _tag: "offered", turn: { head: "{}", steps: 20, tokens: 2_000_000 }, write: { _tag: "fireWake", wake: 2, read: { pending: 120_000, missed: 2 } } }
+    })),
+    Effect.flip(s.commit(change({ messages: [{ kind: "note", text: "taken back" }], event: { _tag: "logged", then: [{ _tag: "tellApproval", approval: 99 }] } })))
   ],
+  beginTurn: (s) => [s.beginTurn({ head: "{\"a\":\"begun\"}" }, 1), s.beginTurn({ head: "{}", steps: 20, tokens: 2_000_000 }, 2)],
+  startProgram: (s) => [s.startProgram({ turn: 1, vendorId: "a new program", fn: "run", input: "a new program" })],
+  takeIn: (s) => [s.takeIn(1, "a taken item", 5), s.takeIn(2, "another taken item", 3)],
   setPick: (s) => [s.setPick(B.pick)],
   setGoal: (s) => [s.setGoal("a new goal"), s.setGoal(null)],
   setDraft: (s) => [s.setDraft("a new draft"), s.setDraft(null)],
@@ -797,11 +823,10 @@ const WRITES: { readonly [K in Write]: (s: StoreService) => Calls } = {
     // refused.
     s.append([{ kind: "user", text: "a keyed message", turn: 1 }, { kind: "user", text: "its second page", turn: 1 }], "key-3"),
     s.append([{ kind: "user", text: "a key A has", turn: 1 }], "key-1"),
-    s.transaction(Effect.gen(function*() {
-      const said = yield* s.append([{ kind: "user", text: "another key", turn: 2 }], "key-4")
-      yield* s.addEvent({ type: "accepted", msg: said[0]!.i, msgLast: said[0]!.i })
-      return yield* s.keyed("key-4")
-    }))
+    Effect.andThen(
+      s.commit(change({ messages: [{ kind: "user", text: "another key", turn: 2 }], key: "key-4", event: { _tag: "accepted", turn: null } })),
+      s.keyed("key-4")
+    )
   ],
   putNodes: (s) => [s.putNodes([{ l: 0, i: 4, text: "a new 0.4" }, { l: 0, i: 5, text: "a new 0.5" }, { l: 1, i: 2, text: "a new 1.2" }, { l: 2, i: 0, text: "a new 2.0" }])],
   putView: (s) => [s.putView({ name: "chat", parts: [[2, 0]], batch: true }), s.putView({ name: "seen", parts: [[1, 1]], batch: false })],
@@ -934,11 +959,10 @@ const WRITES: { readonly [K in Write]: (s: StoreService) => Calls } = {
       const fires = []
       for (const [slot, missed] of [[120_000, 2], [180_000, 0]] as const) {
         if (slot !== 120_000) yield* s.pendWake(2, { pending: slot, missed, due: slot + 60_000 })
-        const turn = yield* s.transaction(Effect.gen(function*() {
-          const turn = yield* s.startTurn({ pick: A.pick, head: "{}", firstMsg: 0, steps: 20, tokens: 2_000_000 })
-          yield* s.fireWake(2, turn.id, { pending: slot, missed })
-          return turn.id
-        }))
+        const turn = (yield* s.commit(change({
+          messages: [{ kind: "wake", text: `a fire of ${slot}` }],
+          event: { _tag: "offered", turn: { head: "{}", steps: 20, tokens: 2_000_000 }, write: { _tag: "fireWake", wake: 2, read: { pending: slot, missed } } }
+        }))).turn!.id
         yield* s.endTurn(turn, "failed", "a failed wake turn")
         fires.push(yield* s.settleWake(2, turn, "failed"))
       }
@@ -969,8 +993,7 @@ const WRITES: { readonly [K in Write]: (s: StoreService) => Calls } = {
     s.addEvent({ type: "call", turn: 2, call: 4 }),
     s.addEvent({ type: "message", msg: 4, msgLast: 4 }),
     s.addEvent({ type: "accepted", msg: 0, msgLast: 5 }),
-    s.transaction(Effect.andThen(s.endTurn(2, "done"), s.addEvent({ type: "end", turn: 2 }))),
-    Effect.flip(s.transaction(Effect.andThen(s.addEvent({ type: "end", turn: 1 }), Effect.fail("no"))))
+    s.addEvent({ type: "end", turn: 2 })
   ],
   addDiagnostics: (s) => [s.addDiagnostics([{ level: "warn", source: "a", text: "a new line", created: 1 }, { level: "error", source: "a", text: "another", created: 2 }])],
   dropDiagnostics: (s) => [s.dropDiagnostics(Number.MAX_SAFE_INTEGER)]

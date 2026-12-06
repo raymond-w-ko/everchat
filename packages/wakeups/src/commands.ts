@@ -134,14 +134,14 @@ export class Wakeups extends Context.Service<Wakeups, {
           const found = (yield* store.wakes()).find((one) => one.id === id)
           if (found === undefined) return "none" as const
           if (found.stopped !== null) return "inactive" as const
-          yield* turns.note(stopText(id), () => Effect.asVoid(store.stopWake(id, "person")))
+          yield* turns.note(stopText(id), { _tag: "stopWake", wake: id, why: "person" })
           return "stopped" as const
         })
 
       const turn = (on: boolean) =>
         Effect.gen(function*() {
           if ((yield* store.chat).wakeups === on) return "already" as const
-          yield* turns.note(on ? ON_TEXT : OFF_TEXT, () => Effect.asVoid(store.setWakeups(on)))
+          yield* turns.note(on ? ON_TEXT : OFF_TEXT, { _tag: "setWakeups", on })
           // A fire that waited through the off time is offered now.
           if (on) yield* turns.ready
           return "switched" as const

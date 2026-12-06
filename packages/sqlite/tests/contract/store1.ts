@@ -16,6 +16,7 @@ import {
   ANSWER_MAX,
   type Answered,
   type Message,
+  type NoteWrite,
   type Part,
   Store,
   StoreError,
@@ -26,7 +27,7 @@ import {
   type Wake,
   WHO_MAX
 } from "@everchat/core/store"
-import { type Harness, options, PICK } from "./harness.ts"
+import { change, type Harness, options, PICK } from "./harness.ts"
 
 // The harness of the store under test: `storeCases1` sets it, before it
 // registers a case.
@@ -119,14 +120,17 @@ export const switchBySql = (file: string, on: boolean, chat = 1) => h.write(file
 export const settleBySql = (file: string, n: number, at: number, chat = 1) =>
   h.write(file, "update everchat_wake set settled = 1, updated = ? where chat = ? and n = ? and settled = 0", [at, chat, n])
 
-// A fire as an offer writes it: the turn's row, then the fire, in one
+// A fire as an offer writes it (`commit`, `offered`): the wake's page and
+// its event, the turn's row and its `start`, then the fire, in one
 // transaction. Gives the turn's id.
 export const fire = (store: typeof Store.Service, n: number, read: { readonly pending: number; readonly missed: number }) =>
-  store.transaction(Effect.gen(function*() {
-    const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
-    yield* store.fireWake(n, turn.id, read)
-    return turn.id
-  }))
+  Effect.map(
+    store.commit(change({
+      messages: [{ kind: "wake", text: `the fire of wake-up ${n}` }],
+      event: { _tag: "offered", turn: { head: "{}" }, write: { _tag: "fireWake", wake: n, read } }
+    })),
+    (committed) => committed.turn!.id
+  )
 
 // One wake-up's row, by the store.
 export const wakeOf = (store: typeof Store.Service, n: number) => Effect.map(store.wakes(), (all) => all.find((wake) => wake.id === n))
@@ -424,45 +428,62 @@ export const storeCases1 = (harness: Harness) => {
   // One event, one transaction
   // --------------------------
 
-  test("a transaction that fails takes back every write, and gives the caller its own error", async () => {
+  test("a commit whose last step fails takes back every write before it (the page, its event, the node, the view, the usage, the turn's item), and fails with the StoreError of that step (tellApproval); the next commit is written whole", async () => {
     const file = h.newFile()
     const result = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
       yield* store.append([{ kind: "user", text: "before" }])
-      const error = yield* Effect.flip(store.transaction(Effect.gen(function*() {
-        yield* store.append([{ kind: "user", text: "lost" }])
-        yield* store.putNodes([{ l: 0, i: 1, text: "user: lost" }])
-        yield* store.putView({ name: "chat", parts: [[0, 1]], batch: false })
-        yield* store.setTaken(1)
-        return yield* new Stop()
-      })))
-      const done = yield* store.transaction(Effect.gen(function*() {
-        const [message] = yield* store.append([{ kind: "user", text: "kept" }])
-        yield* store.putNodes([{ l: 0, i: message!.i, text: "user: kept" }])
-        return message!.i
+      const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+      const before = { chat: yield* store.chat, items: yield* store.turnItems(turn.id), usage: yield* store.usage() }
+      // The last step tells an approval that the chat has not.
+      const lost = change({
+        messages: [{ kind: "note", text: "lost" }],
+        nodes: [{ l: 0, i: 1, text: "note: lost" }],
+        views: [{ name: "chat", parts: [[0, 1]], batch: false }],
+        usage: [{ served: "compaction", node: [0, 1], pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }],
+        event: { _tag: "logged", then: [{ _tag: "addTurnItem", turn: turn.id, kind: "turn", body: "{}" }, { _tag: "tellApproval", approval: 7 }] }
+      })
+      const error = yield* Effect.flip(store.commit(lost))
+      const after = { chat: yield* store.chat, items: yield* store.turnItems(turn.id), usage: yield* store.usage() }
+      const done = yield* store.commit(change({
+        from: 1,
+        messages: [{ kind: "user", text: "kept" }],
+        nodes: [{ l: 0, i: 1, text: "user: kept" }],
+        event: { _tag: "logged", then: [] }
       }))
-      return { error, done, chat: yield* store.chat, view: yield* store.view("chat") }
+      return { error, before, after, done, view: yield* store.view("chat") }
     }))
-    expect(result.error).toBeInstanceOf(Stop)
-    expect(result.done).toBe(1)
-    expect(result.chat.taken).toBe(-1)
+    expect(result.error).toBeInstanceOf(StoreError)
+    expect(result.error.op).toBe("tellApproval")
+    expect(result.after).toEqual(result.before)
+    expect(result.done.messages.map((message) => message.i)).toEqual([1])
+    expect(result.done.events).toEqual([1])
+    expect(result.done.turn).toBeNull()
     expect(Option.isNone(result.view)).toBe(true)
     expect(await h.rows(file, "select i, text from everchat_msg order by i")).toEqual([{ i: 0, text: "before" }, { i: 1, text: "kept" }])
     expect(await h.rows(file, "select l, i, text from everchat_node")).toEqual([{ l: 0, i: 1, text: "user: kept" }])
+    expect(await h.rows(file, "select n, type, msg from everchat_event")).toEqual([{ n: 1, type: "message", msg: 1 }])
   })
 
-  test("a store error inside a transaction takes back the writes before it", async () => {
+  test("a store error inside a commit takes back the writes before it: a node written twice", async () => {
     const file = h.newFile()
     await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
       yield* store.putNodes([{ l: 0, i: 0, text: "first" }])
-      const error = yield* Effect.flip(store.transaction(Effect.gen(function*() {
-        yield* store.append([{ kind: "user", text: "lost" }])
-        yield* store.putNodes([{ l: 0, i: 0, text: "second write" }])
-      })))
+      const error = yield* Effect.flip(store.commit(change({ messages: [{ kind: "user", text: "lost" }], nodes: [{ l: 0, i: 0, text: "second write" }] })))
       expect(error).toBeInstanceOf(StoreError)
       expect(yield* store.count).toBe(0)
     }))
+  })
+
+  test("a commit whose first page is not `from` dies, and writes nothing", async () => {
+    const file = h.newFile()
+    const got = await h.withStore(file, Effect.gen(function*() {
+      const store = yield* Store
+      const exit = yield* Effect.exit(store.commit(change({ from: 3, messages: [{ kind: "user", text: "lost" }], event: { _tag: "logged", then: [] } })))
+      return { died: Exit.isFailure(exit) && Cause.hasDies(exit.cause), count: yield* store.count, seq: (yield* store.chat).seq }
+    }))
+    expect(got).toEqual({ died: true, count: 0, seq: 0 })
   })
 
   // Images, heads, usage
@@ -663,20 +684,18 @@ export const storeCases1 = (harness: Harness) => {
     expect(await callRow(file, got.ids.send)).toEqual([{ status: "pending", output: "waits 1", size: 7, shown: 7, ended: 1 }])
   })
 
-  test("pendCall: both or neither: in a transaction that fails, and with an output that throws, the call stays running and no approval is made; the next pendCall takes id 1", async () => {
+  test("pendCall: both or neither: with an output that throws, the call stays running and no approval is made; the next pendCall takes id 1", async () => {
     const file = h.newFile()
     const got = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
       const ids = yield* calls(store)
-      const failed = yield* Effect.flip(store.transaction(Effect.andThen(store.pendCall(ids.send, (n) => `waits ${n}`), Effect.fail("no"))))
       const thrown = yield* Effect.exit(store.pendCall(ids.send, () => {
         throw new Error("no text")
       }))
       const after = { approvals: yield* store.approvals(), call: yield* store.call(ids.send) }
       const next = yield* store.pendCall(ids.send, (n) => `waits ${n}`)
-      return { failed, thrown, after, next }
+      return { thrown, after, next }
     }))
-    expect(got.failed).toBe("no")
     expect(Exit.isFailure(got.thrown) && String(Cause.squash(got.thrown.cause))).toBe("Error: no text")
     expect(got.after.approvals).toEqual([])
     expect(Option.getOrThrow(got.after.call).status).toBe("running")
@@ -1206,18 +1225,16 @@ export const storeCases1 = (harness: Harness) => {
       yield* store.pendWake(row.id, { pending: T0, missed: 4, due: T0 + H })
       const read = Option.getOrThrow(yield* store.pendingWake())
       const before = yield* wakeOf(store, row.id)
-      const failed = yield* Effect.exit(store.transaction(Effect.gen(function*() {
-        const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
-        yield* store.fireWake(row.id, turn.id, { pending: read.pending!, missed: read.missed })
-        return yield* Effect.fail("a later write of the offer failed")
-      })))
-      const kept = { wake: yield* wakeOf(store, row.id), turns: (yield* store.turns(null, 10)).length }
+      // The offer's fire is refused (a slot after the waiting one): the
+      // turn and the page before it are not written either.
+      const failed = yield* Effect.exit(fire(store, row.id, { pending: read.pending! + 1, missed: read.missed }))
+      const kept = { wake: yield* wakeOf(store, row.id), turns: (yield* store.turns(null, 10)).length, count: yield* store.count }
       yield* TestClock.setTime(T0 + 3)
       const turn = yield* fire(store, row.id, { pending: read.pending!, missed: read.missed })
       return { row, before, failed, kept, turn, after: yield* wakeOf(store, row.id) }
     }))
     expect(Exit.isFailure(got.failed)).toBe(true)
-    expect(got.kept).toEqual({ wake: got.before, turns: 0 })
+    expect(got.kept).toEqual({ wake: got.before, turns: 0, count: 0 })
     expect(got.after).toEqual({ ...got.before!, slot: T0, pending: null, missed: 0, fired: 1, lastTurn: got.turn, settled: false, due: T0 + H, updated: T0 + 3 })
     // Its end counted, the next slot fires again.
     await settleBySql(file, 1, T0 + 4)
@@ -1563,7 +1580,7 @@ export const storeCases1 = (harness: Harness) => {
     expect(got.never).toMatchObject({ failed: 0, settled: 1, last_turn: null, updated: T0 })
   })
 
-  test("settleWake, stopWake and setWakeups are each the write of a note: in the note's transaction they commit with its page, and a transaction that fails after them leaves neither the page nor their change", async () => {
+  test("settleWake, stopWake and setWakeups are each the write of a note: in the note's commit they are written with its page, and a commit that fails after them leaves neither the page nor their change", async () => {
     const file = h.newFile()
     const got = await withClock(file, Effect.gen(function*() {
       const store = yield* Store
@@ -1573,23 +1590,24 @@ export const storeCases1 = (harness: Harness) => {
       yield* store.settleWake(1, yield* fireSlot(store, 1, T0), "failed")
       const turn = yield* fireSlot(store, 1, T0 + H)
       // The form of `Turns.note`'s `write` (turn.ts).
-      const writes: ReadonlyArray<readonly [string, (first: Message) => Effect.Effect<void, StoreError>]> = [
-        ["Wake-up 1 stopped: two of its turns in a row failed or reached the ceiling.", () => store.settleWake(1, turn, "failed")],
-        ["Wake-up 2 stopped by the person.", () => store.stopWake(2, "person")],
-        ["The person turned the wake-ups off.", () => store.setWakeups(false)]
+      const writes: ReadonlyArray<readonly [string, NoteWrite]> = [
+        ["Wake-up 1 stopped: two of its turns in a row failed or reached the ceiling.", { _tag: "settleWake", wake: 1, turn, end: "failed" }],
+        ["Wake-up 2 stopped by the person.", { _tag: "stopWake", wake: 2, why: "person" }],
+        ["The person turned the wake-ups off.", { _tag: "setWakeups", on: false }]
       ]
-      // As `Turns.note` logs a note: its page, then the write, in one
-      // transaction.
-      const note = (text: string, write: (first: Message) => Effect.Effect<void, StoreError>) =>
-        store.transaction(Effect.flatMap(store.append([{ kind: "note", text }]), (written) => write(written[0]!)))
+      // As `Turns.note` logs a note: its page and its event, then the
+      // write, in one commit; `after`, a later step that fails.
+      const note = (text: string, write: NoteWrite, after: ReadonlyArray<NoteWrite> = []) =>
+        store.commit(change({ messages: [{ kind: "note", text }], event: { _tag: "logged", then: [write, ...after] } }))
+      const count = yield* store.count
       const failed = []
-      for (const [text, write] of writes) failed.push(yield* Effect.flip(store.transaction(Effect.andThen(note(text, write), Effect.fail("after the write")))))
-      const kept = { rows: [yield* Effect.promise(() => wakeRow(file, 1)), yield* Effect.promise(() => wakeRow(file, 2))], chat: (yield* store.chat).wakeups, count: yield* store.count }
+      for (const [text, write] of writes) failed.push((yield* Effect.flip(note(text, write, [{ _tag: "tellApproval", approval: 99 }]))).op)
+      const kept = { rows: [yield* Effect.promise(() => wakeRow(file, 1)), yield* Effect.promise(() => wakeRow(file, 2))], chat: (yield* store.chat).wakeups, count: (yield* store.count) - count }
       for (const [text, write] of writes) yield* note(text, write)
       const notes = (yield* store.messages(0, 100)).filter((message) => message.kind === "note").map((message) => message.text)
       return { failed, kept, notes, rows: (yield* store.wakes()).map((row) => [row.id, row.settled, row.failed, row.why]), chat: (yield* store.chat).wakeups }
     }))
-    expect(got.failed).toEqual(["after the write", "after the write", "after the write"])
+    expect(got.failed).toEqual(["tellApproval", "tellApproval", "tellApproval"])
     expect(got.kept.rows[0]).toMatchObject({ settled: 0, failed: 1, stopped: null })
     expect(got.kept.rows[1]).toMatchObject({ stopped: null, why: null })
     expect(got.kept.chat).toBe(true)

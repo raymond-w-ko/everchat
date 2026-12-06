@@ -16,7 +16,7 @@ import { head } from "./head.ts"
 import { Memory } from "./memory.ts"
 import type { Item, Reply, Request } from "./request.ts"
 import { storeLayer } from "@everchat/sqlite/bun"
-import { type Kind, Store, StoreError } from "./store.ts"
+import { type Change, type Kind, Store, StoreError } from "./store.ts"
 import { limitLayer } from "@everchat/local/limitfile"
 import type { Limit } from "./limit.ts"
 import { DECLARATIONS } from "@everchat/local/localfunctions"
@@ -25,10 +25,18 @@ import { CEILING, HEAD, HEADS, LATE, type Offer, Source, type TurnEvent, Turns, 
 
 type Run = (program: string) => Effect.Effect<{ output: string; failed: boolean }>
 
+// The slot of the fake source's reminders.
+const SLOT = 1_800_000_000_000
+
 // A source that the test controls: `pending` is what its next `next`
 // gives (then it is gone, with its ceiling, if any), `asked` counts the
-// asks, `wrote` holds what each write saw. Its write keeps "fired <page> turn <turn>" as the chat's goal,
-// a row of its own in the offer's transaction, then fails when `fail`.
+// asks, `wrote` holds what each write saw. Its write is a row of its own:
+// for each offer, `next` makes a reminder whose fire waits, and the write
+// is its fire (`fireWake`), in the offer's transaction; with `fail`, the
+// fire does not wait, and the write fails (StoreError, `fireWake`). `store`
+// is a wrapper over the store that keeps, for each commit of one of its
+// offers, the first page and the turn that it wrote (-1 for each when the
+// commit failed).
 const fakeSource = () => {
   const state = {
     pending: null as { readonly kind: Kind; readonly text: string; readonly ceiling?: Offer["ceiling"] } | null,
@@ -36,32 +44,56 @@ const fakeSource = () => {
     wrote: [] as Array<{ first: number; kind: Kind; turn: number; firstMsg: number }>,
     fail: false
   }
+  const ours = new Set<number>()
   const layer = Layer.effect(
     Source,
     Effect.gen(function*() {
       const store = yield* Store
       return Source.of({
-        next: Effect.sync(() => {
+        next: Effect.gen(function*() {
           state.asked += 1
           const given = state.pending
           state.pending = null
-          return given === null ? null : {
-            ...given,
-            write: (first, turn) =>
-              Effect.gen(function*() {
-                yield* store.setGoal(`fired ${first.i} turn ${turn.id}`)
-                state.wrote.push({ first: first.i, kind: first.kind, turn: turn.id, firstMsg: turn.firstMsg })
-                if (state.fail) {
-                  return yield* new StoreError({ op: "late", cause: new Error("the source's row failed") })
-                }
-              })
-          }
+          if (given === null) return null
+          const made = yield* store.makeWake({ text: "the fake source's", at: SLOT, zone: "UTC", first: SLOT }, 1000)
+          if (made._tag !== "made") return yield* Effect.die(new Error("the fake source made no reminder"))
+          ours.add(made.wake.id)
+          if (!state.fail) yield* store.pendWake(made.wake.id, { pending: SLOT, missed: 0, due: null })
+          return { ...given, write: { _tag: "fireWake", wake: made.wake.id, read: { pending: SLOT, missed: 0 } } } satisfies Offer
         })
       })
     })
   )
-  return { state, layer }
+  const store: Layer.Layer<Store, never, Store> = Layer.effect(
+    Store,
+    Store.useSync((real) =>
+      Store.of({
+        ...real,
+        commit: (change) => {
+          const event = change.event
+          if (event?._tag !== "offered" || event.write._tag !== "fireWake" || !ours.has(event.write.wake)) return real.commit(change)
+          const kind = change.messages[0]!.kind
+          return real.commit(change).pipe(
+            Effect.tap((committed) =>
+              Effect.sync(() => state.wrote.push({ first: committed.messages[0]!.i, kind, turn: committed.turn!.id, firstMsg: committed.turn!.firstMsg }))
+            ),
+            Effect.tapError(() => Effect.sync(() => state.wrote.push({ first: -1, kind, turn: -1, firstMsg: -1 })))
+          )
+        }
+      }))
+  )
+  return { state, layer, store }
 }
+
+// The status of the turn's end that a commit writes, if any.
+const ends = (change: Change): string | null => {
+  if (change.event?._tag !== "logged") return null
+  const end = change.event.then.find((then) => then._tag === "endTurn")
+  return end?._tag === "endTurn" ? end.status : null
+}
+
+// The fired rows of the fake sources: each with the turn of its fire.
+const fires = (file: string) => rows<{ n: number; last_turn: number | null }>(file, "select n, last_turn from everchat_wake where why = 'fired' order by n")
 
 // A sandbox whose program waits for `gate`; `started` is done when one runs.
 const gatedSandbox = () => {
@@ -87,7 +119,8 @@ const withSource = <A, E>(
   over: { readonly ask?: (n: number) => Effect.Effect<void>; readonly store?: Layer.Layer<Store, never, Store> } = {}
 ) => {
   const real = storeLayer(file, options())
-  const store = over.store === undefined ? real : over.store.pipe(Layer.provide(real))
+  const sourced = source === null ? real : source.store.pipe(Layer.provide(real))
+  const store = over.store === undefined ? sourced : over.store.pipe(Layer.provide(sourced))
   const memory = Memory.layer.pipe(Layer.provideMerge(store), Layer.provide(compactor(() => "a summary")))
   const base = Ask.layer.pipe(Layer.provide(Layer.merge(Cache.layer, wire.layer)))
   const hook = over.ask
@@ -165,7 +198,8 @@ test("an offer while turn A runs, and a person's message that steers A: the offe
   assert.deepStrictEqual(lastText(wire.sent[2]!.items[0]), { text: LATE + "send gave: ok", mark: true })
   // The write, in the transaction of the message and the turn.
   assert.deepStrictEqual(source.state.wrote, [{ first: 5, kind: "late", turn: 2, firstMsg: 5 }])
-  assert.deepStrictEqual(chat(file), { goal: "fired 5 turn 2", taken: 5 })
+  assert.deepStrictEqual(chat(file), { goal: null, taken: 5 })
+  assert.deepStrictEqual(fires(file), [{ n: 1, last_turn: 2 }])
   assert.deepStrictEqual(events(file), [
     "accepted 0",
     "start",
@@ -321,8 +355,8 @@ test("ready after a stop that has ended starts exactly one turn; the stop itself
 })
 
 // A store whose `runningTurns` fails `state.reads` more times, and whose
-// `endTurn` fails `state.ends` more times, each with a StoreError; armed by
-// the case after the launch's own reads.
+// commit of a turn's end (`endTurn`) fails `state.ends` more times, each
+// with a StoreError; armed by the case after the launch's own reads.
 const failing = () => {
   const state = { reads: 0, ends: 0 }
   const layer = Layer.effect(
@@ -339,13 +373,13 @@ const failing = () => {
             }
             return real.runningTurns(agent)
           }),
-        endTurn: (id, status, why) =>
+        commit: (change) =>
           Effect.suspend(() => {
-            if (state.ends > 0) {
+            if (state.ends > 0 && ends(change) !== null) {
               state.ends -= 1
               return Effect.fail(new StoreError({ op: "endTurn", cause: new Error("the write failed") }))
             }
-            return real.endTurn(id, status, why)
+            return real.commit(change)
           })
       })
     })
@@ -668,7 +702,7 @@ test("a fault in the source's write: no message, no turn, taken and the events a
     source.state.pending = { kind: "late", text: "a result" }
     source.state.fail = true
     const ready = yield* Effect.exit(turns.ready)
-    assert.equal(Exit.isFailure(ready) ? (Cause.squash(ready.cause) as StoreError).op : "it did not fail", "late")
+    assert.equal(Exit.isFailure(ready) ? (Cause.squash(ready.cause) as StoreError).op : "it did not fail", "fireWake")
     // The write ran, and its transaction was undone.
     assert.equal(source.state.wrote.length, 1)
     assert.deepStrictEqual(messages(file), [])
@@ -677,7 +711,7 @@ test("a fault in the source's write: no message, no turn, taken and the events a
     assert.deepStrictEqual(events(file), [])
     // The memory stopped: the person's next message fails with that error.
     const said = yield* Effect.exit(turns.say("hello"))
-    assert.equal(Exit.isFailure(said) ? (Cause.squash(said.cause) as StoreError).op : "it did not fail", "late")
+    assert.equal(Exit.isFailure(said) ? (Cause.squash(said.cause) as StoreError).op : "it did not fail", "fireWake")
   }))
   assert.deepStrictEqual(messages(file), [])
   assert.equal(wire.sent.length, 0)
@@ -725,7 +759,15 @@ const markedEnds = (marks: Array<string>): Layer.Layer<Store, never, Store> =>
     Store,
     Effect.gen(function*() {
       const real = yield* Store
-      return Store.of({ ...real, endTurn: (id, status, why) => Effect.tap(real.endTurn(id, status, why), () => Effect.sync(() => marks.push("endTurn " + status))) })
+      return Store.of({
+        ...real,
+        commit: (change) =>
+          Effect.tap(real.commit(change), () =>
+            Effect.sync(() => {
+              const end = ends(change)
+              if (end !== null) marks.push("endTurn " + end)
+            }))
+      })
     })
   )
 
@@ -877,7 +919,7 @@ const listed = (name: string, gives: Array<string | null>, marks: Array<string>)
           const given = gives.shift() ?? null
           return given === "fail"
             ? Effect.fail(new StoreError({ op: name, cause: new Error("the source failed") }))
-            : Effect.succeed(given === null ? null : { kind: "late" as const, text: given, write: () => Effect.void })
+            : Effect.succeed(given === null ? null : { kind: "late" as const, text: given, write: { _tag: "tellApproval" as const, approval: 1 } })
         })
       })
     })
@@ -984,7 +1026,7 @@ test("two sources through Turns: an approval's result and a wake-up both wait; t
   const wakeups = fakeSource()
   const fired = "[1] due 2026-11-16 09:00 Europe/Berlin: Water the plants."
   const wire = fakeWire((asked, n) => says(asked, "Reply " + n + "."))
-  const joined = { state: approvals.state, layer: Source.inOrder(approvals.layer, wakeups.layer) }
+  const joined = { state: approvals.state, layer: Source.inOrder(approvals.layer, wakeups.layer), store: wakeups.store.pipe(Layer.provide(approvals.store)) }
   await withSource(file, wire, noPrograms, joined, Effect.gen(function*() {
     const turns = yield* Turns
     approvals.state.pending = { kind: "late", text: "send gave: ok" }
@@ -1234,8 +1276,9 @@ test("a wake turn that a person's message steers stays under its ceiling: the st
 // person's turn after the stop.
 // ----------------------------------------------------------------------
 
-// A store that counts the reads of the usage, and keeps each `setTaken`
-// with the number of turns started before it.
+// A store that counts the reads of the usage, and keeps each `taken` that
+// a turn's first item or a steer writes (`takeIn`) with the number of turns
+// started before it.
 const watched = (seen: { usage: number; taken: Array<[number, number]> }) =>
   Layer.effect(
     Store,
@@ -1245,8 +1288,9 @@ const watched = (seen: { usage: number; taken: Array<[number, number]> }) =>
       return Store.of({
         ...real,
         usage: (filter) => Effect.andThen(Effect.sync(() => (seen.usage += 1)), real.usage(filter)),
-        startTurn: (turn) => Effect.tap(real.startTurn(turn), () => Effect.sync(() => (started += 1))),
-        setTaken: (i) => Effect.andThen(Effect.sync(() => seen.taken.push([i, started])), real.setTaken(i))
+        commit: (change) => Effect.tap(real.commit(change), (committed) => Effect.sync(() => (started += committed.turn === null ? 0 : 1))),
+        beginTurn: (start, firstMsg) => Effect.tap(real.beginTurn(start, firstMsg), () => Effect.sync(() => (started += 1))),
+        takeIn: (turn, body, last) => Effect.andThen(Effect.sync(() => seen.taken.push([last, started])), real.takeIn(turn, body, last))
       })
     })
   )
@@ -1769,7 +1813,10 @@ test("a fault of the store in the program's close: no tool, no echo and no note;
       const real = yield* Store
       return Store.of({
         ...real,
-        endCall: (id, end) => (id === 1 ? Effect.fail(new StoreError({ op: "endCall", cause: new Error("the close failed") })) : real.endCall(id, end))
+        commit: (change) =>
+          change.event?._tag === "logged" && change.event.then.some((then) => then._tag === "endCall" && then.call === 1)
+            ? Effect.fail(new StoreError({ op: "endCall", cause: new Error("the close failed") }))
+            : real.commit(change)
       })
     })
   )

@@ -149,35 +149,57 @@ MariaDB (lead, ec-dwjz, R2; the full list is at the head of `sql.ts`):
 - What the two databases say in their own ways is a member of the
   `Dialect`, and only there: `forUpdate`, `pickOf`, `putView`, `version`,
   `ownerLive` and `beforeWrite`.
-- With a `beforeWrite`, a write of the store skips it only while a
-  guarded write's body runs, before that write's COMMIT or ROLLBACK; every
-  other write (one in a callback of `sql.afterCommit` too) opens its own
-  transaction, runs `beforeWrite` first, and writes nothing when it fails
-  (lead, ec-9e7436, W1).
+- Each write of the store is one flat transaction of its own (`writer`;
+  "The flat writes", below). With a `beforeWrite`, every write runs it as
+  the first statement of that transaction, and writes nothing when it
+  fails (lead, ec-9e7436, W1).
 - A write with no chat yet runs `beforeWrite` too, given null: it is the
   first statement of the launch's transaction of `open` (before the chat
   is found) and of the transaction of `Chats.make`, and a failure of it
   writes nothing and fails the launch or the make; these two transactions
-  are not writes of `writer`, and put no mark (lead, ec-9qt2rc, W6).
+  are not writes of `writer` (lead, ec-9qt2rc, W6).
 - A pick's race. The dialect's `pickOf` may fail with `PickRaced` (of
   `sql.ts`) inside a transaction whose snapshot cannot read a pick that
-  another connection made after it. Then the outermost transaction of the
-  write runs again (`again`): a member of the store with no transaction of
-  the client open around it, the store's `transaction`, a launch (`open`)
-  and `Chats.make`, when the failure is `PickRaced`, bare or under one or
-  more `StoreError`. At most three runs in all (a run can meet the race of
+  another connection made after it. Then the transaction of the write
+  runs again whole (`again`): a member of the store, a launch (`open`) and
+  `Chats.make`, when the failure is `PickRaced`, bare or under one or more
+  `StoreError`. At most three runs in all (a run can meet the race of
   another pick than the run before it), with no wait and no clock between
   them; a third run that fails so ends the write with the member's
-  `StoreError` over `PickRaced`. A write inside an open transaction runs
-  once, and its failure goes up to the outermost. A run that failed
-  committed nothing, and the next begins a new transaction after the
-  other's commit. Each statement and each effect of the body runs again,
-  and `sql.afterCommit` drops the callbacks of a failed run: so a body of
-  the store's `transaction` holds the store's calls and pure values only,
-  and its effects outside the store go after the commit (the comment of
-  `transaction` in `packages/core/src/store.ts`). With the pick there, a
-  write sends the statements of one run. SQLite's dialect never fails with
-  `PickRaced`, so on SQLite each write runs once.
+  `StoreError` over `PickRaced`. A write inside a transaction of the
+  client that is not the store's (only a test opens one) runs once, and
+  its failure goes up. A run that failed committed nothing, and the next
+  begins a new transaction after the other's commit. The body of a write
+  is the store's own statements, so a run again repeats no effect of a
+  caller. With the pick there, a write sends the statements of one run.
+  SQLite's dialect never fails with `PickRaced`, so on SQLite each write
+  runs once.
+
+## The flat writes
+
+The store owns each transaction (`packages/core/src/store.ts`, "One event,
+one transaction"). A member that writes runs its steps in order on one
+connection, in one transaction, with no savepoint: no member calls
+another. A caller never passes an effect into a transaction. The writes of
+one event are data (`Change`, `Logged`, `Then`, `NoteWrite`,
+`OfferWrite`), which `commit` writes; `beginTurn`, `startProgram` and
+`takeIn` are the other writes of more than one step.
+
+- The steps (`sql.ts`, `storeOf`) have three shapes: rows appended (their
+  numbers made under the chat's lock), columns of one row set by its key,
+  and a transition (the row locked and read, tested, changed). A member
+  is a sequence of them (`appendStep`, `turnStep`, `settleStep` and the
+  others); a member alone runs its step in a transaction of its own.
+- An error of a step fails the whole member, and the transaction rolls
+  back: nothing in the store catches it and goes on. A step's error is the
+  `StoreError` of the member of its name (`as` in `commit`: `append`,
+  `startTurn`, `tellApproval`, ...), so a caller sees which write failed.
+- An interrupted member rolls back (Effect's `withTransaction`), and
+  leaves no transaction open: the next write of the chat takes the lock.
+- `store.test.ts`, "The writes of one event: all or none", proves it: for
+  each event, it breaks each write of its commit in turn, and reads from a
+  second connection that nothing changed and the lock is free; and it
+  interrupts a commit between two writes.
 
 ## The chat's database
 

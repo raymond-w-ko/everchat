@@ -26,10 +26,11 @@
 //   empty), with its arguments from the generator and from the chat that
 //   the sequence made (a row's number that is there, one that is not, one
 //   of another kind), read from SQLite's store before the step; and, one
-//   time in ten, the step before it again. The store's `transaction` runs
-//   two writes, of which the second fails (`failing`). A `say` is a keyed
-//   message as the program writes it: its `append` and its `accepted`
-//   event in one `transaction`. Each seed has a focus by its number
+//   time in ten, the step before it again. A `commit` writes the parts of
+//   one event (`aChange`), and one time in five its last write fails (a
+//   told approval that is not there). A `say` is a keyed message as the
+//   program writes it: a `commit` of its pages and its `accepted` event.
+//   Each seed has a focus by its number
 //   (`FOCI`: the approvals, the wake-ups, the tree, the turns, the
 //   messages), whose steps take the ways of its rows more often (`WAYS`,
 //   `next`): a function's call to `pendCall`, an approval answered, started,
@@ -102,6 +103,7 @@ import {
   type Approval,
   ApprovalStatus,
   type Call,
+  type Change,
   Chats,
   Kind,
   type LaunchInput,
@@ -111,6 +113,7 @@ import {
   SENDER_KEY,
   type Store,
   StoreError,
+  type Then,
   TOLD,
   type Turn,
   WAIT,
@@ -128,8 +131,10 @@ import { errnoOf } from "./session.ts"
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
 
-// The steps of a seed, and the seeds of one case.
-const STEPS = 40
+// The steps of a seed, and the seeds of one case. 50 steps: at 40, with
+// the members of the flat writes in the bag, some floors of the reach
+// (below) were not met.
+const STEPS = 50
 const GROUP = 10
 
 // What the seeds reach: at least this share of them (20 of the 100
@@ -426,7 +431,14 @@ type Generator = (c: Context_) => ReadonlyArray<unknown>
 
 // One generator for each member that writes: its arguments.
 const GENERATORS: Record<Member, Generator> = {
-  transaction: () => [], // `generate` makes its two calls
+  commit: (c) => [aChange(c)],
+  beginTurn: (c) => [{ head: c.random.pick(["{}", ...TEXTS]), ...aCeiling(c.random) }, c.random.pick([0, c.seen.count, MAX, -1])],
+  startProgram: (c) => [{ turn: anId(c.random, turnIds(c), callIds(c)), vendorId: `call_${c.seen.calls.length}`, fn: "run", input: c.random.pick(TEXTS) }],
+  takeIn: (c) => [
+    prefer(c.random, c.seen.turns.filter((turn) => turn.status === "running").map((turn) => turn.id), turnIds(c), callIds(c)),
+    c.random.pick(TEXTS),
+    c.random.pick([-1, 0, 1, c.seen.count - 1, c.seen.count, MAX])
+  ],
   setPick: ({ random }) => [random.pick(PICKS)],
   setGoal: ({ random }) => [random.pick([null, ...TEXTS])],
   setDraft: ({ random }) => [random.pick([null, ...TEXTS])],
@@ -666,7 +678,10 @@ const say: Generator = (c) => {
 // How often the generator calls each member, and `say` (`SAY`), of a sum
 // of about 60.
 const WEIGHTS: Record<Member, number> = {
-  transaction: 1,
+  commit: 1,
+  beginTurn: 1,
+  startProgram: 1,
+  takeIn: 1,
   setPick: 1,
   setGoal: 1,
   setDraft: 1,
@@ -706,18 +721,60 @@ const SAY = 4
 const MEMBERS = Object.keys(GENERATORS) as Array<Member>
 const BAG: ReadonlyArray<Name> = [...MEMBERS.flatMap((member) => Array.from({ length: WEIGHTS[member] }, () => member)), ...Array.from({ length: SAY }, () => "say" as const)]
 
-// A write that fails, for the second call of a `transaction`: a node
-// that is there, a key that is there, a call or an approval that is not.
-const failing = (c: Context_, at: number): Step => {
-  const choices: Array<Step> = [
-    { at, member: "tellApproval", args: [MAX, 0] },
-    { at, member: "pendCall", args: [MAX, "approval {n}"] },
-    { at, member: "startTurn", args: [{ pick: PICK, head: "{}", firstMsg: 0, steps: 1 }] },
-    { at, member: "makeWake", args: [{ text: "", zone: "UTC", first: c.now, at: c.now }, 20] }
-  ]
-  if (c.seen.nodes.length > 0) choices.push({ at, member: "putNodes", args: [[{ l: c.seen.nodes[0]![0], i: c.seen.nodes[0]![1], text: "again" }]] })
-  if (c.keys.length > 0) choices.push({ at, member: "append", args: [[{ kind: "user", text: "again" }], c.random.pick(c.keys)] })
-  return c.random.pick(choices)
+// A write of a commit's event, from the generator of its member alone; a
+// told approval comes only as the commit's failing write, or as an offer's
+// write, so that the seeds keep approvals not told (`LISTS`).
+const aThen = (c: Context_): Then => {
+  const kind = c.random.pick(["endTurn", "endCall", "addTurnItem", "addUsage", "settleWake", "stopWake", "setWakeups"] as const)
+  const [a, b, d] = GENERATORS[kind](c) as [never, never, never]
+  switch (kind) {
+    case "endTurn":
+      return { _tag: kind, turn: a, status: b, why: d ?? null }
+    case "endCall":
+      return { _tag: kind, call: a, end: b }
+    case "addTurnItem":
+      return { _tag: kind, turn: a, kind: b, body: d }
+    case "addUsage":
+      return { _tag: kind, usage: a }
+    case "settleWake":
+      return { _tag: kind, wake: a, turn: b, end: d }
+    case "stopWake":
+      return { _tag: kind, wake: a, why: b, call: d }
+    case "setWakeups":
+      return { _tag: kind, on: a }
+  }
+}
+
+// A commit's parts: messages (one at least where its event needs its first
+// page), at times a node, a view and a usage, and an event: none, logged
+// with its writes, a person's accepted message that starts a turn or not,
+// or an offer with its write. One time in five its last write fails: a told
+// approval that is not there.
+const aChange = (c: Context_): Change => {
+  const { random } = c
+  const event = random.pick(["none", "logged", "logged", "accepted", "offered"] as const)
+  const messages = Array.from({ length: random.pick(event === "accepted" || event === "offered" ? [1, 1, 2] : [0, 1, 1, 2]) }, () => newMessage(c))
+  const fails = chance(random, 0.2) && messages.length > 0
+  const then = [...Array.from({ length: between(random, 0, 2) }, () => aThen(c)), ...(fails ? [{ _tag: "tellApproval" as const, approval: MAX }] : [])]
+  const turn = () => ({ head: random.pick(["{}", ...TEXTS]), ...aCeiling(random) })
+  const offerWrite = (): Change["event"] => {
+    const [wake, , read] = GENERATORS.fireWake(c) as [number, number, { pending: number; missed: number }]
+    return { _tag: "offered", turn: turn(), write: chance(random, 0.5) ? { _tag: "fireWake", wake, read } : { _tag: "tellApproval", approval: GENERATORS.tellApproval(c)[0] as number } }
+  }
+  return {
+    messages,
+    key: messages.length > 0 && chance(random, 0.3) ? aKey(c) : null,
+    nodes: chance(random, 0.2) ? GENERATORS.putNodes(c)[0] as Change["nodes"] : [],
+    views: [],
+    usage: chance(random, 0.3) ? GENERATORS.addUsage(c) as Change["usage"] : [],
+    event: event === "none"
+      ? null
+      : event === "logged"
+      ? { _tag: "logged", then }
+      : event === "accepted"
+      ? { _tag: "accepted", turn: chance(random, 0.5) ? turn() : null }
+      : offerWrite()
+  }
 }
 
 // The clock's moves between two steps, from the one before: none, a
@@ -797,32 +854,18 @@ const next = (c: Context_): Name => {
 const generate = (c: Context_, at: number): Step => {
   const member = next(c)
   if (member === "say") return { at, member, args: say(c) }
-  if (member === "transaction") {
-    let first: Name = c.random.pick(BAG)
-    while (first === "transaction" || first === "say") first = c.random.pick(BAG)
-    return { at, member, args: [{ at, member: first, args: GENERATORS[first](c) }, failing(c, at)] }
-  }
   return { at, member, args: GENERATORS[member](c) }
 }
 
 // Runs a step's call on a store.
 const apply = (store: StoreService, step: Step): Effect.Effect<unknown, unknown> => {
-  if (step.member === "transaction") {
-    const [first, second] = step.args as [Step, Step]
-    return store.transaction(Effect.andThen(apply(store, first), apply(store, second)))
-  }
   if (step.member === "pendCall") {
     const [id, template] = step.args as [number, string]
     return store.pendCall(id, (n) => template.replaceAll("{n}", String(n)))
   }
   if (step.member === "say") {
     const [messages, key] = step.args as [ReadonlyArray<NewMessage>, string]
-    return store.transaction(Effect.flatMap(store.append(messages, key), (written) => {
-      const first = written[0]
-      const last = written.at(-1)
-      if (first === undefined || last === undefined) return Effect.die(new Error("a keyed message logged no page"))
-      return store.addEvent({ type: "accepted", msg: first.i, msgLast: last.i })
-    }))
+    return store.commit({ messages, key, nodes: [], views: [], usage: [], event: { _tag: "accepted", turn: null } })
   }
   const member = store[step.member] as (...args: ReadonlyArray<unknown>) => Effect.Effect<unknown, unknown>
   return member(...step.args)

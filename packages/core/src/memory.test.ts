@@ -31,7 +31,11 @@ import {
   task
 } from "./memory.ts"
 import { storeLayer } from "@everchat/sqlite/bun"
-import { Store, StoreError } from "./store.ts"
+import { type Logged, Store, StoreError } from "./store.ts"
+
+// The event of a message that the turn loop logs: each page with its own
+// `message` event, and nothing more.
+const LOGGED: Logged = { _tag: "logged", then: [] }
 
 // A text that makes a message of exactly `n` bytes as the model reads it
 // (`user: ` is 6 bytes).
@@ -357,10 +361,11 @@ test("a compaction is busy until its write is done: while the store holds its no
     Store.useSync((store) =>
       Store.of({
         ...store,
-        putNodes: (nodes) =>
-          answered
-            ? Effect.andThen(Deferred.succeed(writing, undefined), Effect.andThen(Deferred.await(release), store.putNodes(nodes)))
-            : store.putNodes(nodes)
+        // The commit of a change that writes nodes (store.ts, `Change`).
+        commit: (change) =>
+          answered && change.nodes.length > 0
+            ? Effect.andThen(Deferred.succeed(writing, undefined), Effect.andThen(Deferred.await(release), store.commit(change)))
+            : store.commit(change)
       }))
   ).pipe(Layer.provide(storeLayer(file, options())))
   await Effect.runPromise(
@@ -397,8 +402,8 @@ test("a failed write of a long message starts no compaction and leaves no work: 
       Store.useSync((store) =>
         Store.of({
           ...store,
-          transaction: (effect) =>
-            Effect.suspend(() => fail.on ? Effect.fail(new StoreError({ op: "transaction", cause: "disk full" })) : store.transaction(effect))
+          commit: (change) =>
+            Effect.suspend(() => fail.on ? Effect.fail(new StoreError({ op: "commit", cause: "disk full" })) : store.commit(change))
         }))
     ).pipe(Layer.provide(storeLayer(file, options())))
 
@@ -601,9 +606,9 @@ test("`pushWith` with a key writes it on the message's first page only; with non
   const paste = Array.from({ length: 900 }, (_, n) => "line " + n + " " + "p".repeat(40)).join("\n") // two pages
   await withMemory(file, recorder().layer, Effect.gen(function*() {
     const memory = yield* Memory
-    const [written] = yield* memory.pushWith([{ kind: "user", text: paste }], () => Effect.void, "key-1")
-    assert.deepStrictEqual(written.map((message) => message.i), [0, 1])
-    yield* memory.pushWith([{ kind: "user", text: "no key" }], () => Effect.void)
+    const written = yield* memory.pushWith([{ kind: "user", text: paste }], LOGGED, "key-1")
+    assert.deepStrictEqual(written.messages.map((message) => message.i), [0, 1])
+    yield* memory.pushWith([{ kind: "user", text: "no key" }], LOGGED)
     yield* memory.push([{ kind: "user", text: "nor here" }])
   }))
   assert.deepStrictEqual(rows(file, "select i, sender_key from everchat_msg order by i"), [
@@ -618,15 +623,14 @@ test("`pushWith` with a key writes it on the message's first page only; with non
 // which refuses it, and the caller gets that failure (lead, ec-p8n7o, 3).
 test("`pushWith` with a key and no message reaches the store, which refuses it, and the caller gets the store's error", async () => {
   const file = newFile()
-  let also = 0
   const error = await withMemory(file, recorder().layer, Effect.gen(function*() {
     const memory = yield* Memory
-    return yield* Effect.flip(memory.pushWith([], () => Effect.sync(() => (also += 1)), "key-1"))
+    return yield* Effect.flip(memory.pushWith([], LOGGED, "key-1"))
   }))
   assert.ok(error instanceof StoreError)
   assert.equal(error.op, "append")
   assert.equal(String(error.cause), "Error: the sender's key has no message")
-  assert.equal(also, 0)
+  assert.deepStrictEqual(rows(file, "select count(*) as n from everchat_event"), [{ n: 0 }])
   assert.deepStrictEqual(rows(file, "select count(*) as n from everchat_msg"), [{ n: 0 }])
 })
 
@@ -643,19 +647,18 @@ test("a `pushWith` that waits for the lock behind a held write and is interrupte
   const file = newFile()
   const inside = Deferred.makeUnsafe<void>()
   const gate = Deferred.makeUnsafe<void>()
-  // The store holds the append of the message "held" until the test lets it go.
+  // The store holds the commit of the message "held" until the test lets it go.
   const holding = Layer.effect(
     Store,
     Store.useSync((store) =>
       Store.of({
         ...store,
-        append: (messages, key) =>
-          messages[0]?.text === "held"
-            ? Effect.andThen(Deferred.succeed(inside, undefined), Effect.andThen(Deferred.await(gate), store.append(messages, key)))
-            : store.append(messages, key)
+        commit: (change) =>
+          change.messages[0]?.text === "held"
+            ? Effect.andThen(Deferred.succeed(inside, undefined), Effect.andThen(Deferred.await(gate), store.commit(change)))
+            : store.commit(change)
       }))
   ).pipe(Layer.provide(storeLayer(file, options())))
-  let also = 0
   let then = 0
   const got = await Effect.runPromise(
     Effect.gen(function*() {
@@ -663,7 +666,7 @@ test("a `pushWith` that waits for the lock behind a held write and is interrupte
       const holder = yield* Effect.forkChild(memory.push([{ kind: "user", text: "held" }]))
       yield* Deferred.await(inside)
       const waiter = yield* Effect.forkChild(
-        memory.pushWith([{ kind: "user", text: "cut" }], () => Effect.sync(() => (also += 1)), "key-1", () => Effect.sync(() => (then += 1)))
+        memory.pushWith([{ kind: "user", text: "cut" }], LOGGED, "key-1", () => Effect.sync(() => (then += 1)))
       )
       yield* ticks
       assert.equal(waiter.pollUnsafe(), undefined)
@@ -677,8 +680,8 @@ test("a `pushWith` that waits for the lock behind a held write and is interrupte
       const state = yield* memory.state
       yield* Deferred.succeed(gate, undefined)
       yield* Fiber.join(holder)
-      const [again] = yield* memory.pushWith([{ kind: "user", text: "again" }], () => Effect.void, "key-1")
-      return { count: state.count, again: again.map((message) => message.i), after: (yield* memory.state).count }
+      const again = yield* memory.pushWith([{ kind: "user", text: "again" }], LOGGED, "key-1")
+      return { count: state.count, again: again.messages.map((message) => message.i), after: (yield* memory.state).count }
     }).pipe(
       // A failed check lets the write go too, so the layer can close.
       Effect.ensuring(Deferred.succeed(gate, undefined)),
@@ -687,7 +690,7 @@ test("a `pushWith` that waits for the lock behind a held write and is interrupte
   )
   // The holder's message only: the cut change never ran.
   assert.equal(got.count, 1)
-  assert.equal(also + then, 0)
+  assert.equal(then, 0)
   assert.deepStrictEqual(got.again, [1])
   assert.equal(got.after, 2)
   assert.deepStrictEqual(rows(file, "select i, text, sender_key from everchat_msg order by i"), [
@@ -696,20 +699,35 @@ test("a `pushWith` that waits for the lock behind a held write and is interrupte
   ])
 })
 
+// The store, with its commit held, before it writes, for each change whose
+// first message is `text`: `inside` is done when one is held, and it goes
+// on when `gate` is done; each commit is kept in `seen`, by its first text.
+const holdingAt = (file: string, text: string, inside: Deferred.Deferred<void>, gate: Deferred.Deferred<void>, seen: Array<unknown> = []) =>
+  Layer.effect(
+    Store,
+    Store.useSync((store) =>
+      Store.of({
+        ...store,
+        commit: (change) =>
+          Effect.andThen(
+            Effect.sync(() => seen.push("commit " + (change.messages[0]?.text ?? ""))),
+            change.messages[0]?.text === text ? Effect.andThen(Deferred.succeed(inside, undefined), Effect.andThen(Deferred.await(gate), store.commit(change))) : store.commit(change)
+          )
+      }))
+  ).pipe(Layer.provide(storeLayer(file, options())))
+
 test("an interruption that comes after the body of `pushWith` began does not cut it: the write commits and `then` runs before the interruption ends it", async () => {
   const file = newFile()
   const inside = Deferred.makeUnsafe<void>()
   const gate = Deferred.makeUnsafe<void>()
   const seen: Array<string> = []
-  const exit = await withMemory(
-    file,
-    recorder().layer,
+  const exit = await Effect.runPromise(
     Effect.gen(function*() {
       const memory = yield* Memory
-      // `also` runs in the body, inside the write's transaction.
+      // The store holds the commit, in the body of the memory's change.
       const writer = yield* Effect.forkChild(memory.pushWith(
         [{ kind: "user", text: "whole" }],
-        () => Effect.andThen(Deferred.succeed(inside, undefined), Deferred.await(gate)),
+        LOGGED,
         null,
         () => Effect.sync(() => seen.push("then"))
       ))
@@ -720,48 +738,59 @@ test("an interruption that comes after the body of `pushWith` began does not cut
       yield* Deferred.succeed(gate, undefined)
       yield* Fiber.join(stopping)
       return yield* Fiber.await(writer)
-    }).pipe(Effect.ensuring(Deferred.succeed(gate, undefined)))
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(gate, undefined)),
+      Effect.provide(Memory.layer.pipe(Layer.provide(holdingAt(file, "whole", inside, gate)), Layer.provide(recorder().layer)))
+    )
   )
   assert.ok(Exit.hasInterrupts(exit))
   assert.deepStrictEqual(seen, ["let go", "then", "interrupted"])
   assert.deepStrictEqual(rows(file, "select i, text from everchat_msg"), [{ i: 0, text: "whole" }])
 })
 
-test("`then` runs after the commit, gets the pages and what `also` gave, and ends before the next change's body starts", async () => {
+test("`then` runs after the commit, gets what the store wrote (the pages, their events), and ends before the next change's body starts", async () => {
   const file = newFile()
   const inside = Deferred.makeUnsafe<void>()
   const gate = Deferred.makeUnsafe<void>()
+  const never = Deferred.makeUnsafe<void>()
   const seen: Array<unknown> = []
-  await withMemory(
-    file,
-    recorder().layer,
+  await Effect.runPromise(
     Effect.gen(function*() {
       const memory = yield* Memory
+      seen.length = 0
       const first = yield* Effect.forkChild(memory.pushWith(
         [{ kind: "user", text: "first" }],
-        (written) => Effect.succeed(written.length * 10),
+        LOGGED,
         null,
-        (written, more) =>
+        (committed) =>
           Effect.gen(function*() {
             // Another connection reads the file: the rows are committed.
-            seen.push({ rows: rows(file, "select i, text from everchat_msg"), written: written.map((message) => [message.i, message.text]), more })
+            seen.push({
+              rows: rows(file, "select i, text from everchat_msg"),
+              written: committed.messages.map((message) => [message.i, message.text]),
+              events: committed.events
+            })
             yield* Deferred.succeed(inside, undefined)
             yield* Deferred.await(gate)
             seen.push("then ends")
           })
       ))
       yield* Deferred.await(inside)
-      const next = yield* Effect.forkChild(memory.pushWith([{ kind: "user", text: "next" }], () => Effect.sync(() => seen.push("next body"))))
+      const next = yield* Effect.forkChild(memory.pushWith([{ kind: "user", text: "next" }], LOGGED))
       yield* ticks
       yield* Deferred.succeed(gate, undefined)
       yield* Fiber.join(first)
       yield* Fiber.join(next)
-    }).pipe(Effect.ensuring(Deferred.succeed(gate, undefined)))
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(gate, undefined)),
+      Effect.provide(Memory.layer.pipe(Layer.provide(holdingAt(file, "none", never, never, seen)), Layer.provide(recorder().layer)))
+    )
   )
   assert.deepStrictEqual(seen, [
-    { rows: [{ i: 0, text: "first" }], written: [[0, "first"]], more: 10 },
+    "commit first",
+    { rows: [{ i: 0, text: "first" }], written: [[0, "first"]], events: [1] },
     "then ends",
-    "next body"
+    "commit next"
   ])
 })
 
@@ -774,8 +803,8 @@ test("a `pushWith` whose write fails does not run `then`", async () => {
     Store.useSync((store) =>
       Store.of({
         ...store,
-        transaction: (effect) =>
-          Effect.suspend(() => fail ? Effect.fail(new StoreError({ op: "transaction", cause: "disk full" })) : store.transaction(effect))
+        commit: (change) =>
+          Effect.suspend(() => fail ? Effect.fail(new StoreError({ op: "commit", cause: "disk full" })) : store.commit(change))
       }))
   ).pipe(Layer.provide(storeLayer(file, options())))
   let then = 0
@@ -783,7 +812,7 @@ test("a `pushWith` whose write fails does not run `then`", async () => {
     Effect.gen(function*() {
       const memory = yield* Memory
       fail = true
-      return yield* Effect.flip(memory.pushWith([{ kind: "user", text: "lost" }], () => Effect.void, null, () => Effect.sync(() => (then += 1))))
+      return yield* Effect.flip(memory.pushWith([{ kind: "user", text: "lost" }], LOGGED, null, () => Effect.sync(() => (then += 1))))
     }).pipe(Effect.provide(Memory.layer.pipe(Layer.provide(faulty), Layer.provide(recorder().layer))))
   )
   assert.ok(error instanceof StoreError)
@@ -853,8 +882,8 @@ test("a write that fails stops the memory for good, and the database keeps the l
     Store.useSync((store) =>
       Store.of({
         ...store,
-        transaction: (effect) =>
-          Effect.suspend(() => fail ? Effect.fail(new StoreError({ op: "transaction", cause: "disk full" })) : store.transaction(effect))
+        commit: (change) =>
+          Effect.suspend(() => fail ? Effect.fail(new StoreError({ op: "commit", cause: "disk full" })) : store.commit(change))
       }))
   ).pipe(Layer.provide(storeLayer(file, options())))
   await Effect.runPromise(
@@ -906,10 +935,11 @@ test("cut: with one compaction's write holding the lock and others waiting for i
     Store.useSync((store) =>
       Store.of({
         ...store,
-        putNodes: (nodes) => {
-          if (held || answers === 0) return store.putNodes(nodes)
+        // The commit of a change that writes nodes (store.ts, `Change`).
+        commit: (change) => {
+          if (held || answers === 0 || change.nodes.length === 0) return store.commit(change)
           held = true
-          return Effect.andThen(Deferred.succeed(writing, undefined), Effect.andThen(Deferred.await(release), store.putNodes(nodes)))
+          return Effect.andThen(Deferred.succeed(writing, undefined), Effect.andThen(Deferred.await(release), store.commit(change)))
         }
       }))
   ).pipe(Layer.provide(storeLayer(file, options())))
@@ -996,9 +1026,9 @@ for (const budget of [16, 32, 256, undefined]) {
         Store.useSync((store) =>
           Store.of({
             ...store,
-            append: (messages, key) =>
-              Effect.tap(store.append(messages, key), () => Effect.sync(() => {
-                if (armed) Deferred.doneUnsafe(ready, Exit.void)
+            commit: (change) =>
+              Effect.tap(store.commit(change), () => Effect.sync(() => {
+                if (armed && change.messages.length > 0) Deferred.doneUnsafe(ready, Exit.void)
               }))
           }))
       ).pipe(Layer.provide(storeLayer(file, options())))

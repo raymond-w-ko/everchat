@@ -96,8 +96,8 @@ const wrap = (real: typeof Chats.Service, w: World) =>
         return open ?? Effect.void
       }), real.store(tenant, chat, launch)), (store) => ({
         ...store,
-        append: (messages, key) =>
-          Effect.gen(function*() {
+        commit: (change) =>
+          change.messages.length === 0 ? store.commit(change) : Effect.gen(function*() {
             w.appends += 1
             const stall = w.stall
             w.stall = undefined
@@ -106,7 +106,7 @@ const wrap = (real: typeof Chats.Service, w: World) =>
               w.fail = false
               return yield* new StoreError({ op: "append", cause: new Error("the test's fault") })
             }
-            return yield* store.append(messages, key)
+            return yield* store.commit(change)
           })
       }))
   })

@@ -10,6 +10,7 @@
 
 import { expect, test } from "bun:test"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, Option } from "effect"
+import { Statement } from "effect/sql"
 import { TestClock } from "effect/testing"
 import * as path from "node:path"
 import { compactor, fakeWire, newFile, options, reply, rows } from "@everchat/local/testing"
@@ -169,6 +170,17 @@ test("a waiting fire becomes one wake message with the exact text, logged when r
   expect(lastText(wire.sent[0]!.items[0])).toEqual({ text: WAKE + "[1] due 2026-11-16 09:00 Europe/Berlin: " + TEXT, mark: true })
 })
 
+// A store that keeps each fire that a commit writes (an offer's write,
+// `fireWake`) as [the row, the turn, what was read], when it commits.
+const fires = (kept: Array<unknown>) =>
+  over((real) => ({
+    commit: (change) =>
+      Effect.tap(real.commit(change), (committed) =>
+        Effect.sync(() => {
+          if (change.event?._tag === "offered" && change.event.write._tag === "fireWake") kept.push([change.event.write.wake, committed.turn!.id, change.event.write.read])
+        }))
+  }))
+
 test("the offer: kind wake, the fire's text, the ceiling, and a write that is fireWake of the row, the turn and the slot and count read", async () => {
   const file = newFile()
   const calls: Array<unknown> = []
@@ -179,7 +191,7 @@ test("the offer: kind wake, the fire's text, the ceiling, and a write that is fi
     yield* TestClock.setTime(T0 + 2 * HOUR)
     const offer = yield* next(store)
     return offer === null ? null : { kind: offer.kind, text: offer.text, ceiling: offer.ceiling }
-  }), { store: over((real) => ({ fireWake: (...args) => Effect.andThen(Effect.sync(() => calls.push(args)), real.fireWake(...args)) })) })
+  }), { store: fires(calls) })
   expect(got).toEqual({ kind: "wake", text: "[1] due 2026-11-16 09:00 Europe/Berlin, 2 h late, 3 missed: " + TEXT, ceiling: { steps: 20, tokens: 2_000_000 } })
   // Asked, not offered: the write never ran.
   expect(calls).toEqual([])
@@ -188,7 +200,7 @@ test("the offer: kind wake, the fire's text, the ceiling, and a write that is fi
     yield* TestClock.setTime(T0 + 2 * HOUR)
     yield* (yield* Turns).ready
     yield* (yield* Turns).idle
-  }), { store: over((real) => ({ fireWake: (...args) => Effect.andThen(Effect.sync(() => fired.push(args)), real.fireWake(...args)) })) })
+  }), { store: fires(fired) })
   expect(fired).toEqual([[1, 1, { pending: T0, missed: 3 }]])
 })
 
@@ -496,14 +508,14 @@ test("off: nothing is offered, the rows not even read, also by a store whose pen
       const turns = yield* Turns
       made(yield* store.makeWake(ROUTINE, 20))
       yield* store.pendWake(1, { pending: T0, missed: 0, due: T0 + DAY })
-      yield* turns.note("The person turned the wake-ups off.", () => Effect.asVoid(store.setWakeups(false)))
+      yield* turns.note("The person turned the wake-ups off.", { _tag: "setWakeups", on: false })
       reads.length = 0
       const off = yield* next(store)
       yield* turns.ready
       yield* turns.idle
       const whileOff = { off, reads: [...reads], log: messages(file), row: wakeRow(file, 1) }
       yield* TestClock.setTime(T0 + 5 * M)
-      yield* turns.note("The person turned the wake-ups on.", () => Effect.asVoid(store.setWakeups(true)))
+      yield* turns.note("The person turned the wake-ups on.", { _tag: "setWakeups", on: true })
       yield* turns.ready
       yield* turns.idle
       return whileOff
@@ -551,7 +563,7 @@ test("a stop of the row with a waiting fire, by the person (a note's write) and 
     const turns = yield* Turns
     made(yield* store.makeWake(ROUTINE, 20))
     yield* store.pendWake(1, { pending: T0, missed: 0, due: T0 + DAY })
-    yield* turns.note("Wake-up 1 stopped by the person.", () => Effect.asVoid(store.stopWake(1, "person")))
+    yield* turns.note("Wake-up 1 stopped by the person.", { _tag: "stopWake", wake: 1, why: "person" })
     expect(yield* next(store)).toBe(null)
     yield* turns.ready
     yield* turns.idle
@@ -601,7 +613,7 @@ test("the lock, the offer first: a person's stop asked while the offer holds the
     read.hold = true
     const offer = yield* Effect.forkChild(turns.ready, { startImmediately: true })
     yield* Deferred.await(read.reached)
-    const stop = yield* Effect.forkChild(turns.note("Wake-up 1 stopped by the person.", () => Effect.asVoid(store.stopWake(1, "person"))), { startImmediately: true })
+    const stop = yield* Effect.forkChild(turns.note("Wake-up 1 stopped by the person.", { _tag: "stopWake", wake: 1, why: "person" }), { startImmediately: true })
     // Both wait: the offer for its read, the stop for the lock.
     const waiting = { offer: offer.pollUnsafe() === undefined, stop: stop.pollUnsafe() === undefined, log: messages(file) }
     yield* Deferred.succeed(read.open, undefined)
@@ -629,7 +641,7 @@ test("the lock, the stop first: the note's write held inside the loop's lock, th
     const turns = yield* Turns
     made(yield* store.makeWake(ROUTINE, 20))
     yield* store.pendWake(1, { pending: T0, missed: 0, due: T0 + DAY })
-    const stop = yield* Effect.forkChild(turns.note("Wake-up 1 stopped by the person.", () => held(write, Effect.asVoid(store.stopWake(1, "person")))), { startImmediately: true })
+    const stop = yield* Effect.forkChild(turns.note("Wake-up 1 stopped by the person.", { _tag: "stopWake", wake: 1, why: "person" }), { startImmediately: true })
     yield* Deferred.await(write.reached)
     const offer = yield* Effect.forkChild(turns.ready, { startImmediately: true })
     const waiting = { offer: offer.pollUnsafe() === undefined, stop: stop.pollUnsafe() === undefined, log: messages(file) }
@@ -638,7 +650,7 @@ test("the lock, the stop first: the note's write held inside the loop's lock, th
     yield* Fiber.join(offer)
     yield* turns.idle
     return waiting
-  }))
+  }), { store: over((real) => ({ commit: (change) => (change.event?._tag === "logged" && change.event.then.some((then) => then._tag === "stopWake") ? held(write, real.commit(change)) : real.commit(change)) })) })
   expect(got).toEqual({ offer: true, stop: true, log: [] })
   expect(messages(file)).toEqual(["0 note -"])
   expect(turnRows(file)).toEqual([])
@@ -692,8 +704,14 @@ test("a crash in a fire: a store fault after the message, before the commit: no 
     const said = yield* Effect.exit(turns.say("hello"))
     return { ready: failure(ready), said: failure(said), ...after }
   }), {
+    // The fire's last statement, its update, fails: after the message and
+    // the fire's read, before the commit.
     store: over((real) => ({
-      fireWake: (...args) => Effect.andThen(real.fireWake(...args), Effect.fail(new StoreError({ op: "fireWake", cause: new Error("the disk failed") })))
+      commit: (change) =>
+        change.event?._tag === "offered"
+          ? Effect.provideService(real.commit(change), Statement.CurrentTransformer, (statement, make) =>
+            Effect.sync(() => (statement.compile()[0].trimStart().startsWith("update everchat_wake") ? make.unsafe("insert into the_disk_failed values (1)") : statement)))
+          : real.commit(change)
     }))
   })
   expect(got).toEqual({

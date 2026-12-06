@@ -19,7 +19,7 @@ import { noFileLayer } from "./limit.ts"
 import { Memory } from "./memory.ts"
 import type { Item, Reply, Request } from "./request.ts"
 import { Sandbox } from "./sandbox.ts"
-import { Store, StoreError, WAIT } from "./store.ts"
+import { type Change, Store, StoreError, WAIT } from "./store.ts"
 import { LATE, Source, Turns } from "./turn.ts"
 
 // The gated function: a send to someone.
@@ -205,6 +205,14 @@ const at = (ms: number) => <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Eff
   Effect.clockWith((real) =>
     Effect.provideService(effect, Clock.Clock, Object.assign(Object.create(real) as Clock.Clock, { currentTimeMillisUnsafe: () => ms, currentTimeMillis: Effect.succeed(ms) }))
   )
+
+// Whether a commit tells an approval: a note's write, or an offer's
+// (store.ts, `NoteWrite`, `OfferWrite`).
+const tells = (change: Change) =>
+  change.event !== null &&
+  (change.event._tag === "logged"
+    ? change.event.then.some((one) => one._tag === "tellApproval")
+    : change.event._tag === "offered" && change.event.write._tag === "tellApproval")
 
 // A store whose `startApproval` marks `tried[k]` when its k-th call has
 // written.
@@ -621,7 +629,8 @@ test("the source offers only a run's end: a no, an expiry, a pending and a yes r
     // Told (the write marks the row; it reads no turn): the source has
     // nothing more, though 1 and 2 are not told.
     const page = (yield* store.messages(0, 1))[0]!
-    yield* offer!.write(page, undefined as never)
+    assert.deepStrictEqual(offer?.write, { _tag: "tellApproval", approval: 5 })
+    yield* store.tellApproval(5, page.i)
     assert.equal(yield* source.next, null)
     assert.deepStrictEqual((yield* store.untoldApprovals()).map((one) => [one.id, one.status]), [[1, "no"], [2, "expired"]])
   }), { approvals: false })
@@ -752,9 +761,10 @@ for (const kind of ["no", "expiry"] as const) {
         const store = yield* Store
         return Store.of({
           ...store,
-          tellApproval: (n, msg) =>
+          // The commit of a note that tells an approval (`NoteWrite`).
+          commit: (change) =>
             Effect.suspend(() => {
-              if (!fail) return store.tellApproval(n, msg)
+              if (!fail || !tells(change)) return store.commit(change)
               fail = false
               return Effect.fail(new StoreError({ op: "tellApproval", cause: new Error("refused") }))
             })
@@ -860,10 +870,12 @@ test("the source offers the oldest run that ended and is not told: of 1 and 2 do
     const page = (yield* store.messages(0, 1))[0]!
     const first = yield* source.next
     assert.equal(first?.text, "Approval 1: acme.send({\"to\":\"ada@example.com\",\"text\":\"hello\"}) ran after a yes by Ada.\nResult:\nsent 1")
-    yield* first!.write(page, undefined as never)
+    assert.deepStrictEqual(first?.write, { _tag: "tellApproval", approval: 1 })
+    yield* store.tellApproval(1, page.i)
     const second = yield* source.next
     assert.equal(second?.text, "Approval 2: acme.send({\"to\":\"ada@example.com\",\"text\":\"hello\"}) ran after a yes by Ada.\nResult:\nsent 2")
-    yield* second!.write(page, undefined as never)
+    assert.deepStrictEqual(second?.write, { _tag: "tellApproval", approval: 2 })
+    yield* store.tellApproval(2, page.i)
     assert.equal(yield* source.next, null)
   }), { approvals: false })
   assert.equal(fn.state.runs.length, 0)
@@ -932,7 +944,10 @@ test("a recorded no whose note fails: the answer is given as no, the note is not
     Store,
     Effect.gen(function*() {
       const store = yield* Store
-      return Store.of({ ...store, tellApproval: () => Effect.fail(new StoreError({ op: "tellApproval", cause: new Error("refused") })) })
+      return Store.of({
+        ...store,
+        commit: (change) => (tells(change) ? Effect.fail(new StoreError({ op: "tellApproval", cause: new Error("refused") })) : store.commit(change))
+      })
     })
   )
   const logs: Array<{ readonly level: string; readonly message: unknown }> = []
@@ -1050,14 +1065,27 @@ test("a yes wakes the worker before the expiry of the others: with an expiry at 
 // A comparison (`everturn help comparison`): `waiting` (approval.ts, its
 // test at Effect's `Clock`) against the store's two tests of the 7 days,
 // `expireApprovals` and `answerApproval`, on seeded pairs of a row's
-// `created` and a time `now`. The relation: approval 1 is listed by
-// `waiting` exactly when `expireApprovals` expires nothing and
-// `answerApproval` records the answer (not `expired`). The store's writes
-// run in a transaction that is rolled back, and the row is set again before
-// each pair. Seeds 0x9a08e and 0x5eed7; 64 pairs each, of which the first
-// 32 take each offset of OFFSETS in turn and the rest a random one; about
-// 1 s. A failure names the seed, the pair and its numbers.
+// `created` and a time `now`. Each pair has two rows of its own, copies of
+// approval 1 (each with a copy of its call) made `pending` at `created` by
+// plain SQL: a row is listed by `waiting` exactly when `expireApprovals`
+// does not expire the first and `answerApproval`, before it, records the
+// answer to the second (not `expired`). Seeds 0x9a08e and 0x5eed7; 64 pairs each, of
+// which the first 32 take each offset of OFFSETS in turn and the rest a
+// random one; about 1 s. A failure names the seed, the pair and its
+// numbers.
 const OFFSETS = [-WAIT - 1, -WAIT, -1, 0, 1, WAIT - 1, WAIT, WAIT + 1]
+
+// A copy of the row `from` of `table` (by its `n`), as the row `to`, with
+// the columns of `set` over it, by plain SQL.
+const copyRow = (file: string, table: string, from: number, to: number, set: Record<string, string | number | null>) => {
+  const columns = rows<{ name: string }>(file, `select name from pragma_table_info('${table}')`).map((one) => one.name)
+  const given = (name: string) => name === "n" || Object.hasOwn(set, name)
+  const values = columns.filter(given).map((name) => (name === "n" ? to : set[name]!))
+  write(file, `insert into ${table} (${columns.join(", ")}) select ${columns.map((name) => (given(name) ? "?" : name)).join(", ")} from ${table} where n = ?`, [
+    ...values,
+    from
+  ] as Array<string | number>)
+}
 
 test("comparison: waiting agrees with the store's expireApprovals and answerApproval on the 7 days, on seeded created and now times, future created times among them, at WAIT - 1, WAIT and WAIT + 1", async () => {
   const file = newFile()
@@ -1067,7 +1095,9 @@ test("comparison: waiting agrees with the store's expireApprovals and answerAppr
     const service = yield* Approvals
     const store = yield* Store
     const base = yield* Clock.currentTimeMillis
+    let seeds = -1
     for (const seed of [0x9a08e, 0x5eed7]) {
+      seeds += 1
       let state = seed
       const random = () => {
         state = (Math.imul(state, 1664525) + 1013904223) >>> 0
@@ -1079,24 +1109,20 @@ test("comparison: waiting agrees with the store's expireApprovals and answerAppr
         const offset = k < 32 ? OFFSETS[k % OFFSETS.length]! : random() % (4 * WAIT) - 2 * WAIT
         const now = created + offset
         const named = `seed 0x${seed.toString(16)} pair ${k}: created ${created}, now ${now} (now - created = ${offset}, WAIT ${WAIT})`
-        write(file, "update everchat_approval set status = 'pending', created = ?, answered = null, who = null, answer = null, updated = ? where n = 1", [created, created])
+        const [first, second] = [2 + 2 * (k + 64 * seeds), 3 + 2 * (k + 64 * seeds)]
+        for (const n of [first, second]) {
+          copyRow(file, "everchat_call", callsOf(file, [1])[0]!, 1000 + n, {})
+          copyRow(file, "everchat_approval", 1, n, { call: 1000 + n, status: "pending", created, updated: created, answered: null, who: null, answer: null })
+        }
         const before = approvals(file)
-        const listed = (yield* at(now)(service.waiting)).some((one) => one.id === 1)
+        const waiting = (yield* at(now)(service.waiting)).map((one) => one.id)
+        const listed = waiting.includes(first)
+        assert.equal(waiting.includes(second), listed, named)
         assert.deepStrictEqual(approvals(file), before, "waiting wrote, " + named)
-        const expired = yield* Effect.result(store.transaction(Effect.gen(function*() {
-          const rows = yield* at(now)(store.expireApprovals())
-          return yield* Effect.fail({ rolledBack: rows.map((one) => one.id) })
-        })))
-        const answered = yield* Effect.result(store.transaction(Effect.gen(function*() {
-          const got = yield* at(now)(store.answerApproval(1, NO))
-          return yield* Effect.fail({ rolledBack: got._tag })
-        })))
-        assert.deepStrictEqual(
-          { listed, expired: expired._tag === "Failure" ? expired.failure : expired, answered: answered._tag === "Failure" ? answered.failure : answered },
-          { listed, expired: { rolledBack: listed ? [] : [1] }, answered: { rolledBack: listed ? "answered" : "expired" } },
-          named
-        )
-        assert.deepStrictEqual(approvals(file), before, "a write was not rolled back, " + named)
+        // The answer first: the expiry would expire the second row too.
+        const answered = (yield* at(now)(store.answerApproval(second, NO)))._tag
+        const expired = (yield* at(now)(store.expireApprovals())).some((one) => one.id === first)
+        assert.deepStrictEqual({ listed, expired, answered }, { listed, expired: !listed, answered: listed ? "answered" : "expired" }, named)
       }
     }
   }))

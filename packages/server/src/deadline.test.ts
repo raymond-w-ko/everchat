@@ -20,8 +20,8 @@
 // Each call of the store waits a given time on the TestClock before it runs,
 // cannot be interrupted while it waits or runs, and fails with `StoreError`
 // when its wait would pass the limit `store` (it then fails at `store`). A
-// transaction and a snapshot are one call: the calls inside them do not
-// wait again. Three calls that the store's service does not show are
+// snapshot is one call: the calls inside it do not wait again (each write
+// of the store is one member, so one call: a log's is `commit`). Three calls that the store's service does not show are
 // modelled as calls too: the launch row's write (`Chats.store`, "launch"),
 // the end of the launch row when the loaded chat's scope closes ("launch
 // end"), and the flush of the diagnostics batch at that close
@@ -90,7 +90,7 @@ interface Model {
 
 const model = (): Model => ({ wait: () => 0, trace: [], dues: [], loaded: () => false })
 
-// True inside a transaction or a snapshot of the model: a call there waits
+// True inside a snapshot of the model: a call there waits
 // no more.
 const InCall = Context.Reference<boolean>("test/deadline/InCall", { defaultValue: () => false })
 
@@ -122,7 +122,7 @@ const slow = <A, E, R>(m: Model, op: string, effect: Effect.Effect<A, E, R>): Ef
 const slowStore = (m: Model, store: typeof Store.Service): typeof Store.Service => {
   const wrapped: Record<string, unknown> = {}
   for (const [name, value] of Object.entries(store)) {
-    if (name === "transaction" || name === "snapshot") {
+    if (name === "snapshot") {
       wrapped[name] = (body: Effect.Effect<unknown, unknown, unknown>) =>
         slow(m, name, (store[name] as (b: typeof body) => typeof body)(Effect.provideService(body, InCall, true)))
     } else if (typeof value === "function") {
@@ -392,7 +392,7 @@ test("the lock, for a log whose append takes nearly store: free at lock + store 
       return []
     }))
   near(got.freed, DEFAULTS.lock + STORE)
-  expect(got.trace).toContain("transaction 19.990-24.989")
+  expect(got.trace).toContain("commit 19.990-24.989")
 })
 
 test("the lock, for a load that is stopped at its deadline: free at lock + 4 × store (40 s)", async () => {
@@ -413,7 +413,7 @@ test("the lock, for a log whose write fails: free at lock + 4 × store (40 s)", 
       let failed = false
       m.wait = (op, start, loaded) => {
         if (!loaded) return fill(t0 + 19_990, start)
-        if (op === "transaction" && !failed) {
+        if (op === "commit" && !failed) {
           failed = true
           return STORE
         }
@@ -422,7 +422,7 @@ test("the lock, for a log whose write fails: free at lock + 4 × store (40 s)", 
       return []
     }))
   near(got.freed, DEFAULTS.lock + 4 * STORE)
-  expect(got.trace).toContain("transaction 19.990-24.990!")
+  expect(got.trace).toContain("commit 19.990-24.990!")
 })
 
 test("a request's place and its holder, for a log: free at request + store after its head (35 s)", async () => {
@@ -506,8 +506,8 @@ for (const budget of [undefined, 256, 512, 1024, 2000, 2100]) {
     // way, it ends with the turn's call and the close goes on at 29.988 s.
     expect(got.trace).toContain("messagesAfter* 24.989-29.988")
     expect(got.trace).toContain("addDiagnostics* 29.988-34.987")
-    expect(got.trace.match(/transaction\* 24\.989-/g)?.length ?? 0).toBeLessThanOrEqual(1)
-    expect(got.trace.match(/transaction\* (2[5-9]|[3-9]\d|\d{3,})\./g)).toBeNull()
+    expect(got.trace.match(/commit\* 24\.989-/g)?.length ?? 0).toBeLessThanOrEqual(1)
+    expect(got.trace.match(/commit\* (2[5-9]|[3-9]\d|\d{3,})\./g)).toBeNull()
   }, 20_000)
 }
 
@@ -536,7 +536,7 @@ test("risk 2 no more: a log that waits for the memory's own lock behind a compac
   // The compaction's write from 19.985 s; the log's wait for the memory's
   // lock is cut at the deadline: no write of the log, `ChatBusy`.
   near(got.freed, DEFAULTS.lock)
-  expect(got.trace).toContain("transaction* 19.985-")
-  expect(got.trace).not.toMatch(/transaction \d/)
+  expect(got.trace).toContain("commit* 19.985-")
+  expect(got.trace).not.toMatch(/commit \d/)
   expect(Exit.isFailure(got.exit) && Cause.findErrorOption(got.exit.cause)).toMatchObject({ _tag: "Some", value: { _tag: "ChatBusy" } })
 }, 20_000)

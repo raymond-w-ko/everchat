@@ -38,7 +38,7 @@
 import { Clock, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Schedule, Schema, Semaphore } from "effect"
 import { page, pages } from "./pages.ts"
 import type { Block } from "./request.ts"
-import { type Kind, type Message, type NewMessage, type NewUsage, Store, type StoreError } from "./store.ts"
+import { type Committed, type Kind, type Logged, type Message, type NewMessage, type NewUsage, Store, type StoreError } from "./store.ts"
 
 // This module's diagnostics name it as their source (diagnostics.ts).
 const diagnostic = Effect.annotateLogs("source", "memory")
@@ -564,13 +564,13 @@ export class Memory extends Context.Service<Memory, {
   // starts the compactions that are now due.
   push(said: ReadonlyArray<Said>): Effect.Effect<Array<Message>, StoreError>
 
-  // The same, with more writes of the caller in the same transaction: an
-  // event that logs a message and writes other rows is still one
-  // transaction. `also` gets the pages as written. `key`: the key of the
-  // sender of the first message, written on its first page (store.ts,
-  // `append`); the store refuses a key of another form and one that the chat
-  // has. If the write fails, the memory stops for good, as after any failed
-  // write.
+  // The same, with the event that the messages are part of (`Logged`): the
+  // store writes the change and what the event writes in one transaction
+  // (store.ts, `commit`), and it gives what was written (`Committed`).
+  // `key`: the key of the sender of the first message, written on its
+  // first page (store.ts, `append`); the store refuses a key of another
+  // form and one that the chat has. If the write fails, the memory stops
+  // for good, as after any failed write.
   //
   // The wait for the memory's lock can be interrupted (a deadline, a close
   // of the scope): then nothing is changed or written (no row, no event
@@ -578,6 +578,7 @@ export class Memory extends Context.Service<Memory, {
   // change, its write and `then` are one step that no interruption cuts.
   // `then` runs after the commit, last in that step, and only when the write
   // did not fail: a caller's publish of the events that the write numbered.
+  // Nothing of the caller runs inside the transaction.
   // It must not call the memory: the lock is not reentrant, so it would
   // wait for itself.
   //
@@ -585,12 +586,12 @@ export class Memory extends Context.Service<Memory, {
   // `usage` row (a compaction's, whose write waits for this lock too, or a
   // turn's step); the next load or the restart asks again. A close one step
   // earlier (in the request) loses the same.
-  pushWith<B>(
+  pushWith(
     said: ReadonlyArray<Said>,
-    also: (written: Array<Message>) => Effect.Effect<B, StoreError>,
+    event: Logged,
     key?: string | null,
-    then?: (written: Array<Message>, more: B) => Effect.Effect<void>
-  ): Effect.Effect<readonly [Array<Message>, B], StoreError>
+    then?: (committed: Committed) => Effect.Effect<void>
+  ): Effect.Effect<Committed, StoreError>
 
   // The first message, from `from` on, from which the messages to the end
   // go whole in one request: HIGH bytes at most, and the last one always.
@@ -729,33 +730,24 @@ export class Memory extends Context.Service<Memory, {
         batch: view.batch
       })
 
-      // The change's writes, in one transaction.
-      // `also`: more writes of the same event, by the caller, in the same
-      // transaction. It gets the messages as written.
-      const flush = <B>(also: ((written: Array<Message>) => Effect.Effect<B, StoreError>) | null) => Effect.gen(function*() {
+      // The change's writes, and its event's (`event`), in one transaction
+      // of the store (`commit`). A key with no message goes to the store
+      // too, which refuses it.
+      const flush = (event: Logged | null) => Effect.gen(function*() {
         const wrote = mem.journal
         mem.journal = journal(mem.count)
-        if (also === null && wrote.messages.length === 0 && wrote.key === null && wrote.nodes.length === 0 && wrote.usage.length === 0 && !wrote.views) {
-          return [[] as Array<Message>, undefined as B] as const
+        if (event === null && wrote.messages.length === 0 && wrote.key === null && wrote.nodes.length === 0 && wrote.usage.length === 0 && !wrote.views) {
+          return { messages: [], events: [], turn: null } satisfies Committed
         }
-        return yield* db.transaction(Effect.gen(function*() {
-          // A key with no message goes to the store too, which refuses it.
-          const written = wrote.messages.length === 0 && wrote.key === null ? [] : yield* db.append(wrote.messages, wrote.key)
-          if (written[0] !== undefined && written[0].i !== wrote.from) {
-            return yield* Effect.die(new Error(`the log gave message ${written[0].i}, and the memory expected ${wrote.from}`))
-          }
-          if (wrote.nodes.length > 0) {
-            yield* db.putNodes(wrote.nodes)
-          }
-          if (wrote.views) {
-            yield* db.putView(pairs(mem.view))
-            yield* db.putView(pairs(mem.seen))
-          }
-          for (const usage of wrote.usage) {
-            yield* db.addUsage(usage)
-          }
-          return [written, also === null ? (undefined as B) : yield* also(written)] as const
-        }))
+        return yield* db.commit({
+          from: wrote.from,
+          messages: wrote.messages,
+          key: wrote.key,
+          nodes: wrote.nodes,
+          views: wrote.views ? [pairs(mem.view), pairs(mem.seen)] : [],
+          usage: wrote.usage,
+          event
+        })
       })
 
       // Those who wait for a state that is now there go on.
@@ -772,20 +764,21 @@ export class Memory extends Context.Service<Memory, {
       // writes, then the jobs it started. One at a time, and never cut in
       // the middle. The wait for the lock can be interrupted (a deadline, a
       // close of the scope): a cut wait changes and writes nothing.
+      // `event`: the event that the change is part of, if any (`Logged`).
       // `wrote`: run once the writes are done, before the jobs start and
       // the waiters wake. `then`: run last, in the same step.
-      const apply = <A, B = void>(
+      const apply = <A>(
         change: () => A,
-        also: ((written: Array<Message>) => Effect.Effect<B, StoreError>) | null = null,
+        event: Logged | null = null,
         wrote: (() => void) | null = null,
-        then: ((written: Array<Message>, more: B) => Effect.Effect<void>) | null = null
-      ): Effect.Effect<readonly [A, Array<Message>, B], StoreError> =>
+        then: ((committed: Committed) => Effect.Effect<void>) | null = null
+      ): Effect.Effect<readonly [A, Committed], StoreError> =>
         lock.withPermits(1)(Effect.uninterruptible(Effect.gen(function*() {
           if (broken !== null) {
             return yield* Effect.fail(broken)
           }
           const result = change()
-          const [written, more] = yield* Effect.tapError(flush(also), (error) =>
+          const committed = yield* Effect.tapError(flush(event), (error) =>
             Effect.gen(function*() {
               broken = error
               mem.started.length = 0
@@ -828,9 +821,9 @@ export class Memory extends Context.Service<Memory, {
           }
           yield* wake
           if (then !== null) {
-            yield* then(written, more)
+            yield* then(committed)
           }
-          return [result, written, more] as const
+          return [result, committed] as const
         })))
 
       // Node (l, i)'s compaction: asked until a line fits, TRIES lines at
@@ -955,12 +948,12 @@ export class Memory extends Context.Service<Memory, {
       })
 
       return Memory.of({
-        push: (said) => Effect.map(apply(() => push(mem, said)), ([, written]) => written),
-        pushWith: (said, also, key, then) =>
+        push: (said) => Effect.map(apply(() => push(mem, said)), ([, committed]) => committed.messages),
+        pushWith: (said, event, key, then) =>
           Effect.map(apply(() => {
             push(mem, said)
             mem.journal.key = key ?? null
-          }, also, null, then ?? null), ([, written, more]) => [written, more] as const),
+          }, event, null, then ?? null), ([, committed]) => committed),
         whole,
         say,
         settle: (upto) => until(() => first(mem) >= upto),

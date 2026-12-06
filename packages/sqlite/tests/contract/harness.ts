@@ -9,11 +9,15 @@
 // the database comes from the harness.
 
 import type { Effect, Scope } from "effect"
-import type { Chats, LaunchInput, Options, Pick, Reads, Store } from "@everchat/core/store"
+import type { Change, Chats, LaunchInput, Options, Pick, Reads, Store } from "@everchat/core/store"
 
 export const PICK: Pick = { vendor: "openai", model: "gpt-test", effort: "medium", speed: "slow" }
 
 // A launch's input for the tests, with `launch` over the fixed one.
+// A change for `Store.commit`: none of the memory's rows and no event, but
+// what is given.
+export const change = (given: Partial<Change>): Change => ({ messages: [], key: null, nodes: [], views: [], usage: [], event: null, ...given })
+
 export const options = (launch: Partial<LaunchInput> = {}): Options => ({
   launch: { pid: process.pid, host: "test-host", cwd: "/work", version: "0.0.0-test", runTag: "tag", ...launch },
   pick: PICK

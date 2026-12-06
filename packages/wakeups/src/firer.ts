@@ -96,11 +96,10 @@ const settle = (store: Store["Service"], turns: Turns["Service"]): Effect.Effect
       const end = endOf(status, why)
       const turn = wake.lastTurn
       if (end === null || turn === null) continue
-      const write = Effect.asVoid(store.settleWake(wake.id, turn, end))
       if (end === "failed" && wake.stopped === null && wake.failed === WAKE_FAILURES - 1) {
-        yield* turns.note(stoppedText(wake.id), () => write)
+        yield* turns.note(stoppedText(wake.id), { _tag: "settleWake", wake: wake.id, turn, end })
       } else {
-        yield* write
+        yield* store.settleWake(wake.id, turn, end)
       }
     }
   })

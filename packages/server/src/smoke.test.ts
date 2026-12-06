@@ -413,15 +413,12 @@ test("the measure of the reads under load: 16 clients' first reads at one time o
   try {
     const chat = await s.chat()
     const token = await s.token([chat])
-    // 5,000 messages and their events, written by a launch of the chat that
-    // ends before the host loads it.
+    // 5,000 messages and their `message` events, written in one commit by a
+    // launch of the chat that ends before the host loads it.
     await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
       const store = yield* s.chats.store(TENANT, chat, { ...LAUNCH, runTag: "fill" })
-      yield* store.transaction(Effect.gen(function*() {
-        const messages: Array<NewMessage> = Array.from({ length: 5_000 }, (_, k) => ({ kind: k % 2 === 0 ? "user" : "asst", text: `message ${k} ` + "x".repeat(200) }))
-        const logged = yield* store.append(messages)
-        for (const message of logged) yield* store.addEvent({ type: k(message.kind), msg: message.i, msgLast: message.i })
-      }))
+      const messages: Array<NewMessage> = Array.from({ length: 5_000 }, (_, k) => ({ kind: k % 2 === 0 ? "user" : "asst", text: `message ${k} ` + "x".repeat(200) }))
+      yield* store.commit({ messages, key: null, nodes: [], views: [], usage: [], event: { _tag: "logged", then: [] } })
     })))
     expect(rows<{ n: number }>(s.file, "select count(*) as n from everchat_event")[0]!.n).toBe(5_000)
     Bun.gc(true)
@@ -453,5 +450,3 @@ test("the measure of the reads under load: 16 clients' first reads at one time o
   }
 }, 15_000)
 
-// The event of a filled message: `accepted` for the person's, `message` for a reply.
-const k = (kind: string): "accepted" | "message" => (kind === "user" ? "accepted" : "message")
