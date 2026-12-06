@@ -81,6 +81,29 @@
 // error. Effect sends nothing else there: the clean-up asks
 // `isTransaction` first, at each depth.
 //
+// An interrupted statement ends the taking too (fail safe). The driver
+// drops the answer of a statement whose fiber is interrupted (a body's
+// timeout, a race), and kills it: the server may have ended the
+// transaction with 1213 meanwhile, or taken back the statement alone, or
+// done it. The layer cannot tell which, so it takes the worst: from the
+// interruption on, the taking is ended as after 1213, with an error of its
+// own (`interrupted`: `UnknownError`, no errno). The interrupted fiber's
+// interruption goes through as it is; a later statement of the taking (the
+// body's own, after it caught the interruption, or another fiber's that
+// waited on the permit) is not sent, and fails with that error; the
+// clean-up of `withTransaction` is not sent either (`isTransaction` gives
+// no), so a failure stays a failure, with no 1305 turned into a defect. As
+// the transaction may still be open on the server, the taking's end (its
+// scope's close, before the driver gives the connection back to the pool)
+// sends a plain `ROLLBACK` on it, which the server takes as well when no
+// transaction is open; if that fails, the connection is broken, and the
+// driver's pool drops it. The other rule, a read of `@@in_transaction`
+// before the next statement, would keep a transaction that is still open,
+// at the cost of one more round trip and one more state; an interruption
+// in a transaction ends it in the program anyway, so the simpler rule
+// holds the contract. A stream that its consumer stops before its end is
+// interrupted alike.
+//
 // What it is not: no statement of the store, no dialect, and no limit of a
 // lock's wait (the server's own holds); no TCP and no TLS (`./client`).
 
@@ -149,12 +172,33 @@ const shaped = <A>(all: ReadonlyArray<A>, transformRows: Transform): ReadonlyArr
   transformRows === undefined ? rows(all) : (transformRows(rows(all) as ReadonlyArray<A & object>) as ReadonlyArray<A>)
 
 // The state of one taking of a connection: the error with which the
-// server ended the transaction on it, if one did, and the taking's permit,
-// one statement at a time.
+// server ended the transaction on it, if one did (or `interrupted`'s),
+// whether a statement of it was interrupted, and the taking's permit, one
+// statement at a time.
 interface State {
   ended: SqlError.SqlError | undefined
+  interrupted: boolean
   readonly permit: Semaphore.Semaphore
 }
+
+// The error of a taking whose statement was interrupted before its answer
+// came: the transaction may be gone.
+const interrupted = () =>
+  new SqlError.SqlError({
+    reason: new SqlError.UnknownError({
+      cause: new Error("a statement of this taking was interrupted before its answer came"),
+      message: "A statement of this transaction was interrupted: the transaction may be gone, and no later statement of it is sent",
+      operation: "execute"
+    })
+  })
+
+// The state after an interruption: ended, but by an error that came
+// before it.
+const cut = (state: State) =>
+  Effect.sync(() => {
+    state.interrupted = true
+    state.ended ??= interrupted()
+  })
 
 // A wrapped connection: the driver's, and the state of this taking of it.
 interface Wrapped extends SqlConnection.Connection {
@@ -169,25 +213,35 @@ const heard = (state: State) => (error: SqlError.SqlError) =>
   })
 
 // A statement of a taking, under the taking's permit: the check of the end,
-// the statement and the hearing of its error are one step. After the end it
-// is not sent (it fails with the error that ended the transaction), else it
-// is sent, and its error heard before the next statement of the taking
-// checks.
+// the statement and the hearing of its error or of its interruption are one
+// step. After the end it is not sent (it fails with the error that ended
+// the transaction), else it is sent, and its error or its interruption
+// heard before the next statement of the taking checks.
 const guarded = <A>(state: State, statement: () => Effect.Effect<A, SqlError.SqlError>) =>
-  state.permit.withPermit(Effect.suspend(() => (state.ended !== undefined ? Effect.fail(state.ended) : Effect.tapError(statement(), heard(state)))))
+  state.permit.withPermit(Effect.suspend(() =>
+    state.ended !== undefined ? Effect.fail(state.ended) : statement().pipe(Effect.tapError(heard(state)), Effect.onInterrupt(() => cut(state)))
+  ))
 
 // A stream of a taking, the same: the taking's permit is held from the
-// check of the end until the stream ends, fails or is stopped.
+// check of the end until the stream ends, fails or is stopped. A stream
+// stopped before its end or its error is an interrupted statement.
 const guardedStream = <A>(state: State, stream: () => Stream.Stream<A, SqlError.SqlError>) =>
   Stream.unwrap(
-    Effect.map(Semaphore.takeScoped(state.permit, 1), () =>
-      state.ended !== undefined ? Stream.fail(state.ended) : Stream.tapError(stream(), heard(state)))
+    Effect.map(Semaphore.takeScoped(state.permit, 1), () => {
+      if (state.ended !== undefined) return Stream.fail(state.ended)
+      let over = false
+      return stream().pipe(
+        Stream.tapError((error) => Effect.andThen(Effect.sync(() => (over = true)), heard(state)(error))),
+        Stream.onEnd(Effect.sync(() => (over = true))),
+        Stream.ensuring(Effect.suspend(() => (over ? Effect.void : cut(state))))
+      )
+    })
   )
 
 // The driver's connection, with each statement through the three things,
 // for one taking of it.
 const wrap = (conn: SqlConnection.Connection): Wrapped => {
-  const state: State = { ended: undefined, permit: Semaphore.makeUnsafe(1) }
+  const state: State = { ended: undefined, interrupted: false, permit: Semaphore.makeUnsafe(1) }
   return {
     state,
     execute: (sql, params, transformRows) =>
@@ -221,17 +275,30 @@ const keyOf = (conn: SqlConnection.Connection): object | undefined => {
   return typeof under === "object" && under !== null ? under : undefined
 }
 
+// The end of a taking whose statement was interrupted: a plain `ROLLBACK`
+// on the driver's connection, past the taking's end, so that the
+// connection goes back to the pool with no transaction open. Its failure is
+// left: the connection is then broken, and the driver's pool drops it.
+const rollbackAfterCut = (conn: SqlConnection.Connection, state: State) =>
+  Effect.suspend(() => (state.interrupted ? Effect.ignore(conn.executeUnprepared("ROLLBACK", [], undefined)) : Effect.void))
+
 // The acquirer of the layer's `SqlClient`: a connection of the driver's
-// pool, wrapped (a new state for each taking), whose session is set.
+// pool, wrapped (a new state for each taking), whose session is set. The
+// end of the taking (the acquirer's scope, closed before the driver's
+// release) rolls back after an interruption.
 const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>): SqlConnection.Acquirer =>
   Effect.flatMap(driver.reserve, (conn) => {
     const wrapped = wrap(conn)
     const key = keyOf(conn)
-    if (key !== undefined && set.has(key)) return Effect.succeed(wrapped)
-    return wrapped.executeUnprepared(SESSION, [], undefined).pipe(
-      Effect.map(() => {
-        if (key !== undefined) set.add(key)
-        return wrapped
+    return Effect.addFinalizer(() => rollbackAfterCut(conn, wrapped.state)).pipe(
+      Effect.andThen(() => {
+        if (key !== undefined && set.has(key)) return Effect.succeed(wrapped)
+        return wrapped.executeUnprepared(SESSION, [], undefined).pipe(
+          Effect.map(() => {
+            if (key !== undefined) set.add(key)
+            return wrapped
+          })
+        )
       })
     )
   })
