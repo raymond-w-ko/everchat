@@ -101,8 +101,32 @@
 // before the next statement, would keep a transaction that is still open,
 // at the cost of one more round trip and one more state; an interruption
 // in a transaction ends it in the program anyway, so the simpler rule
-// holds the contract. A stream that its consumer stops before its end is
-// interrupted alike.
+// holds the contract. A stream that does not end cleanly (its consumer
+// stops it before its end, or it fails) ends the taking alike: the
+// finalizer of the stream cuts unless the stream's end came, so no order
+// of an error, its hearing and an interruption leaves the taking open.
+//
+// A clean-up that finds the taking ended. Effect asks `isTransaction`, and
+// only then takes the permit for its clean-up (`ROLLBACK`, `ROLLBACK TO
+// SAVEPOINT`, `RELEASE SAVEPOINT`): when a body fails while another fiber's
+// statement holds the permit, and that statement then ends the
+// transaction (1213) or is interrupted, the clean-up waits with a yes, and
+// would meet the end; refused, it would turn the failure into a defect
+// (Effect's `orDie`). So a clean-up that finds the taking ended succeeds,
+// and is not sent: the server ended the transaction already, or the
+// taking's end rolls it back. The layer still reads no statement's text:
+// Effect sends a clean-up (`SqlClient.ts`, `cleanup`) by asking
+// `isTransaction` and, in the same step, `executeUnprepared` of the same
+// connection, so a yes of `isTransaction` marks the taking's next call as
+// a clean-up, and each call takes the mark off. Only `executeUnprepared`
+// reads it; a clean-up that finds the taking open is sent as before.
+//
+// The rule holds for each taking, so for one of `sql.reserve` outside a
+// transaction too (the start's check, `./check`, runs one): after one of
+// its statements is interrupted, each later statement of the reservation
+// fails with the layer's error, and so does the release of the check's
+// `underSession`, whose Fail joins the interrupted exit. That is fail
+// safe, and no caller runs the check through this layer yet.
 //
 // What it is not: no statement of the store, no dialect, and no limit of a
 // lock's wait (the server's own holds); no TCP and no TLS (`./client`).
@@ -178,6 +202,9 @@ const shaped = <A>(all: ReadonlyArray<A>, transformRows: Transform): ReadonlyArr
 interface State {
   ended: SqlError.SqlError | undefined
   interrupted: boolean
+  // The next call of the taking is a clean-up of Effect's transaction
+  // (set by a yes of `isTransaction`).
+  cleanup: boolean
   readonly permit: Semaphore.Semaphore
 }
 
@@ -212,28 +239,38 @@ const heard = (state: State) => (error: SqlError.SqlError) =>
     if (errno !== undefined && ENDS.has(errno)) state.ended = error
   })
 
+// Whether this call of the taking is a clean-up: the mark, taken off.
+const takeCleanup = (state: State): boolean => {
+  const cleanup = state.cleanup
+  state.cleanup = false
+  return cleanup
+}
+
 // A statement of a taking, under the taking's permit: the check of the end,
 // the statement and the hearing of its error or of its interruption are one
-// step. After the end it is not sent (it fails with the error that ended
-// the transaction), else it is sent, and its error or its interruption
-// heard before the next statement of the taking checks.
-const guarded = <A>(state: State, statement: () => Effect.Effect<A, SqlError.SqlError>) =>
-  state.permit.withPermit(Effect.suspend(() =>
-    state.ended !== undefined ? Effect.fail(state.ended) : statement().pipe(Effect.tapError(heard(state)), Effect.onInterrupt(() => cut(state)))
-  ))
+// step. After the end it is not sent: it fails with the error that ended
+// the transaction, or, a clean-up (`ended`), gives what that gives. Else it
+// is sent, and its error or its interruption heard before the next
+// statement of the taking checks.
+const guarded = <A>(state: State, statement: () => Effect.Effect<A, SqlError.SqlError>, ended?: Effect.Effect<A>) =>
+  state.permit.withPermit(Effect.suspend(() => {
+    if (state.ended !== undefined) return ended ?? Effect.fail(state.ended)
+    return statement().pipe(Effect.tapError(heard(state)), Effect.onInterrupt(() => cut(state)))
+  }))
 
 // A stream of a taking, the same: the taking's permit is held from the
 // check of the end until the stream ends, fails or is stopped. A stream
-// stopped before its end or its error is an interrupted statement.
+// that does not end cleanly is an interrupted statement: its finalizer
+// cuts unless its end came (fail safe), after the hearing of its error.
 const guardedStream = <A>(state: State, stream: () => Stream.Stream<A, SqlError.SqlError>) =>
   Stream.unwrap(
     Effect.map(Semaphore.takeScoped(state.permit, 1), () => {
       if (state.ended !== undefined) return Stream.fail(state.ended)
-      let over = false
+      let clean = false
       return stream().pipe(
-        Stream.tapError((error) => Effect.andThen(Effect.sync(() => (over = true)), heard(state)(error))),
-        Stream.onEnd(Effect.sync(() => (over = true))),
-        Stream.ensuring(Effect.suspend(() => (over ? Effect.void : cut(state))))
+        Stream.tapError(heard(state)),
+        Stream.onEnd(Effect.sync(() => (clean = true))),
+        Stream.ensuring(Effect.suspend(() => (clean ? Effect.void : cut(state))))
       )
     })
   )
@@ -241,32 +278,56 @@ const guardedStream = <A>(state: State, stream: () => Stream.Stream<A, SqlError.
 // The driver's connection, with each statement through the three things,
 // for one taking of it.
 const wrap = (conn: SqlConnection.Connection): Wrapped => {
-  const state: State = { ended: undefined, interrupted: false, permit: Semaphore.makeUnsafe(1) }
+  const state: State = { ended: undefined, interrupted: false, cleanup: false, permit: Semaphore.makeUnsafe(1) }
   return {
     state,
-    execute: (sql, params, transformRows) =>
-      guarded(state, () => conn.execute(sql, outs(params), undefined).pipe(Effect.map((all) => shaped(all, transformRows)), Effect.mapError(classed))),
-    executeRaw: (sql, params) =>
-      guarded(state, () => conn.executeRaw(sql, outs(params)).pipe(Effect.map((all) => (Array.isArray(all) ? rows(all) : all)), Effect.mapError(classed))),
-    executeStream: (sql, params, transformRows) =>
-      guardedStream(state, () =>
+    execute: (sql, params, transformRows) => {
+      takeCleanup(state)
+      return guarded(state, () => conn.execute(sql, outs(params), undefined).pipe(Effect.map((all) => shaped(all, transformRows)), Effect.mapError(classed)))
+    },
+    executeRaw: (sql, params) => {
+      takeCleanup(state)
+      return guarded(state, () => conn.executeRaw(sql, outs(params)).pipe(Effect.map((all) => (Array.isArray(all) ? rows(all) : all)), Effect.mapError(classed)))
+    },
+    executeStream: (sql, params, transformRows) => {
+      takeCleanup(state)
+      return guardedStream(state, () =>
         conn.executeStream(sql, outs(params), undefined).pipe(
           Stream.mapArray((all) => shaped(all, transformRows) as typeof all),
           Stream.mapError(classed)
-        )),
-    executeValues: (sql, params) => guarded(state, () => conn.executeValues(sql, outs(params)).pipe(Effect.map(rows), Effect.mapError(classed))),
-    executeValuesUnprepared: (sql, params) =>
-      guarded(state, () => conn.executeValuesUnprepared(sql, outs(params)).pipe(Effect.map(rows), Effect.mapError(classed))),
+        ))
+    },
+    executeValues: (sql, params) => {
+      takeCleanup(state)
+      return guarded(state, () => conn.executeValues(sql, outs(params)).pipe(Effect.map(rows), Effect.mapError(classed)))
+    },
+    executeValuesUnprepared: (sql, params) => {
+      takeCleanup(state)
+      return guarded(state, () => conn.executeValuesUnprepared(sql, outs(params)).pipe(Effect.map(rows), Effect.mapError(classed)))
+    },
+    // A clean-up of Effect's transaction that finds the taking ended gives
+    // no rows, and is not sent.
     executeUnprepared: (sql, params, transformRows) =>
-      guarded(state, () => conn.executeUnprepared(sql, outs(params), undefined).pipe(Effect.map((all) => shaped(all, transformRows)), Effect.mapError(classed)))
+      guarded(
+        state,
+        () => conn.executeUnprepared(sql, outs(params), undefined).pipe(Effect.map((all) => shaped(all, transformRows)), Effect.mapError(classed)),
+        takeCleanup(state) ? Effect.succeed([]) : undefined
+      )
   }
 }
 
 // Whether the server still holds a transaction on `conn` (`SqlClient.make`'s
 // `isTransaction`): for a connection of the layer, yes until the server
-// ended it in this taking; yes for another, so that its clean-up is sent as
-// with no such test.
-const isTransaction = (conn: SqlConnection.Connection): boolean => ("state" in conn ? (conn as Wrapped).state.ended === undefined : true)
+// ended it in this taking, and a yes marks the taking's next call as a
+// clean-up (the module's head); yes for another, so that its clean-up is
+// sent as with no such test.
+const isTransaction = (conn: SqlConnection.Connection): boolean => {
+  if (!("state" in conn)) return true
+  const state = (conn as Wrapped).state
+  if (state.ended !== undefined) return false
+  state.cleanup = true
+  return true
+}
 
 // mysql2's connection under the driver's (its field `conn` in 4.1.2), which
 // stays the same object while the pool keeps it: the key of a set session.

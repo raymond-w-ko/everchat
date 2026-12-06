@@ -52,7 +52,10 @@
 //   waited on the permit are not sent, the transaction fails typed with no
 //   defect, nothing is written, and the connection goes back to the pool
 //   with no transaction open. So does a stream that its consumer stops
-//   before its end. Rolled back after
+//   before its end, and one that fails. A body that fails while another
+//   fiber's statement holds the permit, at depth 1 and 2, when that
+//   statement then gets 1213 or is interrupted: the clean-up that waited
+//   adds no defect, and nothing is written. Rolled back after
 //   1213, after 1205, and on 11.8 after 1020 (on 10.11 the same steps give
 //   the new row and no error); the pool's next statement runs. In a
 //   nested transaction: a deadlock of a statement at depth 1, 2 and 3 ends
@@ -998,6 +1001,95 @@ for (const server of PATHS) {
       expect(Exit.isSuccess(got)).toBe(true)
       if (!Exit.isSuccess(got)) return
       expect({ ...got.value, seen }).toEqual({ first: [1], next: cutOff, outer: cutOff, seen: "" })
+    }, SLOW)
+
+    test("a stream of a transaction that fails ends the taking: the body's next write is not sent, the transaction fails with the layer's error, and a second connection sees no mark", async () => {
+      const name = await schema([...TABLE_T, "create table mark (n int not null primary key)"])
+      const got = await run(name, Effect.gen(function*() {
+        const sql = yield* SqlClient.SqlClient
+        let failed: ReadonlyArray<string> = ["(not run)"]
+        let next: ReadonlyArray<string> = ["(not run)"]
+        const outer = yield* Effect.exit(sql.withTransaction(Effect.gen(function*() {
+          yield* sql`insert into mark values (${1})`
+          failed = reasons(yield* Effect.exit(Stream.runCollect(sql`select nothing from t`.stream)))
+          next = reasons(yield* Effect.exit(sql`insert into mark values (${2})`))
+        })))
+        return { failed, next, outer: reasons(outer) }
+      }))
+      const seen = (await one().query(`select n from ${name}.mark order by n`)).trim()
+      expect(Exit.isSuccess(got)).toBe(true)
+      if (!Exit.isSuccess(got)) return
+      expect({ ...got.value, seen }).toEqual({ failed: ["Fail SqlSyntaxError 1054"], next: cutOff, outer: cutOff, seen: "" })
+    }, SLOW)
+
+    // A body that fails while another fiber's statement holds the permit,
+    // at `depth` 1 (the transaction's own) or 2 (a nested transaction's),
+    // after the outermost inserted mark 1 and changed row 1: its clean-up
+    // (`ROLLBACK`, or `ROLLBACK TO SAVEPOINT`) waits on the permit, with
+    // the yes of `isTransaction`. Then (`how`) the statement that holds the
+    // permit, which waits for row 2, gets 1213 (the other side, the second
+    // layer, asks for row 1), or is interrupted. The fiber that does it
+    // waits for the body's failure: the body's fiber goes on to its
+    // clean-up without a wait before it. Gives what each got, the
+    // outermost's end, the other's, and the state of the connection at its
+    // next use.
+    const cleanupBehind = (sql: SqlClient.SqlClient, other: SqlClient.SqlClient, depth: 1 | 2, how: "deadlock" | "interrupt") =>
+      Effect.gen(function*() {
+        const held = { other: yield* Deferred.make<Context.Context<never>>(), done: yield* Deferred.make<void>() }
+        const otherSide = yield* Effect.forkChild(Effect.exit(other.withTransaction(Effect.gen(function*() {
+          yield* other`update t set v = v + 1 where id between ${2} and ${12}`
+          yield* Deferred.succeed(held.other, yield* Effect.context<never>())
+          yield* Deferred.await(held.done)
+        }))))
+        const otherContext = yield* Deferred.await(held.other)
+        const failing = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>()
+        const trigger = yield* Effect.forkChild(Effect.gen(function*() {
+          const waiting = yield* Deferred.await(failing)
+          if (how === "deadlock") return reasons(yield* Effect.exit(Effect.provideContext(other`update t set v = v + 1 where id = ${1}`, otherContext)))
+          yield* Fiber.interrupt(waiting)
+          return ["(none)"]
+        }))
+        let id = -1
+        let waiting: Fiber.Fiber<unknown, unknown> | undefined
+        const level = Effect.gen(function*() {
+          waiting = yield* Effect.forkChild(sql`update t set v = v + 1 where id = ${2}`, { startImmediately: true })
+          yield* Deferred.succeed(failing, waiting)
+          return yield* Effect.fail("the body's own failure")
+        })
+        const outer = yield* Effect.exit(sql.withTransaction(Effect.gen(function*() {
+          id = (yield* sql<{ id: number }>`select connection_id() as id`)[0]!.id
+          yield* sql`insert into mark values (${1})`
+          yield* sql`update t set v = v + 1 where id = ${1}`
+          yield* depth === 2 ? sql.withTransaction(level) : level
+        })))
+        const closing = yield* Fiber.join(trigger)
+        const held2 = waiting === undefined ? ["(not run)"] : reasons(yield* Fiber.await(waiting))
+        yield* Deferred.succeed(held.done, undefined)
+        const otherEnded = reasons(yield* Fiber.join(otherSide))
+        const after = (yield* sql<{ id: number; open: number }>`select connection_id() as id, @@in_transaction as open`)[0]!
+        return { depth, how, waiting: held2, closing, outer: reasons(outer), other: otherEnded, same: after.id === id, open: after.open }
+      })
+
+    test("a body that fails while another fiber's statement holds the permit, at depth 1 and at depth 2, and that statement then gets 1213 or is interrupted: the clean-up that waited is not sent and adds no defect, the transaction fails with the body's own failure alone, its connection has no transaction open at its next use, and a second connection sees no mark", async () => {
+      const cases = [[1, "deadlock"], [2, "deadlock"], [1, "interrupt"], [2, "interrupt"]] as const
+      const ran = []
+      for (const [depth, how] of cases) {
+        const name = await schema([...TABLE_T, "create table mark (n int not null primary key)"])
+        const got = await runTwo(name, (sql, other) => cleanupBehind(sql, other, depth, how))
+        const seen = (await one().query(`select n from ${name}.mark order by n`)).trim()
+        ran.push(Exit.isSuccess(got) ? { ...got.value, seen } : { depth, how, failed: reasons(got), seen })
+      }
+      expect(ran).toEqual(cases.map(([depth, how]) => ({
+        depth,
+        how,
+        waiting: how === "deadlock" ? ["Fail DeadlockError 1213"] : ["Interrupt undefined"],
+        closing: how === "deadlock" ? ["ok"] : ["(none)"],
+        outer: ["Fail the body's own failure"],
+        other: ["ok"],
+        same: true,
+        open: 0,
+        seen: ""
+      })))
     }, SLOW)
   })
 }
