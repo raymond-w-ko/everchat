@@ -131,6 +131,19 @@
 // and the mark under the permit would come after it. The same holds for a
 // taking of `sql.reserve`.
 //
+// The one assumption of that order: between the end of the `COMMIT` or the
+// `ROLLBACK` (which gives the permit back) and the mark, the transaction's
+// fiber does not yield. With effect 4.1.2's own scheduler it does not: the
+// permit's release does not wake a waiter at once (`Semaphore.ts`,
+// `releaseUnsafe`, schedules the wake), and the fiber goes on in the same
+// step to close the scope (`SqlClient.ts`), whose finalizers run in reverse
+// order, so `release` sets the mark first. A caller that sets
+// `Scheduler.MaxOpsBeforeYield` very low, or gives a scheduler whose
+// `shouldYield` is true at once, can make the fiber yield there: a
+// statement that queued behind the `COMMIT` would then be sent in
+// autocommit. The store sets neither. Check this again at any upgrade of
+// effect.
+//
 // A clean-up that finds the taking ended. Effect asks `isTransaction`, and
 // only then takes the permit for its clean-up (`ROLLBACK`, `ROLLBACK TO
 // SAVEPOINT`, `RELEASE SAVEPOINT`): when a body fails while another fiber's
