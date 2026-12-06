@@ -8,6 +8,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { Effect } from "effect"
 import * as fs from "node:fs"
+import * as os from "node:os"
 import * as path from "node:path"
 import { head } from "@everchat/core/head"
 import { Store } from "@everchat/core/store"
@@ -573,6 +574,11 @@ test("a config file sets the picks and the output limit, and a flag wins over it
   pty.type("/quit\r")
   await pty.ends()
   expect(pty.code).toBe(0)
+  // The whole output went to a file under the test's own temporary
+  // directory, the TMPDIR that the program got, and not under /tmp.
+  const spilled = path.join(os.tmpdir(), "everchat-" + process.getuid!())
+  const files = fs.readdirSync(spilled, { recursive: true, withFileTypes: true }).filter((one) => one.isFile())
+  expect(files.map((one) => fs.readFileSync(path.join(one.parentPath, one.name), "utf8"))).toContain("y".repeat(5000))
 })
 
 // The system text of each turn's head, as its row holds it.

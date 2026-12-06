@@ -84,8 +84,12 @@ export const place = () => {
   return { root, home, work, file: path.join(home, FILE) }
 }
 
+// The program's environment. TMPDIR is the test's own (tools/tmproot.ts),
+// so what the program writes there, such as the whole output of a result
+// that its limit cut, is removed with the test's files.
 export const env = (at: ReturnType<typeof place>, address: string | undefined): Record<string, string | undefined> => ({
   PATH: process.env.PATH,
+  TMPDIR: process.env.TMPDIR,
   HOME: at.root,
   EVERCHAT_HOME: at.home,
   EVERCHAT_GATEWAY_URL: address,
