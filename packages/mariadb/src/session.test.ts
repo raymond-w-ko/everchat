@@ -38,10 +38,9 @@
 //   under it.
 // - The end of a transaction: a body that fails is rolled back, and the
 //   connection has no transaction open at its next use; a transaction that
-//   1213 or 1205 ends is rolled back, and the pool's next statement runs.
-//   After a deadlock that a body catches, the next statement is not sent,
-//   and fails with the deadlock's error, whether the body then ends well or
-//   fails. A statement interrupted while it waits for a lock ends the
+//   1213 or 1205 ends is rolled back, and the pool's next statement runs;
+//   after 1213 that is the victim's connection, with no transaction open,
+//   and its next transaction commits. A statement interrupted while it waits for a lock ends the
 //   taking: the body's next write is not sent, the transaction fails typed
 //   with no defect, nothing is written, and the connection goes back to the
 //   pool with no transaction open; so too for a whole transaction
@@ -404,41 +403,6 @@ for (const server of PATHS) {
       expect(got).toEqual(Object.fromEntries(Object.keys(tries).map((errno) => [errno, { tag: tag(errno), errno: Number(errno), named: true }])))
     }, SLOW)
 
-    test("a transaction that a deadlock (1213) ends is rolled back, the error is the driver's DeadlockError with its errno, and the pool's next statement runs", async () => {
-      const name = await schema([
-        "create table t (id int not null primary key, v int not null)",
-        "insert into t values " + Array.from({ length: 12 }, (_, i) => `(${i + 1}, 0)`).join(", ")
-      ])
-      const got = await run(name, Effect.gen(function*() {
-        const sql = yield* SqlClient.SqlClient
-        const held = { victim: yield* Deferred.make<void>(), other: yield* Deferred.make<void>() }
-        // The victim changes one row, the other eleven: the server ends the
-        // lighter one. Each then asks for a row that the other holds.
-        const victim = yield* Effect.forkChild(Effect.exit(sql.withTransaction(Effect.gen(function*() {
-          yield* sql`update t set v = 1 where id = ${1}`
-          yield* Deferred.succeed(held.victim, undefined)
-          yield* Deferred.await(held.other)
-          yield* sql`update t set v = 1 where id = ${2}`
-        }))))
-        const other = yield* Effect.forkChild(Effect.exit(sql.withTransaction(Effect.gen(function*() {
-          yield* sql`update t set v = 2 where id between ${2} and ${12}`
-          yield* Deferred.succeed(held.other, undefined)
-          yield* Deferred.await(held.victim)
-          yield* sql`update t set v = 2 where id = ${1}`
-        }))))
-        const ended = outcome(yield* Fiber.join(victim))
-        const otherEnded = outcome(yield* Fiber.join(other))
-        const after = yield* sql<{ id: number; v: number }>`select id, v from t order by id`
-        return { ended, otherEnded, after: after.map((row) => row.v) }
-      }))
-      expect(Exit.isSuccess(got)).toBe(true)
-      if (!Exit.isSuccess(got)) return
-      const { ended, otherEnded, after } = got.value
-      expect("failed" in ended ? [ended.failed.tag, ended.failed.errno] : ended).toEqual(["DeadlockError", 1213])
-      expect(otherEnded).toEqual({ ok: undefined })
-      expect(after).toEqual(Array.from({ length: 12 }, () => 2))
-    }, SLOW)
-
     test("a transaction that a lock's wait (1205) ends is rolled back, the error is the driver's LockTimeoutError with its errno, and the pool's next statement runs", async () => {
       const name = await schema(["create table t (id int not null primary key, v int not null)", "insert into t values (1, 0), (2, 0)"])
       const got = await run(name, Effect.gen(function*() {
@@ -557,64 +521,50 @@ for (const server of PATHS) {
       expect(got.value).toEqual({ failed: ["Fail the body's own failure"], same: true, open: 0, seen: "2" })
     }, SLOW)
 
-    // A deadlock that the body of a transaction catches (`catchTag`), after
-    // the body inserted mark 1; then the body inserts mark 2, and ends well
-    // or fails with an error of its own. The victim changes row 1 and the
-    // mark, then row 2; the other (the second layer) rows 2 to 12, then row
-    // 1. Gives what the catch got, the insert of mark 2, the transaction's
-    // end and the other's.
-    const caught = (sql: SqlClient.SqlClient, other: SqlClient.SqlClient, then: "ends well" | "fails") =>
-      Effect.gen(function*() {
-        const held = { victim: yield* Deferred.make<void>(), other: yield* Deferred.make<void>() }
-        const otherSide = yield* Effect.forkChild(Effect.exit(other.withTransaction(Effect.gen(function*() {
-          yield* other`update t set v = v + 1 where id between ${2} and ${12}`
-          yield* Deferred.succeed(held.other, undefined)
-          yield* Deferred.await(held.victim)
-          yield* other`update t set v = v + 1 where id = ${1}`
-        }))))
-        let got: ReadonlyArray<string> = ["(no catch)"]
-        let second: ReadonlyArray<string> = ["(not run)"]
-        const outer = yield* Effect.exit(sql.withTransaction(Effect.gen(function*() {
-          yield* sql`insert into mark values (${1})`
-          yield* sql`update t set v = v + 1 where id = ${1}`
+    test("a transaction that a deadlock (1213) ends is rolled back, the error is the driver's DeadlockError with its errno, and its connection is used again: the next statement runs on it with no transaction open, and a second connection sees the next transaction's mark alone", async () => {
+      const name = await schema([...TABLE_T, "create table mark (n int not null primary key)"])
+      const got = await runTwo(name, (sql, other) =>
+        Effect.gen(function*() {
+          const held = { victim: yield* Deferred.make<void>(), other: yield* Deferred.make<void>() }
+          // The victim inserts mark 1 and changes row 1, then asks for row
+          // 2; the other (the second layer) changes rows 2 to 12, then asks
+          // for row 1: the server ends the lighter one, the victim.
+          const otherSide = yield* Effect.forkChild(Effect.exit(other.withTransaction(Effect.gen(function*() {
+            yield* other`update t set v = 2 where id between ${2} and ${12}`
+            yield* Deferred.succeed(held.other, undefined)
+            yield* Deferred.await(held.victim)
+            yield* other`update t set v = 2 where id = ${1}`
+          }))))
+          let id = -1
+          const victim = yield* Effect.exit(sql.withTransaction(Effect.gen(function*() {
+            id = (yield* sql<{ id: number }>`select connection_id() as id`)[0]!.id
+            yield* sql`insert into mark values (${1})`
+            yield* sql`update t set v = 1 where id = ${1}`
+            yield* Deferred.succeed(held.victim, undefined)
+            yield* Deferred.await(held.other)
+            yield* sql`update t set v = 1 where id = ${2}`
+          })))
+          // A victim that ended before it held its row (a fault) lets the
+          // other go on: the case then fails by its assertions, not by a hang.
           yield* Deferred.succeed(held.victim, undefined)
-          yield* Deferred.await(held.other)
-          yield* sql`update t set v = v + 1 where id = ${2}`.pipe(
-            Effect.andThen(Effect.sync(() => {
-              got = ["ok"]
-            })),
-            Effect.catchTag("SqlError", (error) =>
-              Effect.sync(() => {
-                got = reasons(Exit.fail(error))
-              }))
-          )
-          second = reasons(yield* Effect.exit(sql`insert into mark values (${2})`))
-          if (then === "fails") return yield* Effect.fail("the body's own failure")
-        })))
-        // A victim that ended before it held its row (a fault) lets the other
-        // go on: the case then fails by its assertions, not by a hang.
-        yield* Deferred.succeed(held.victim, undefined)
-        return { then, caught: got, second, outer: reasons(outer), other: reasons(yield* Fiber.join(otherSide)) }
-      })
-
-    test("after a deadlock (1213) that a transaction's body catches, its next insert is not sent and fails with the driver's DeadlockError and its errno, the transaction fails typed with no defect whether the body then ends well or fails, and a second connection sees no mark", async () => {
-      const cases = ["ends well", "fails"] as const
-      const ran = []
-      for (const then of cases) {
-        const name = await schema([...TABLE_T, "create table mark (n int not null primary key)"])
-        const got = await runTwo(name, (sql, other) => caught(sql, other, then))
-        const seen = (await one().query(`select n from ${name}.mark order by n`)).trim()
-        ran.push(Exit.isSuccess(got) ? { ...got.value, seen } : { then, failed: reasons(got), seen })
-      }
-      const deadlocked = ["Fail DeadlockError 1213"]
-      expect(ran).toEqual(cases.map((then) => ({
-        then,
-        caught: deadlocked,
-        second: deadlocked,
-        outer: then === "fails" ? ["Fail the body's own failure"] : deadlocked,
+          const otherEnded = reasons(yield* Fiber.join(otherSide))
+          // The layer under test has the victim's one connection.
+          const after = (yield* sql<{ id: number; open: number }>`select connection_id() as id, @@in_transaction as open`)[0]!
+          yield* sql.withTransaction(sql`insert into mark values (${2})`)
+          const rows = yield* sql<{ v: number }>`select v from t order by id`
+          return { victim: reasons(victim), other: otherEnded, same: after.id === id, open: after.open, rows: rows.map((row) => row.v) }
+        }))
+      const seen = (await one().query(`select n from ${name}.mark order by n`)).trim()
+      expect(Exit.isSuccess(got)).toBe(true)
+      if (!Exit.isSuccess(got)) return
+      expect({ ...got.value, seen }).toEqual({
+        victim: ["Fail DeadlockError 1213"],
         other: ["ok"],
-        seen: ""
-      })))
+        same: true,
+        open: 0,
+        rows: Array.from({ length: 12 }, () => 2),
+        seen: "2"
+      })
     }, SLOW)
 
     // What a statement of a taking gets after an interruption: the layer's

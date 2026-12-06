@@ -20,6 +20,7 @@ import { compactor, fakeWire, newFile, options, reply, rows, write } from "@ever
 import { limitLayer } from "@everchat/local/limitfile"
 import { DECLARATIONS } from "@everchat/local/localfunctions"
 import { storeLayer } from "@everchat/sqlite/bun"
+import { change } from "@everchat/sqlite/contract/harness"
 import { Ask, AskDelay } from "@everchat/core/ask"
 import { Cache } from "@everchat/core/cache"
 import { type Entry, FunctionError, HOSTED, mismatches, pending, refusals, wallClock } from "@everchat/core/functions"
@@ -435,7 +436,7 @@ test("off (M7): with the chat's wake-ups off, wake makes the row and gives off: 
 
 test("wakes: the active rows first, then the stopped, each by id, with each field: a routine whose fire waits (next its pending, not due), a reminder to the second, a fired reminder, a row stopped by the person, one by unwake; a text with line ends comes back exact", async () => {
   const listed: Array<Outcome> = []
-  await turn([(call, store, at) =>
+  await turn([(call, store) =>
     Effect.gen(function*() {
       yield* call("wake", { when: "0 9 * * *", text: "Daily.\nTwo lines.\u2028", zone: "Europe/Berlin" })
       yield* call("wake", { when: "2026-11-16T09:30", text: "Remind.", zone: "Europe/Berlin" })
@@ -444,9 +445,11 @@ test("wakes: the active rows first, then the stopped, each by id, with each fiel
       yield* call("wake", { when: "2026-11-18T09:00:30", text: "Later.", zone: "Europe/Berlin" })
       // Row 1: a fire waits, two slots missed, and its due after it.
       yield* store.pendWake(1, { pending: T0 + DAY, missed: 2, due: T0 + 2 * DAY })
-      // Row 2: fired, so stopped, why fired.
+      // Row 2: fired, so stopped, why fired. The fire is the write of a
+      // source's offer: its message and a turn of its own.
       yield* store.pendWake(2, { pending: T0 + 30 * M, missed: 0, due: null })
-      yield* store.fireWake(2, at.turn, { pending: T0 + 30 * M, missed: 0 })
+      const read = { pending: T0 + 30 * M, missed: 0 }
+      yield* store.commit(change({ messages: [{ kind: "wake", text: "Remind." }], event: { _tag: "offered", turn: { head: "{}" }, write: { _tag: "fireWake", wake: 2, read } } }))
       yield* store.stopWake(3, "person")
       yield* call("unwake", { id: 4 })
       listed.push(yield* call("wakes"))

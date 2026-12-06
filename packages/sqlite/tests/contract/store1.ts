@@ -15,19 +15,18 @@ import { TestClock } from "effect/testing"
 import {
   ANSWER_MAX,
   type Answered,
-  type Message,
   type NoteWrite,
   type Part,
   Store,
   StoreError,
   type UnsettledWake,
   WAIT,
-  WAKE_FAILURES,
   WAKE_TEXT_MAX,
   type Wake,
   WHO_MAX
 } from "@everchat/core/store"
 import { change, type Harness, options, PICK } from "./harness.ts"
+import { addUsage, append, endTurn, putNodes, putView, startTurn, tellApproval } from "./writes.ts"
 
 // The harness of the store under test: `storeCases1` sets it, before it
 // registers a case.
@@ -58,7 +57,7 @@ class Stop extends Schema.TaggedError<Stop>()("Stop", {}) {}
 // `read`), all running; a second program with one function. Gives their ids.
 export const calls = (store: typeof Store.Service) =>
   Effect.gen(function*() {
-    const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+    const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
     const program = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "await send(1)" })
     const send = yield* store.startCall({ turn: turn.id, parent: program, fn: "send", input: "{\"to\":\"x\",\"text\":\"hi\"}" })
     const again = yield* store.startCall({ turn: turn.id, parent: program, fn: "send", input: "{\"to\":\"y\"}" })
@@ -82,7 +81,7 @@ export const withClock = <A, E>(file: string, effect: Effect.Effect<A, E, Store 
 // ids, in order.
 export const functions = (store: typeof Store.Service, count: number) =>
   Effect.gen(function*() {
-    const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+    const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
     const program = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "await all()" })
     const ids: Array<number> = []
     for (let k = 1; k <= count; k++) ids.push(yield* store.startCall({ turn: turn.id, parent: program, fn: "send", input: `{"k":${k}}` }))
@@ -253,26 +252,25 @@ export const storeCases1 = (harness: Harness) => {
   test("each table's first row of the chat has n 1 and the next 2; a message's i, a turn's item and a message's image start at 0", async () => {
     const file = h.newFile()
     await h.withStore(file, Effect.void)
+    // No event writes an image's row: two by plain SQL, for a message's.
+    await h.write(file, "insert into everchat_image (chat, n, name, type, width, height, source, created, bytes) values (1, 1, 'a.png', 'image/png', 1, 1, 'person', 1, X'01'), (1, 2, 'b.png', 'image/png', 1, 1, 'person', 1, X'02')")
     await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      const a = yield* store.putImage({ name: "a.png", type: "image/png", width: 1, height: 1, source: "person", bytes: new Uint8Array([1]) })
-      const b = yield* store.putImage({ name: "b.png", type: "image/png", width: 1, height: 1, source: "person", bytes: new Uint8Array([2]) })
-      expect([a, b]).toEqual([1, 2])
-      const messages = yield* store.append([{ kind: "user", text: "one", images: [a, b] }, { kind: "user", text: "two" }])
+      const messages = yield* append(store, [{ kind: "user", text: "one", images: [1, 2] }, { kind: "user", text: "two" }])
       expect(messages.map((message) => message.i)).toEqual([0, 1])
-      expect([yield* store.putHead("{}"), yield* store.putHead("[]")]).toEqual([1, 2])
-      const first = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
-      const second = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 1 })
+      // The two turns' heads are two heads.
+      const first = yield* startTurn(store, { head: "{}", firstMsg: 0 })
+      const second = yield* startTurn(store, { head: "[]", firstMsg: 1 })
       expect([first.id, second.id]).toEqual([1, 2])
       expect([yield* store.addTurnItem(first.id, "user", "{}"), yield* store.addTurnItem(first.id, "turn", "{}")]).toEqual([0, 1])
       expect(yield* store.addTurnItem(second.id, "user", "{}")).toBe(0)
       const program = yield* store.startCall({ turn: first.id, vendorId: "call_1", fn: "run", input: "x" })
       expect([program, yield* store.startCall({ turn: first.id, parent: program, fn: "shell", input: "[]" })]).toEqual([1, 2])
-      yield* store.addUsage({ served: "turn", turn: first.id, pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
-      yield* store.addUsage({ served: "turn", turn: second.id, pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
+      yield* addUsage(store, { served: "turn", turn: first.id, pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
+      yield* addUsage(store, { served: "turn", turn: second.id, pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
       yield* store.addDiagnostics([{ level: "info", source: "test", text: "one", created: 1 }, { level: "info", source: "test", text: "two", created: 2 }])
     }))
-    for (const table of ["everchat_launch", "everchat_head", "everchat_turn", "everchat_call", "everchat_image", "everchat_usage", "everchat_log"]) {
+    for (const table of ["everchat_launch", "everchat_head", "everchat_turn", "everchat_call", "everchat_usage", "everchat_log"]) {
       expect([table, (await h.rows<{ n: number }>(file, `select n from ${table} where chat = 1 order by n`)).map((row) => row.n)]).toEqual([table, [1, 2]])
     }
     expect(await h.rows(file, "select turn, n from everchat_turn_item where chat = 1 order by turn, n")).toEqual([{ turn: 1, n: 0 }, { turn: 1, n: 1 }, { turn: 2, n: 0 }])
@@ -283,36 +281,29 @@ export const storeCases1 = (harness: Harness) => {
   // The chat's row
   // --------------
 
-  test("the chat's row keeps the pick, the goal, the draft, and the last message taken", async () => {
+  test("the chat's row keeps the draft (setDraft), and the last message taken (takeIn)", async () => {
     const file = h.newFile()
-    const pick = { vendor: "anthropic", model: "claude-test", effort: "high", speed: "slow" }
     await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      yield* store.setPick(pick)
-      yield* store.setGoal("ship it \ud800")
-      yield* store.setDraft("half a sent")
-      yield* store.setTaken(7)
+      yield* store.setDraft("half a sent \ud800")
+      const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
+      yield* store.takeIn(turn.id, "{}", 7)
     }))
     const chat = await h.withStore(file, Store.use((store) => store.chat))
-    expect(chat).toMatchObject({ pick, goal: "ship it �", draft: "half a sent", taken: 7 })
-    await h.withStore(file, Effect.gen(function*() {
-      const store = yield* Store
-      yield* store.setGoal(null)
-      yield* store.setDraft(null)
-    }))
+    expect(chat).toMatchObject({ pick: PICK, goal: null, draft: "half a sent �", taken: 7 })
+    await h.withStore(file, Store.use((store) => store.setDraft(null)))
     expect(await h.rows(file, "select goal, draft from everchat_chat")).toEqual([{ goal: null, draft: null }])
-    expect(await h.rows(file, "select count(*) as n from everchat_pick")).toEqual([{ n: 2 }])
   })
 
   // The log
   // -------
 
-  test("append gives ids 0, 1, 2 with no gap, and returns what it wrote", async () => {
+  test("commit: the pages take ids 0, 1, 2 with no gap, and come back as written", async () => {
     const file = h.newFile()
     const result = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      const a = yield* store.append([{ kind: "user", text: "héllo" }])
-      const b = yield* store.append([
+      const a = yield* append(store, [{ kind: "user", text: "héllo" }])
+      const b = yield* append(store, [
         { kind: "asst", text: "page one", more: true, line: "a summary" },
         { kind: "asst", text: "page two" },
         { kind: "note", text: "" }
@@ -331,26 +322,26 @@ export const storeCases1 = (harness: Harness) => {
     expect(result.read.every((m) => m.launch === 1 && m.turn === null && m.call === null)).toBe(true)
   })
 
-  test("the text on disk is the text that append returns: well formed, with its size in bytes", async () => {
+  test("commit: the text on disk is the text that the commit returns: well formed, with its size in bytes", async () => {
     const file = h.newFile()
     const lone = "a\ud83db" // a lone surrogate between two letters
-    const written = await h.withStore(file, Store.use((store) => store.append([{ kind: "user", text: lone, line: lone }])))
+    const written = await h.withStore(file, Store.use((store) => append(store, [{ kind: "user", text: lone, line: lone }])))
     expect(written[0]).toMatchObject({ text: "a�b", size: 5, line: "a�b" })
     expect(await h.rows(file, "select text, size, octet_length(text) as bytes, line from everchat_msg")).toEqual([
       { text: "a�b", size: 5, bytes: 5, line: "a�b" }
     ])
   })
 
-  test("an append that fails writes none of its messages", async () => {
+  test("commit: a commit whose page fails writes none of its pages", async () => {
     const file = h.newFile()
     const result = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      yield* store.append([{ kind: "user", text: "kept" }])
-      const error = yield* Effect.flip(store.append([
+      yield* append(store, [{ kind: "user", text: "kept" }])
+      const error = yield* Effect.flip(append(store, [
         { kind: "user", text: "page one", more: true },
         { kind: "user", text: "page two", images: [99] } // no such image
       ]))
-      return { error, count: yield* store.count, next: yield* store.append([{ kind: "asst", text: "after" }]) }
+      return { error, count: yield* store.count, next: yield* append(store, [{ kind: "asst", text: "after" }]) }
     }))
     expect(result.error).toBeInstanceOf(StoreError)
     expect(result.error.op).toBe("append")
@@ -362,16 +353,18 @@ export const storeCases1 = (harness: Harness) => {
   // The tree and the views
   // ----------------------
 
-  test("a node is written once, and read back as written", async () => {
+  test("commit: a node is written once, and read back as written", async () => {
     const file = h.newFile()
     const result = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      const written = yield* store.putNodes([
+      yield* putNodes(store, [
         { l: 0, i: 0, text: "user: hi" },
         { l: 0, i: 1, text: "asst: hello \ud800" },
         { l: 1, i: 0, text: "greetings" }
       ])
-      const again = yield* Effect.flip(store.putNodes([{ l: 2, i: 0, text: "new" }, { l: 0, i: 1, text: "other" }]))
+      // Read back one by one, in the order written.
+      const written = yield* Effect.forEach([[0, 0], [0, 1], [1, 0]] as const, ([l, i]) => Effect.map(store.node(l, i), Option.getOrThrow))
+      const again = yield* Effect.flip(putNodes(store, [{ l: 2, i: 0, text: "new" }, { l: 0, i: 1, text: "other" }]))
       return {
         written,
         again,
@@ -397,22 +390,22 @@ export const storeCases1 = (harness: Harness) => {
     const many = 12_000
     const found = await h.withStore(h.newFile(), Effect.gen(function*() {
       const store = yield* Store
-      yield* store.putNodes(Array.from({ length: many }, (_, i) => ({ l: 0, i, text: `n${i}` })))
+      yield* putNodes(store, Array.from({ length: many }, (_, i) => ({ l: 0, i, text: `n${i}` })))
       return yield* store.nodes(Array.from({ length: many + 5 }, (_, i): Part => [0, i]))
     }))
     expect(found.length).toBe(many)
     expect(new Set(found.map((n) => n.i)).size).toBe(many)
   })
 
-  test("a view comes back part for part, and a second write replaces it", async () => {
+  test("commit: a view comes back part for part, and a second write replaces it", async () => {
     const file = h.newFile()
     const parts: Array<Part> = [[3, 0], [2, 2], [0, 12], [0, 13]]
     await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
       expect(Option.isNone(yield* store.view("chat"))).toBe(true)
-      yield* store.putView({ name: "chat", parts: [[0, 0]], batch: false })
-      yield* store.putView({ name: "chat", parts, batch: true })
-      yield* store.putView({ name: "seen", parts: [], batch: false })
+      yield* putView(store, { name: "chat", parts: [[0, 0]], batch: false })
+      yield* putView(store, { name: "chat", parts, batch: true })
+      yield* putView(store, { name: "seen", parts: [], batch: false })
     }))
     const views = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
@@ -432,8 +425,9 @@ export const storeCases1 = (harness: Harness) => {
     const file = h.newFile()
     const result = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      yield* store.append([{ kind: "user", text: "before" }])
-      const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+      yield* append(store, [{ kind: "user", text: "before" }])
+      // The turn's `start` is the chat's event 1.
+      const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
       const before = { chat: yield* store.chat, items: yield* store.turnItems(turn.id), usage: yield* store.usage() }
       // The last step tells an approval that the chat has not.
       const lost = change({
@@ -457,19 +451,19 @@ export const storeCases1 = (harness: Harness) => {
     expect(result.error.op).toBe("tellApproval")
     expect(result.after).toEqual(result.before)
     expect(result.done.messages.map((message) => message.i)).toEqual([1])
-    expect(result.done.events).toEqual([1])
+    expect(result.done.events).toEqual([2])
     expect(result.done.turn).toBeNull()
     expect(Option.isNone(result.view)).toBe(true)
     expect(await h.rows(file, "select i, text from everchat_msg order by i")).toEqual([{ i: 0, text: "before" }, { i: 1, text: "kept" }])
     expect(await h.rows(file, "select l, i, text from everchat_node")).toEqual([{ l: 0, i: 1, text: "user: kept" }])
-    expect(await h.rows(file, "select n, type, msg from everchat_event")).toEqual([{ n: 1, type: "message", msg: 1 }])
+    expect(await h.rows(file, "select n, type, msg from everchat_event order by n")).toEqual([{ n: 1, type: "start", msg: null }, { n: 2, type: "message", msg: 1 }])
   })
 
   test("a store error inside a commit takes back the writes before it: a node written twice", async () => {
     const file = h.newFile()
     await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      yield* store.putNodes([{ l: 0, i: 0, text: "first" }])
+      yield* putNodes(store, [{ l: 0, i: 0, text: "first" }])
       const error = yield* Effect.flip(store.commit(change({ messages: [{ kind: "user", text: "lost" }], nodes: [{ l: 0, i: 0, text: "second write" }] })))
       expect(error).toBeInstanceOf(StoreError)
       expect(yield* store.count).toBe(0)
@@ -489,44 +483,40 @@ export const storeCases1 = (harness: Harness) => {
   // Images, heads, usage
   // --------------------
 
-  test("an image is stored once by name", async () => {
+  test("image reads an image as its row has it, and a commit's page keeps its images in their order (imagesOf); the rows of the images by plain SQL", async () => {
     const file = h.newFile()
-    const png = new Uint8Array([1, 2, 3])
+    await h.withStore(file, Effect.void)
+    // No event writes an image's row.
+    await h.write(file, `insert into everchat_image (chat, n, name, type, width, height, source, created, bytes) values
+      (1, 1, 'aa.png', 'image/png', 2, 1, 'person', 1, X'010203'),
+      (1, 2, 'bb.jpg', 'image/jpeg', 1568, 1000, 'tool', 1, X'010203')`)
+    const [a, b] = [1, 2]
     const result = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      const sent = { name: "aa.png", type: "image/png", width: 2, height: 1, source: "person" as const, bytes: png }
-      const a = yield* store.putImage(sent)
-      const again = yield* store.putImage({ ...sent, bytes: new Uint8Array([9]) })
-      const b = yield* store.putImage({
-        name: "bb.jpg",
-        type: "image/jpeg",
-        width: 1568,
-        height: 1000,
-        source: "tool",
-        bytes: png
-      })
-      const [message] = yield* store.append([{ kind: "user", text: "look", images: [b, a] }])
-      return { a, again, b, image: yield* store.image(a), none: yield* store.image(99), of: yield* store.imagesOf(message!.i) }
+      const [message] = yield* append(store, [{ kind: "user", text: "look", images: [b, a] }])
+      return { image: yield* store.image(a), none: yield* store.image(99), of: yield* store.imagesOf(message!.i) }
     }))
-    expect(result.again).toBe(result.a)
-    expect(result.of).toEqual([result.b, result.a])
+    expect(result.of).toEqual([b, a])
     expect(Option.isNone(result.none)).toBe(true)
     const image = Option.getOrThrow(result.image)
     expect([image.name, image.type, image.width, image.height, image.source]).toEqual(["aa.png", "image/png", 2, 1, "person"])
     expect([...image.bytes]).toEqual([1, 2, 3])
     // A message's images, in their order.
-    expect(await h.rows(file, "select msg, n, image from everchat_msg_image order by n")).toEqual([{ msg: 0, n: 0, image: result.b }, { msg: 0, n: 1, image: result.a }])
+    expect(await h.rows(file, "select msg, n, image from everchat_msg_image order by n")).toEqual([{ msg: 0, n: 0, image: b }, { msg: 0, n: 1, image: a }])
   })
 
-  test("a head is stored once, and found by its text", async () => {
-    const result = await h.withStore(h.newFile(), Effect.gen(function*() {
+  test("beginTurn: two turns with one head store it once, and the head is found by its id", async () => {
+    const file = h.newFile()
+    const result = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      const a = yield* store.putHead(`{"system":"one"}`)
-      const b = yield* store.putHead(`{"system":"two"}`)
-      return { a, b, again: yield* store.putHead(`{"system":"one"}`), body: yield* store.head(b), none: yield* store.head(99) }
+      yield* startTurn(store, { head: `{"system":"one"}`, firstMsg: 0 })
+      yield* startTurn(store, { head: `{"system":"two"}`, firstMsg: 0 })
+      yield* startTurn(store, { head: `{"system":"one"}`, firstMsg: 0 })
+      return { body: yield* store.head(2), none: yield* store.head(99) }
     }))
-    expect(result.again).toBe(result.a)
-    expect(result.b).not.toBe(result.a)
+    // The turns' heads: the first and the third are one row.
+    expect(await h.rows(file, "select n, head from everchat_turn order by n")).toEqual([{ n: 1, head: 1 }, { n: 2, head: 2 }, { n: 3, head: 1 }])
+    expect(await h.rows(file, "select count(*) as n from everchat_head")).toEqual([{ n: 2 }])
     expect(Option.getOrUndefined(result.body)).toBe(`{"system":"two"}`)
     expect(Option.isNone(result.none)).toBe(true)
   })
@@ -536,10 +526,10 @@ export const storeCases1 = (harness: Harness) => {
     const cheap = { vendor: "openai", model: "small", effort: "low", speed: "slow" }
     await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      yield* store.putNodes([{ l: 0, i: 0, text: "a line" }])
+      yield* putNodes(store, [{ l: 0, i: 0, text: "a line" }])
       const usage = { served: "compaction" as const, pick: cheap, input: 100, cacheRead: 9000, cacheWrite: 50, output: 40 }
-      yield* store.addUsage({ ...usage, node: [0, 0], request: "req_1" })
-      yield* store.addUsage({ ...usage, node: [0, 1], micros: 1234, expected: 9100 })
+      yield* addUsage(store, { ...usage, node: [0, 0], request: "req_1" })
+      yield* addUsage(store, { ...usage, node: [0, 1], micros: 1234, expected: 9100 })
     }))
     expect(await h.rows(file, "select count(*) as n from everchat_pick")).toEqual([{ n: 2 }])
     expect(await h.rows(file, `
@@ -558,18 +548,20 @@ export const storeCases1 = (harness: Harness) => {
     const parts: Array<Part> = [[1, 0], [0, 2]]
     const before = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      const messages = yield* store.append([
+      const messages = yield* append(store, [
         { kind: "user", text: "one" },
         { kind: "asst", text: "two" },
         { kind: "user", text: "three" }
       ])
-      const nodes = yield* store.putNodes([
+      yield* putNodes(store, [
         { l: 0, i: 0, text: "user: one" },
         { l: 0, i: 1, text: "asst: two" },
         { l: 0, i: 2, text: "user: three" },
         { l: 1, i: 0, text: "a talk" }
       ])
-      yield* store.putView({ name: "chat", parts, batch: false })
+      const nodes = yield* store.nodes([[0, 0], [0, 1], [0, 2], [1, 0]])
+      expect(nodes.length).toBe(4)
+      yield* putView(store, { name: "chat", parts, batch: false })
       return { messages, nodes }
     }))
     const after = await h.withStore(file, Effect.gen(function*() {
@@ -578,7 +570,7 @@ export const storeCases1 = (harness: Harness) => {
         messages: yield* store.messages(0, yield* store.count),
         nodes: yield* store.nodes([[0, 0], [0, 1], [0, 2], [1, 0]]),
         view: yield* store.view("chat"),
-        next: yield* store.append([{ kind: "asst", text: "four" }])
+        next: yield* append(store, [{ kind: "asst", text: "four" }])
       }
     }))
     expect(after.messages).toEqual(before.messages)
@@ -643,9 +635,9 @@ export const storeCases1 = (harness: Harness) => {
     const file = h.newFile()
     const got = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      const first = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
-      yield* store.endTurn(first.id, "done")
-      const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+      const first = yield* startTurn(store, { head: "{}", firstMsg: 0 })
+      yield* endTurn(store, first.id, "done")
+      const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
       const program = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "await send(1)" })
       const send = yield* store.startCall({ turn: turn.id, parent: program, fn: "send", input: "{\"to\":\"x\"}" })
       const approval = yield* store.pendCall(send, (n) => `send waits: approval ${n}`)
@@ -874,7 +866,6 @@ export const storeCases1 = (harness: Harness) => {
     const got = await withClock(file, Effect.gen(function*() {
       const store = yield* Store
       const ids = yield* functions(store, 6)
-      yield* store.append([{ kind: "note", text: "one" }])
       yield* TestClock.setTime(1000)
       yield* store.pendCall(ids[0]!, (n) => `waits ${n}`)
       yield* TestClock.setTime(1000 + WAIT)
@@ -890,7 +881,8 @@ export const storeCases1 = (harness: Harness) => {
         ["startApproval 2", Effect.map(store.startApproval(2), id)],
         ["startApproval 3", Effect.map(store.startApproval(3), id)],
         ["endApproval 2", Effect.map(store.endApproval(2, { status: "done", output: "ok" }), id)],
-        ["tellApproval 2", store.tellApproval(2, 0)],
+        // A note's tell, whose page is the chat's message 0.
+        ["tellApproval 2", Effect.asVoid(tellApproval(store, 2))],
         ["cutApprovals", Effect.map(store.cutApprovals("cut"), idsOf)]
       ]
       const seen = []
@@ -911,12 +903,11 @@ export const storeCases1 = (harness: Harness) => {
     ])
   })
 
-  test("tellApproval sets msg one time and refuses a pending, yes or running row; untoldApprovals lists by id and loses a row when it is told", async () => {
+  test("commit: a note's tellApproval sets msg to the note's first page one time, and refuses a pending, yes or running row, and the note's page with it; untoldApprovals lists by id and loses a row when it is told", async () => {
     const file = h.newFile()
     const got = await withClock(file, Effect.gen(function*() {
       const store = yield* Store
       const ids = yield* functions(store, 8)
-      yield* store.append([{ kind: "note", text: "one" }, { kind: "note", text: "two" }])
       yield* TestClock.setTime(1000)
       yield* store.pendCall(ids[4]!, (n) => `waits ${n}`) // 1: expired
       yield* TestClock.setTime(1000 + WAIT)
@@ -933,15 +924,18 @@ export const storeCases1 = (harness: Harness) => {
       yield* store.startApproval(4)
       const id = (rows: ReadonlyArray<{ readonly id: number }>) => rows.map((row) => row.id)
       const first = id(yield* store.untoldApprovals())
-      const refused = yield* Effect.forEach([2, 3, 4, 9], (n) => Effect.flip(store.tellApproval(n, 0)))
+      const refused = yield* Effect.forEach([2, 3, 4, 9], (n) => Effect.flip(tellApproval(store, n)))
+      const afterRefused = yield* store.count
       yield* TestClock.setTime(1000 + WAIT + 2)
-      yield* store.tellApproval(6, 1)
+      // The chat's message 0.
+      const told = yield* tellApproval(store, 6)
       const afterOne = id(yield* store.untoldApprovals())
-      const twice = yield* Effect.flip(store.tellApproval(6, 0))
-      const noMessage = yield* Effect.flip(store.tellApproval(5, 99))
-      for (const n of [1, 5, 7, 8]) yield* store.tellApproval(n, 0)
+      const twice = yield* Effect.flip(tellApproval(store, 6))
+      const afterTwice = yield* store.count
+      // The chat's messages 1 to 4.
+      for (const n of [1, 5, 7, 8]) yield* tellApproval(store, n)
       const last = id(yield* store.untoldApprovals())
-      return { first, refused, afterOne, twice, noMessage, last, rows: yield* store.approvals() }
+      return { first, refused, afterRefused, told: told.i, afterOne, twice, afterTwice, last, rows: yield* store.approvals() }
     }))
     expect(got.first).toEqual([1, 5, 6, 7, 8])
     expect(got.refused.map((error) => [error instanceof StoreError, error.op, String(error.cause)])).toEqual([
@@ -950,23 +944,24 @@ export const storeCases1 = (harness: Harness) => {
       [true, "tellApproval", "Error: the approval 4 is running, and has no end to tell"],
       [true, "tellApproval", "Error: the chat has no approval 9"]
     ])
+    // A refused tell writes no page.
+    expect(got.afterRefused).toBe(0)
+    expect(got.told).toBe(0)
     expect(got.afterOne).toEqual([1, 5, 7, 8])
-    expect([got.twice.op, String(got.twice.cause)]).toEqual(["tellApproval", "Error: the approval 6 was told already, at message 1"])
-    expect(got.noMessage).toBeInstanceOf(StoreError)
-    // The reference (chat, msg) refuses a message that the chat has not.
-    expect(String((got.noMessage.cause as { readonly cause?: unknown }).cause)).toContain("ConstraintError")
+    expect([got.twice.op, String(got.twice.cause)]).toEqual(["tellApproval", "Error: the approval 6 was told already, at message 0"])
+    expect(got.afterTwice).toBe(1)
     expect(got.last).toEqual([])
     expect(got.rows.map((row) => [row.id, row.status, row.msg])).toEqual([
-      [1, "expired", 0],
+      [1, "expired", 1],
       [2, "pending", null],
       [3, "yes", null],
       [4, "running", null],
-      [5, "no", 0],
-      [6, "done", 1],
-      [7, "failed", 0],
-      [8, "cut", 0]
+      [5, "no", 2],
+      [6, "done", 0],
+      [7, "failed", 3],
+      [8, "cut", 4]
     ])
-    expect(await approvalRow(file, 6)).toMatchObject({ msg: 1, updated: 1000 + WAIT + 2 })
+    expect(await approvalRow(file, 6)).toMatchObject({ msg: 0, updated: 1000 + WAIT + 2 })
   })
 
   // Wake-ups
@@ -1124,38 +1119,6 @@ export const storeCases1 = (harness: Harness) => {
     ])
   })
 
-  test("pendWake with a fire waiting: one fire still waits, pending the given slot, missed the old missed + 1 + the given count, at most 1,000, due as given", async () => {
-    const file = h.newFile()
-    const got = await withClock(file, Effect.gen(function*() {
-      const store = yield* Store
-      const row = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-      const capped = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-      const full = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-      yield* store.pendWake(row.id, { pending: T0, missed: 3, due: T0 + H })
-      yield* store.pendWake(capped.id, { pending: T0, missed: 3, due: T0 + H })
-      yield* store.pendWake(full.id, { pending: T0, missed: 1000, due: T0 + H })
-      yield* TestClock.setTime(T0 + 7)
-      const answers = [
-        yield* store.pendWake(row.id, { pending: T0 + 2 * H, missed: 5, due: T0 + 3 * H }),
-        yield* store.pendWake(capped.id, { pending: T0 + 2 * H, missed: 996, due: T0 + 3 * H }),
-        yield* store.pendWake(full.id, { pending: T0 + 2 * H, missed: 0, due: T0 + 3 * H })
-      ]
-      const once = yield* store.wakes()
-      yield* TestClock.setTime(T0 + 8)
-      answers.push(yield* store.pendWake(capped.id, { pending: T0 + 3 * H, missed: 0, due: T0 + 4 * H }))
-      return { rows: [row, capped, full], answers, once, twice: yield* wakeOf(store, capped.id) }
-    }))
-    expect(got.answers).toEqual([true, true, true, true])
-    const [row, capped, full] = got.rows
-    expect(got.once).toEqual([
-      { ...row!, pending: T0 + 2 * H, missed: 3 + 1 + 5, due: T0 + 3 * H, updated: T0 + 7 },
-      { ...capped!, pending: T0 + 2 * H, missed: 1000, due: T0 + 3 * H, updated: T0 + 7 },
-      { ...full!, pending: T0 + 2 * H, missed: 1000, due: T0 + 3 * H, updated: T0 + 7 }
-    ])
-    // 3 + 1 + 996 is the bound itself; one more slot stays at it.
-    expect(got.twice).toEqual({ ...capped!, pending: T0 + 3 * H, missed: 1000, due: T0 + 4 * H, updated: T0 + 8 })
-  })
-
   test("pendWake changes nothing and gives false, with no StoreError: a slot at or before the waiting pending, at or before the row's slot, a stopped row, a row that is not there, and a chat whose wake-ups are off; then on, the same slot is taken", async () => {
     const file = h.newFile()
     const first = await withClock(file, Effect.gen(function*() {
@@ -1248,99 +1211,7 @@ export const storeCases1 = (harness: Harness) => {
     expect(again.after).toEqual({ ...got.after!, slot: T0 + H, fired: 2, lastTurn: again.turn, due: T0 + 2 * H, updated: T0 + H })
   })
 
-  test("fireWake with a newer slot written between the read and the fire: slot the slot read, the newer slot waits on, and missed loses the read's missed + 1; not below 0; a count at 1,000 stays", async () => {
-    const file = h.newFile()
-    const got = await withClock(file, Effect.gen(function*() {
-      const store = yield* Store
-      const newer = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-      const stale = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-      const capped = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-      for (const [row, missed] of [[newer, 4], [stale, 4], [capped, 998]] as const) {
-        yield* store.pendWake(row.id, { pending: T0, missed, due: T0 + H })
-      }
-      const reads = [yield* wakeOf(store, newer.id), yield* wakeOf(store, stale.id), yield* wakeOf(store, capped.id)]
-      // The firer writes a newer slot of each before the fire.
-      for (const row of [newer, stale, capped]) yield* store.pendWake(row.id, { pending: T0 + 2 * H, missed: 5, due: T0 + 3 * H })
-      yield* TestClock.setTime(T0 + 2 * H + 1)
-      const turns = [
-        yield* fire(store, newer.id, { pending: T0, missed: 4 }),
-        // A read whose missed is past the row's: missed stops at 0.
-        yield* fire(store, stale.id, { pending: T0, missed: 50 }),
-        yield* fire(store, capped.id, { pending: T0, missed: 998 })
-      ]
-      return { reads, turns, after: yield* store.wakes() }
-    }))
-    const [newer, stale, capped] = got.reads
-    expect([newer!.missed, stale!.missed, capped!.missed]).toEqual([4, 4, 998])
-    const fired = { slot: T0, pending: T0 + 2 * H, fired: 1, settled: false, due: T0 + 3 * H, updated: T0 + 2 * H + 1 }
-    expect(got.after).toEqual([
-      // 4 + 1 + 5 = 10 before the fire; the fire takes 4 + 1.
-      { ...newer!, ...fired, missed: 5, lastTurn: got.turns[0]! },
-      { ...stale!, ...fired, missed: 0, lastTurn: got.turns[1]! },
-      // 998 + 1 + 5 is past the bound: it stays at 1,000.
-      { ...capped!, ...fired, missed: 1000, lastTurn: got.turns[2]! }
-    ])
-  })
-
-  test("the least and the greatest of the wake-ups' writes are null when a side is null, as SQLite's min and max give: a missed of null in pendWake (no fire waiting, and a fire waiting) and in fireWake's read (a newer slot waits) makes missed null, which the table refuses: StoreError, and nothing is written", async () => {
-    const file = h.newFile()
-    const got = await withClock(file, Effect.gen(function*() {
-      const store = yield* Store
-      const idle = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-      const waits = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-      const newer = made(yield* store.makeWake({ ...ROUTINE, first: T0 }, 20))
-      yield* store.pendWake(waits.id, { pending: T0, missed: 2, due: T0 + H })
-      yield* store.pendWake(newer.id, { pending: T0, missed: 4, due: T0 + H })
-      yield* store.pendWake(newer.id, { pending: T0 + 2 * H, missed: 5, due: T0 + 3 * H })
-      const before = { wakes: yield* store.wakes(), turns: (yield* store.turns(null, 10)).length }
-      yield* TestClock.setTime(T0 + 2 * H + 1)
-      const none = null as unknown as number
-      const tries: Array<Effect.Effect<unknown, StoreError>> = [
-        store.pendWake(idle.id, { pending: T0, missed: none, due: T0 + H }),
-        store.pendWake(waits.id, { pending: T0 + H, missed: none, due: T0 + 2 * H }),
-        fire(store, newer.id, { pending: T0, missed: none })
-      ]
-      const results = []
-      for (const one of tries) results.push(yield* Effect.result(one))
-      return { before, results, after: { wakes: yield* store.wakes(), turns: (yield* store.turns(null, 10)).length } }
-    }))
-    // Each store's table refuses the null, with its own text, which no case
-    // reads.
-    expect(got.results.map((result) => (result._tag === "Failure" ? [result.failure instanceof StoreError, result.failure.op] : ["no error", result.success]))).toEqual([
-      [true, "pendWake"],
-      [true, "pendWake"],
-      [true, "fireWake"]
-    ])
-    expect(got.after).toEqual(got.before)
-  })
-
-  test("fireWake of a reminder stops it, why fired, with nothing left to fire; also a reminder whose pendWake gave a due, and one with a newer pending written between the read and the fire (ruling 4a): no StoreError", async () => {
-    const file = h.newFile()
-    const got = await withClock(file, Effect.gen(function*() {
-      const store = yield* Store
-      const plain = made(yield* store.makeWake({ ...REMINDER, text: "plain", at: T0, first: T0 }, 20))
-      const withDue = made(yield* store.makeWake({ ...REMINDER, text: "with a due", at: T0, first: T0 }, 20))
-      const newer = made(yield* store.makeWake({ ...REMINDER, text: "a newer slot", at: T0, first: T0 }, 20))
-      yield* store.pendWake(plain.id, { pending: T0, missed: 0, due: null })
-      yield* store.pendWake(withDue.id, { pending: T0, missed: 0, due: T0 + H })
-      yield* store.pendWake(newer.id, { pending: T0, missed: 1, due: null })
-      yield* store.pendWake(newer.id, { pending: T0 + H, missed: 2, due: null })
-      yield* TestClock.setTime(T0 + H + 1)
-      const exits = [
-        yield* Effect.exit(fire(store, plain.id, { pending: T0, missed: 0 })),
-        yield* Effect.exit(fire(store, withDue.id, { pending: T0, missed: 0 })),
-        yield* Effect.exit(fire(store, newer.id, { pending: T0, missed: 1 }))
-      ]
-      return { rows: [plain, withDue, newer], exits, after: yield* store.wakes(), active: yield* store.wakes({ active: true }) }
-    }))
-    expect(got.exits.map((exit) => Exit.isSuccess(exit) ? "fired" : String(Cause.squash(exit.cause)))).toEqual(["fired", "fired", "fired"])
-    const turns = got.exits.map((exit) => (Exit.isSuccess(exit) ? exit.value : null))
-    const stopped = { slot: T0, pending: null, missed: 0, due: null, fired: 1, settled: false, stopped: T0 + H + 1, why: "fired" as const, updated: T0 + H + 1 }
-    expect(got.after).toEqual(got.rows.map((row, k) => ({ ...row, ...stopped, lastTurn: turns[k] ?? null })))
-    expect(got.active).toEqual([])
-  })
-
-  test("fireWake fails with StoreError and writes nothing for a row that is not there, a stopped row, a row whose end is not counted, a row with no fire waiting, a read of a slot that is not the row's waiting one or older, and a turn that the chat has not", async () => {
+  test("commit: an offer's fireWake fails with StoreError and writes nothing, not the offer's page or turn either, for a row that is not there, a stopped row, a row whose end is not counted, a row with no fire waiting, and a read of a slot that is not the row's waiting one or older", async () => {
     const file = h.newFile()
     const got = await withClock(file, Effect.gen(function*() {
       const store = yield* Store
@@ -1354,30 +1225,30 @@ export const storeCases1 = (harness: Harness) => {
       yield* store.pendWake(unsettled.id, { pending: T0 + H, missed: 0, due: T0 + 2 * H })
       yield* store.pendWake(reminder.id, { pending: T0, missed: 0, due: null })
       yield* fire(store, reminder.id, { pending: T0, missed: 0 })
-      const before = { wakes: yield* store.wakes(), turns: (yield* store.turns(null, 10)).length }
-      const [turn] = yield* store.turns(null, 1)
+      const state = Effect.gen(function*() {
+        return { wakes: yield* store.wakes(), turns: (yield* store.turns(null, 10)).length, count: yield* store.count, seq: (yield* store.chat).seq }
+      })
+      const before = yield* state
       const tries = [
-        store.fireWake(9, turn!.id, { pending: T0 + H, missed: 0 }),
-        store.fireWake(reminder.id, turn!.id, { pending: T0, missed: 0 }),
-        store.fireWake(unsettled.id, turn!.id, { pending: T0 + H, missed: 0 }),
-        store.fireWake(idle.id, turn!.id, { pending: T0, missed: 0 }),
-        store.fireWake(waits.id, turn!.id, { pending: T0 + 2 * H, missed: 0 }),
-        store.fireWake(waits.id, 99, { pending: T0 + H, missed: 0 })
+        fire(store, 9, { pending: T0 + H, missed: 0 }),
+        fire(store, reminder.id, { pending: T0, missed: 0 }),
+        fire(store, unsettled.id, { pending: T0 + H, missed: 0 }),
+        fire(store, idle.id, { pending: T0, missed: 0 }),
+        fire(store, waits.id, { pending: T0 + 2 * H, missed: 0 })
       ]
       const errors = []
       for (const one of tries) errors.push(yield* Effect.flip(one))
-      return { before, errors, after: { wakes: yield* store.wakes(), turns: (yield* store.turns(null, 10)).length } }
+      return { before, errors, after: yield* state }
     }))
-    // The sixth, a turn that the chat has not: each store's database refuses
-    // it, with its own text, which no case reads.
-    expect(got.errors.map((error, k) => [error instanceof StoreError, error.op, k < 5 ? String(error.cause) : null])).toEqual([
+    expect(got.errors.map((error) => [error instanceof StoreError, error.op, String(error.cause)])).toEqual([
       [true, "fireWake", "Error: the chat has no wake-up 9"],
       [true, "fireWake", "Error: the wake-up 4 stopped, and has no fire"],
       [true, "fireWake", "Error: the wake-up 2's last fire is not settled"],
       [true, "fireWake", `Error: the wake-up 3 has no fire of the slot ${T0} waiting`],
-      [true, "fireWake", `Error: the wake-up 1 has no fire of the slot ${T0 + 2 * H} waiting`],
-      [true, "fireWake", null]
+      [true, "fireWake", `Error: the wake-up 1 has no fire of the slot ${T0 + 2 * H} waiting`]
     ])
+    // Two fires went before: two turns, two pages.
+    expect([got.before.turns, got.before.count]).toEqual([2, 2])
     expect(got.after).toEqual(got.before)
   })
 
@@ -1403,7 +1274,7 @@ export const storeCases1 = (harness: Harness) => {
         const slot = T0 + k * H
         yield* TestClock.setTime(slot)
         const turn = yield* fireSlot(store, 1, slot)
-        yield* store.endTurn(turn, status, why)
+        yield* endTurn(store, turn, status, why)
         const unsettled = unsettledOf(yield* store.unsettledWakes())
         yield* TestClock.setTime(slot + 1)
         const answer = yield* store.settleWake(1, turn, end)
@@ -1419,165 +1290,6 @@ export const storeCases1 = (harness: Harness) => {
       { unsettled: [[1, 4, "stopped", "Stopped.", 1]], answer: { settled: true, stopped: false }, row: [1, true, T0 + 3 * H + 1, null, null, 4, 4] },
       { unsettled: [[1, 5, "done", null, 1]], answer: { settled: true, stopped: false }, row: [0, true, T0 + 4 * H + 1, null, null, 5, 5] }
     ])
-  })
-
-  test(`settleWake: the second failure in a row (WAKE_FAILURES) stops the active row in the same statement, why failed, at the clock's time, with its waiting fire cleared (due, pending null, missed 0); it gives settled and stopped, and the row is in no answer of dueWakes, pendingWake or wakes({ active: true })`, async () => {
-    const file = h.newFile()
-    const got = await withClock(file, Effect.gen(function*() {
-      const store = yield* Store
-      yield* TestClock.setTime(T0)
-      made(yield* store.makeWake(ROUTINE, 20))
-      const first = yield* fireSlot(store, 1, T0)
-      const once = yield* store.settleWake(1, first, "failed")
-      yield* TestClock.setTime(T0 + H)
-      const second = yield* fireSlot(store, 1, T0 + H)
-      // While the turn runs, a newer slot comes and waits, with 4 missed.
-      yield* TestClock.setTime(T0 + 3 * H)
-      const pended = yield* store.pendWake(1, { pending: T0 + 3 * H, missed: 4, due: T0 + 4 * H })
-      const waiting = (yield* wakeOf(store, 1))!
-      yield* TestClock.setTime(T0 + 3 * H + 5)
-      const twice = yield* store.settleWake(1, second, "failed")
-      return {
-        once,
-        pended,
-        waiting: [waiting.pending, waiting.missed, waiting.due],
-        twice,
-        row: (yield* wakeOf(store, 1))!,
-        due: yield* store.dueWakes(Number.MAX_SAFE_INTEGER),
-        pending: yield* store.pendingWake(),
-        active: yield* store.wakes({ active: true })
-      }
-    }))
-    expect(WAKE_FAILURES).toBe(2)
-    expect(got.once).toEqual({ settled: true, stopped: false })
-    expect(got.pended).toBe(true)
-    expect(got.waiting).toEqual([T0 + 3 * H, 4, T0 + 4 * H])
-    expect(got.twice).toEqual({ settled: true, stopped: true })
-    expect(got.row).toMatchObject({
-      failed: 2,
-      settled: true,
-      stopped: T0 + 3 * H + 5,
-      why: "failed",
-      stopCall: null,
-      due: null,
-      pending: null,
-      missed: 0,
-      slot: T0 + H,
-      fired: 2,
-      lastTurn: 2,
-      updated: T0 + 3 * H + 5
-    })
-    expect(got.due).toEqual([])
-    expect(Option.isNone(got.pending)).toBe(true)
-    expect(got.active).toEqual([])
-  })
-
-  test("settleWake of a row stopped in between (by the person, by unwake, a reminder that fired) counts the end and settles it, and the row keeps its first stopped and why: a count that reaches 2 then stops nothing, and the answer is settled and not stopped", async () => {
-    const file = h.newFile()
-    const got = await withClock(file, Effect.gen(function*() {
-      const store = yield* Store
-      const [call] = yield* functions(store, 1)
-      yield* TestClock.setTime(T0)
-      made(yield* store.makeWake(ROUTINE, 20))
-      made(yield* store.makeWake({ ...ROUTINE, text: "the other" }, 20))
-      made(yield* store.makeWake({ ...ROUTINE, text: "the third" }, 20))
-      made(yield* store.makeWake({ ...REMINDER, at: T0 + 2 * H, first: T0 + 2 * H }, 20))
-      // Routines 2 and 3 have failed once; each fires again.
-      const turns: Array<number> = []
-      for (const n of [2, 3]) {
-        yield* store.settleWake(n, yield* fireSlot(store, n, T0), "failed")
-        turns.push(yield* fireSlot(store, n, T0 + H))
-      }
-      // The reminder fires: it stops, why fired.
-      const reminder = yield* fireSlot(store, 4, T0 + 2 * H)
-      yield* TestClock.setTime(T0 + 3 * H)
-      const stops = [yield* store.stopWake(2, "person"), yield* store.stopWake(3, "unwake", call!)]
-      yield* TestClock.setTime(T0 + 4 * H)
-      const answers = [
-        yield* store.settleWake(2, turns[0]!, "failed"),
-        yield* store.settleWake(3, turns[1]!, "failed"),
-        yield* store.settleWake(4, reminder, "failed")
-      ]
-      const rows = (yield* store.wakes()).filter((wake) => wake.id > 1)
-      return { stops, answers, rows: rows.map((row) => [row.id, row.failed, row.settled, row.stopped, row.why, row.stopCall, row.updated]) }
-    }))
-    expect(got.stops).toEqual([true, true])
-    expect(got.answers).toEqual([{ settled: true, stopped: false }, { settled: true, stopped: false }, { settled: true, stopped: false }])
-    expect(got.rows).toEqual([
-      [2, 2, true, T0 + 3 * H, "person", null, T0 + 4 * H],
-      [3, 2, true, T0 + 3 * H, "unwake", 2, T0 + 4 * H],
-      [4, 1, true, T0, "fired", null, T0 + 4 * H]
-    ])
-  })
-
-  test("settleWake while the chat's wake-ups are off: the end is counted, and the second failure stops the row, as when on (the switch is not read)", async () => {
-    const file = h.newFile()
-    const got = await withClock(file, Effect.gen(function*() {
-      const store = yield* Store
-      yield* TestClock.setTime(T0)
-      made(yield* store.makeWake(ROUTINE, 20))
-      made(yield* store.makeWake({ ...ROUTINE, text: "the other" }, 20))
-      const one = yield* fireSlot(store, 1, T0)
-      const two = yield* fireSlot(store, 2, T0)
-      const off = yield* store.setWakeups(false)
-      const done = yield* store.settleWake(1, one, "done")
-      const failed = yield* store.settleWake(2, two, "failed")
-      // Off: no fire is pended; on, routine 2 fires again; off, its second
-      // failure is counted.
-      yield* store.setWakeups(true)
-      const again = yield* fireSlot(store, 2, T0 + H)
-      yield* store.setWakeups(false)
-      const stopped = yield* store.settleWake(2, again, "failed")
-      return { off, done, failed, stopped, chat: (yield* store.chat).wakeups, rows: (yield* store.wakes()).map((row) => [row.id, row.failed, row.settled, row.why]) }
-    }))
-    expect(got).toEqual({
-      off: true,
-      done: { settled: true, stopped: false },
-      failed: { settled: true, stopped: false },
-      stopped: { settled: true, stopped: true },
-      chat: false,
-      rows: [[1, 0, true, null], [2, 2, true, "failed"]]
-    })
-  })
-
-  test("settleWake changes nothing, and gives not settled, for another turn than the row's last, an older one, a second settle, a row that never fired, and a row that is not there: the row and its updated as they were", async () => {
-    const file = h.newFile()
-    const got = await withClock(file, Effect.gen(function*() {
-      const store = yield* Store
-      yield* TestClock.setTime(T0)
-      made(yield* store.makeWake(ROUTINE, 20))
-      made(yield* store.makeWake({ ...ROUTINE, text: "never fired" }, 20))
-      const first = yield* fireSlot(store, 1, T0)
-      yield* store.settleWake(1, first, "failed")
-      yield* TestClock.setTime(T0 + H)
-      const last = yield* fireSlot(store, 1, T0 + H)
-      // A turn of no fire of this row.
-      const other = (yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })).id
-      const before = yield* Effect.promise(() => wakeRow(file, 1))
-      yield* TestClock.setTime(T0 + 2 * H)
-      const refused = [
-        yield* store.settleWake(1, other, "failed"),
-        yield* store.settleWake(1, first, "failed"),
-        yield* store.settleWake(1, 99, "done"),
-        yield* store.settleWake(2, last, "failed"),
-        yield* store.settleWake(9, last, "failed")
-      ]
-      const unchanged = yield* Effect.promise(() => wakeRow(file, 1))
-      const settled = yield* store.settleWake(1, last, "done")
-      const after = yield* Effect.promise(() => wakeRow(file, 1))
-      yield* TestClock.setTime(T0 + 3 * H)
-      const twice = [yield* store.settleWake(1, last, "failed"), yield* store.settleWake(1, last, "done")]
-      return { before, refused, unchanged, settled, after, twice, again: yield* Effect.promise(() => wakeRow(file, 1)), never: yield* Effect.promise(() => wakeRow(file, 2)) }
-    }))
-    const none = { settled: false, stopped: false }
-    expect(got.refused).toEqual([none, none, none, none, none])
-    expect(got.unchanged).toEqual(got.before)
-    expect(got.before).toMatchObject({ failed: 1, settled: 0, last_turn: 2 })
-    expect(got.settled).toEqual({ settled: true, stopped: false })
-    expect(got.after).toMatchObject({ failed: 0, settled: 1, last_turn: 2, updated: T0 + 2 * H })
-    expect(got.twice).toEqual([none, none])
-    expect(got.again).toEqual(got.after)
-    expect(got.never).toMatchObject({ failed: 0, settled: 1, last_turn: null, updated: T0 })
   })
 
   test("settleWake, stopWake and setWakeups are each the write of a note: in the note's commit they are written with its page, and a commit that fails after them leaves neither the page nor their change", async () => {
@@ -1699,7 +1411,7 @@ export const storeCases1 = (harness: Harness) => {
   // A turn's ceiling (docs/wakeups.md, sections 3 and 6)
   // ----------------------------------------------------
 
-  test("startTurn refuses a ceiling of steps with no tokens, tokens with no steps, 0, a negative number, a fraction, NaN and Infinity with StoreError before its transaction: no turn, head or pick is written; the next turn takes id 1", async () => {
+  test("beginTurn and an accepted commit refuse a ceiling of steps with no tokens, tokens with no steps, 0, a negative number, a fraction, NaN and Infinity with StoreError before the transaction: no turn, head, page or event is written; the next turn takes id 1", async () => {
     const file = h.newFile()
     const tries: ReadonlyArray<{ readonly steps?: number | null; readonly tokens?: number | null }> = [
       { steps: 20 },
@@ -1715,22 +1427,28 @@ export const storeCases1 = (harness: Harness) => {
       { steps: Number.NaN, tokens: 100 },
       { steps: 20, tokens: Number.POSITIVE_INFINITY }
     ]
-    const counts = async () => (await h.rows(file, "select (select count(*) from everchat_turn) as turns, (select count(*) from everchat_head) as heads, (select count(*) from everchat_pick) as picks"))[0]
+    const counts = async () =>
+      (await h.rows(file, "select (select count(*) from everchat_turn) as turns, (select count(*) from everchat_head) as heads, (select count(*) from everchat_pick) as picks, (select count(*) from everchat_msg) as msgs, (select count(*) from everchat_event) as events"))[0]
     await h.withStore(file, Effect.void)
     const before = await counts()
     const got = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      const errors = []
+      const begun = []
+      const accepted = []
       for (const [k, ceiling] of tries.entries()) {
-        errors.push(yield* Effect.flip(store.startTurn({ pick: { ...PICK, model: `refused ${k}` }, head: `{"refused":${k}}`, firstMsg: 0, ...ceiling })))
+        begun.push(yield* Effect.flip(store.beginTurn({ head: `{"refused":${k}}`, ...ceiling }, 0)))
+        accepted.push(yield* Effect.flip(store.commit(change({ messages: [{ kind: "user", text: `refused ${k}` }], event: { _tag: "accepted", turn: { head: `{"refused":${k}}`, ...ceiling } } }))))
       }
       const after = yield* Effect.promise(() => counts())
-      return { errors, after, next: yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0, steps: 20, tokens: 100 }) }
+      return { begun, accepted, after, next: (yield* store.beginTurn({ head: "{}", steps: 20, tokens: 100 }, 0)).turn }
     }))
-    expect(got.errors.map((error) => [error instanceof StoreError, error.op])).toEqual(tries.map(() => [true, "startTurn"]))
-    expect(got.errors.map((error) => String(error.cause))).toEqual(tries.map((ceiling) =>
+    const why = (ceiling: (typeof tries)[number]) =>
       `Error: a turn's ceiling is both steps and tokens, each a whole number over 0, or neither, not ${ceiling.steps ?? null} steps and ${ceiling.tokens ?? null} tokens`
-    ))
+    expect(got.begun.map((error) => [error instanceof StoreError, error.op])).toEqual(tries.map(() => [true, "beginTurn"]))
+    expect(got.begun.map((error) => String(error.cause))).toEqual(tries.map(why))
+    // In a commit, the step's member: the turn's start.
+    expect(got.accepted.map((error) => [error instanceof StoreError, error.op])).toEqual(tries.map(() => [true, "startTurn"]))
+    expect(got.accepted.map((error) => String(error.cause))).toEqual(tries.map(why))
     expect(got.after).toEqual(before)
     expect([got.next.id, got.next.steps, got.next.tokens]).toEqual([1, 20, 100])
   })

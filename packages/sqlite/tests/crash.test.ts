@@ -9,6 +9,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { storeLayer } from "../src/sqlite.ts"
 import { LaunchLive, Store } from "@everchat/core/store"
+import { append } from "./contract/writes.ts"
 import { newFile, options, rows, withStore } from "./help.ts"
 
 const CHILD = path.join(import.meta.dir, "child.ts")
@@ -43,7 +44,7 @@ test("a kill in the middle of an event leaves the event before it whole, and not
       messages: yield* store.messages(0, yield* store.count),
       whole: yield* store.node(0, 0),
       half: yield* store.node(0, 1),
-      next: yield* store.append([{ kind: "user", text: "after the crash" }])
+      next: yield* append(store, [{ kind: "user", text: "after the crash" }])
     }
   }))
   expect(after.messages.map((m) => [m.i, m.text])).toEqual([[0, "whole"]])

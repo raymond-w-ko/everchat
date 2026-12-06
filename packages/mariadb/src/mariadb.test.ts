@@ -8,21 +8,25 @@
 //
 // - The story: a chat made, its store, writes of several kinds, the
 //   launch's end, and the reads of them through `Chats`.
-// - The numbers: two fibers of one chat, each with 100 appends and 100
-//   events, over the pool: each number once and in order.
+// - The numbers: two fibers of one chat, each with 100 commits of a
+//   message and its event, over the pool: each number once and in order.
 // - A pick's race: a pick that another connection puts in just before the
 //   dialect's insert, which then fails with 1062. Under READ COMMITTED,
 //   `pickOf` gives that row's id, outside a transaction and inside one, and
-//   each write that makes a pick (a commit of a message and a usage,
-//   `startTurn`, a launch, `Chats.make`) passes in one run with it, with
-//   no 1020 on 11.8; eight chats that start a turn with one new pick at
-//   once each pass with it, and the pick has one row.
+//   each write that makes a pick (a commit of a message and a usage, a
+//   launch, `Chats.make`) passes in one run with it, with no 1020 on 11.8;
+//   eight chats that commit a usage with one new pick at once each pass
+//   with it, and the pick has one row.
+// - Another failure runs once: a second message of one sender's key fails
+//   with 1062, after one lock of the chat, and writes nothing.
 // - `putView`: the same values two times, another value, and two writes of
 //   one new key at once, ordered by the test's hook.
 // - `version`, `ownerLive` (a launch left open is closed as a crash),
 //   `beforeWrite` (a chat whose row is gone; the lock as each write's first
-//   statement), the ids that are no UUID, the lock's wait (1205), three
-//   once-only acts under contention, and two stores of one chat at once.
+//   statement, and a transition's statements after it), the ids that are
+//   no UUID, the lock's wait (1205), three once-only acts under contention
+//   (`pendCall`, and the commits that tell an approval and fire a
+//   wake-up), and two stores of one chat at once.
 //
 // A statement's trace and the test's hooks are `effect`'s
 // `Statement.CurrentTransformer`, which each statement of the store passes
@@ -39,9 +43,10 @@ import { SqlClient, SqlError, Statement } from "effect/sql"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { Chats, type LaunchInput, type Pick } from "@everchat/core/store"
+import { Chats, type Committed, type LaunchInput, type Pick } from "@everchat/core/store"
 import { ProcessAlive } from "@everchat/sqlite/bun"
 import { change } from "@everchat/sqlite/contract/harness"
+import { putView } from "@everchat/sqlite/contract/writes"
 import { uuidBytes } from "@everchat/sqlite/sql"
 import { make } from "../tests/schema.ts"
 import { type Server, serverPaths, start, VARIABLE, WAIT_MAX } from "../tests/server.ts"
@@ -177,14 +182,18 @@ for (const server of PATHS) {
         const chat = yield* chats.make(tenant, PICK)
         const written = yield* Effect.scoped(Effect.gen(function*() {
           const store = yield* chats.store(tenant, chat, LAUNCH)
-          const messages = yield* store.append([{ kind: "user", text: "hello" }, { kind: "asst", text: "world", more: true }])
-          const nodes = yield* store.putNodes([{ l: 0, i: 0, text: "a" }, { l: 0, i: 1, text: "b" }])
-          yield* store.putView({ name: "chat", parts: [[0, 0]], batch: true })
-          yield* store.putView({ name: "chat", parts: [[0, 0], [0, 1]], batch: false })
-          const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
-          const call = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "return 1" })
-          const events = [yield* store.addEvent({ type: "accepted", msg: 0, msgLast: 1 }), yield* store.addEvent({ type: "start", turn: turn.id })]
-          return { launch: store.launch, messages, nodes, turn, call, events }
+          // The person's message with the memory's rows and its `accepted`
+          // event, a view's row replaced, then a turn with its `start`.
+          const committed = yield* store.commit(change({
+            messages: [{ kind: "user", text: "hello" }, { kind: "asst", text: "world", more: true }],
+            nodes: [{ l: 0, i: 0, text: "a" }, { l: 0, i: 1, text: "b" }],
+            views: [{ name: "chat", parts: [[0, 0]], batch: true }],
+            event: { _tag: "accepted", turn: null }
+          }))
+          yield* putView(store, { name: "chat", parts: [[0, 0], [0, 1]], batch: false })
+          const begun = yield* store.beginTurn({ head: "{}" }, 0)
+          const call = yield* store.startCall({ turn: begun.turn.id, vendorId: "call_1", fn: "run", input: "return 1" })
+          return { launch: store.launch, messages: committed.messages, turn: begun.turn, call, events: [...committed.events, begun.n] }
         }))
         const reads = yield* chats.reads(tenant, chat)
         return {
@@ -205,9 +214,10 @@ for (const server of PATHS) {
       const { chat, written, row, messages, nodes, view, turn, calls, events, launches } = got.value
       expect({ uuid: row.uuid, pick: row.pick, seq: row.seq }).toEqual({ uuid: chat, pick: PICK, seq: 2 })
       expect(messages).toEqual(written.messages)
-      expect(nodes).toEqual(written.nodes)
+      expect(nodes.map(({ l, i, text, size }) => ({ l, i, text, size }))).toEqual([{ l: 0, i: 0, text: "a", size: 1 }, { l: 0, i: 1, text: "b", size: 1 }])
       expect(view).toEqual({ name: "chat", parts: [[0, 0], [0, 1]], batch: false })
       expect(turn).toEqual(written.turn)
+      expect({ pick: turn?.pick, head: turn?.head, firstMsg: turn?.firstMsg, status: turn?.status }).toEqual({ pick: PICK, head: "{}", firstMsg: 0, status: "running" })
       expect(calls.map(({ id, turn, parent, vendorId, fn, input, status }) => ({ id, turn, parent, vendorId, fn, input, status }))).toEqual([
         { id: written.call, turn: written.turn.id, parent: null, vendorId: "call_1", fn: "run", input: "return 1", status: "running" }
       ])
@@ -220,7 +230,7 @@ for (const server of PATHS) {
       expect(launches[0]?.ended).not.toBeNull()
     }, SLOW)
 
-    test("the numbers: two fibers of one chat, each with 100 appends and 100 events over the pool, give each message's and event's number once and in order, and seq is the count", async () => {
+    test("the numbers: two fibers of one chat, each with 100 commits of a message and its event over the pool, give each message's and event's number once and in order, and seq is the count", async () => {
       const name = await schema()
       const tenant = crypto.randomUUID()
       const got = await run(name, Effect.gen(function*() {
@@ -229,11 +239,10 @@ for (const server of PATHS) {
         const store = yield* chats.store(tenant, chat, LAUNCH)
         const fiber = (f: number) =>
           Effect.forEach(Array.from({ length: 100 }, (_, k) => k), (k) =>
-            Effect.gen(function*() {
-              const [message] = yield* store.append([{ kind: "user", text: `${f}:${k}` }])
-              const n = yield* store.addEvent({ type: "message", msg: message!.i, msgLast: message!.i })
-              return { i: message!.i, n }
-            }))
+            Effect.map(
+              store.commit(change({ messages: [{ kind: "user", text: `${f}:${k}` }], event: { _tag: "logged", then: [] } })),
+              (committed) => ({ i: committed.messages[0]!.i, n: committed.events[0]! })
+            ))
         const both = yield* Effect.all([fiber(0), fiber(1)], { concurrency: 2 })
         return { both, messages: yield* store.messages(0, 1000), events: yield* store.eventsAfter(0, 1000), seq: (yield* store.chat).seq }
       }))
@@ -302,7 +311,7 @@ for (const server of PATHS) {
     // chats' first pick.
     const pickCounts = (name: string) => lines(name, "select model, count(*), min(created) from everchat_pick where model <> 'model-a' group by model order by model")
 
-    test("a pick's race under READ COMMITTED: with the pick put in by another connection just before the dialect's insert, pickOf gives that row's id outside a transaction and inside one; a commit of a message and a usage, startTurn, a launch with a pick and Chats.make each pass in one run with that pick, its one insert refused; eight chats start a turn with one new pick at once, and each passes with it", async () => {
+    test("a pick's race under READ COMMITTED: with the pick put in by another connection just before the dialect's insert, pickOf gives that row's id outside a transaction and inside one; a commit of a message and a usage, a launch with a pick and Chats.make each pass in one run with that pick, its one insert refused; eight chats commit a usage with one new pick at once, and each passes with it", async () => {
       const name = await schema()
       const got = await run(name, Effect.gen(function*() {
         const sql = yield* SqlClient.SqlClient
@@ -320,18 +329,16 @@ for (const server of PATHS) {
           )
         )
         const messages = (yield* sql<{ text: string }>`select text from everchat_msg where chat = ${yield* idOf(sql, a.chat)}`).map((row) => row.text)
-        const b = yield* opened
-        const turn = yield* racing(name, ["turn"], LOCK, Effect.map(b.store.startTurn({ pick: pickOf("turn"), head: "{}", firstMsg: 0 }), (one) => one.pick.model))
         const tenant = crypto.randomUUID()
         const chat = yield* chats.make(tenant, PICK)
         const launch = yield* racing(name, ["launch"], FIND, Effect.scoped(Effect.map(chats.store(tenant, chat, { ...LAUNCH, pick: pickOf("launch") }), (store) => store.launch.pick?.model)))
         const made = yield* racing(name, ["make"], TENANT, Effect.flatMap(chats.make(crypto.randomUUID(), pickOf("make")), (uuid) => Effect.succeed(uuid.length)))
-        const pick = pickOf("eight")
         const stores = yield* Effect.forEach(Array.from({ length: 8 }), () => opened)
-        const eight = yield* Effect.forEach(stores, ({ store }) => Effect.exit(Effect.map(store.startTurn({ pick, head: "{}", firstMsg: 0 }), (one) => one.pick.model)), {
+        const eight = yield* Effect.forEach(stores, ({ store }) =>
+          Effect.exit(Effect.andThen(store.commit(change({ usage: [usageOf("eight")] })), Effect.map(store.usage(), (rows) => rows.map((row) => row.pick.model)))), {
           concurrency: "unbounded"
         })
-        return { outside, inside, commit, messages, turn, launch, made, eight: eight.map(ended) }
+        return { outside, inside, commit, messages, launch, made, eight: eight.map(ended) }
       }))
       expect(ended(got)).toStartWith("ok")
       if (!Exit.isSuccess(got)) return
@@ -343,16 +350,34 @@ for (const server of PATHS) {
       // read the root's row.
       expect(got.value.commit).toEqual({ exit: `ok ["commit"]`, runs: 1, inserts: 1 })
       expect(got.value.messages).toEqual(["commit"])
-      expect(got.value.turn).toEqual({ exit: `ok "turn"`, runs: 1, inserts: 1 })
       expect(got.value.launch).toEqual({ exit: `ok "launch"`, runs: 1, inserts: 1 })
       expect(got.value.made).toEqual({ exit: "ok 36", runs: 1, inserts: 1 })
-      expect(got.value.eight).toEqual(Array.from({ length: 8 }, () => `ok "eight"`))
+      expect(got.value.eight).toEqual(Array.from({ length: 8 }, () => `ok ["eight"]`))
       const counts = await pickCounts(name)
       expect(counts.map((line) => line.split("\t").slice(0, 2).join("\t"))).toEqual(
-        ["commit", "eight", "inside", "launch", "make", "outside", "turn"].map((model) => `${model}\t1`)
+        ["commit", "eight", "inside", "launch", "make", "outside"].map((model) => `${model}\t1`)
       )
       // The raced picks are the root's rows.
-      expect(counts.filter((line) => line.endsWith("\t1")).map((line) => line.split("\t")[0])).toEqual(["commit", "inside", "launch", "make", "outside", "turn"])
+      expect(counts.filter((line) => line.endsWith("\t1")).map((line) => line.split("\t")[0])).toEqual(["commit", "inside", "launch", "make", "outside"])
+    }, SLOW)
+
+    test("another failure runs once: a second message of one sender's key fails with the store's error over 1062 after one lock of the chat, and writes nothing", async () => {
+      const name = await schema()
+      const got = await run(name, Effect.gen(function*() {
+        const { store } = yield* opened
+        const keyed = change({ messages: [{ kind: "user", text: "once" }], key: "key-1", event: { _tag: "accepted", turn: null } })
+        yield* store.commit(keyed)
+        const trace: Array<string> = []
+        const again = yield* Effect.exit(store.commit(keyed).pipe(Effect.provideService(Statement.CurrentTransformer, tracing(trace))))
+        return { again: ended(again), errno: errnoUnder(again), trace, count: yield* store.count, seq: (yield* store.chat).seq }
+      }))
+      expect(ended(got).slice(0, 2)).toBe("ok")
+      if (!Exit.isSuccess(got)) return
+      expect(got.value.again).toStartWith("fail StoreError append: SqlError")
+      expect(got.value.errno).toBe(1062)
+      expect(got.value.trace.filter((text) => text === LOCK).length).toBe(1)
+      expect(got.value.trace.filter((text) => text.startsWith("insert into everchat_msg")).length).toBe(1)
+      expect({ count: got.value.count, seq: got.value.seq }).toEqual({ count: 1, seq: 1 })
     }, SLOW)
 
     test("putView: the same values two times leave one row and the second is one update; another value changes it; two writes of one new key at once give one row, the last value, and no error", async () => {
@@ -463,9 +488,9 @@ for (const server of PATHS) {
         const store = yield* chats.store(tenant, chat, LAUNCH)
         yield* Effect.promise(() => one().query(`use ${name}; delete from everchat_chat where id = ${id}`))
         const writes = [
-          ended(yield* Effect.exit(store.append([{ kind: "user", text: "lost" }]))),
-          ended(yield* Effect.exit(store.putView({ name: "chat", parts: [[0, 0]], batch: false }))),
-          ended(yield* Effect.exit(store.addEvent({ type: "start", turn: 1 })))
+          ended(yield* Effect.exit(store.commit(change({ messages: [{ kind: "user", text: "lost" }], event: { _tag: "logged", then: [] } })))),
+          ended(yield* Effect.exit(putView(store, { name: "chat", parts: [[0, 0]], batch: false }))),
+          ended(yield* Effect.exit(store.beginTurn({ head: "{}" }, 0)))
         ]
         const counts = yield* sql<{ msg: number; view: number; event: number; chat: number }>`
           select (select count(*) from everchat_msg where chat = ${id}) as msg, (select count(*) from everchat_view where chat = ${id}) as view,
@@ -475,11 +500,11 @@ for (const server of PATHS) {
       expect(ended(got).slice(0, 2)).toBe("ok")
       if (!Exit.isSuccess(got)) return
       const gone = "StoreError lock: the chat is not there: its row is gone"
-      expect(got.value.writes).toEqual([`fail StoreError append: ${gone}`, `fail StoreError putView: ${gone}`, `fail StoreError addEvent: ${gone}`])
+      expect(got.value.writes).toEqual([`fail StoreError commit: ${gone}`, `fail StoreError commit: ${gone}`, `fail StoreError beginTurn: ${gone}`])
       expect(got.value.counts).toEqual({ msg: 0, view: 0, event: 0, chat: 0 })
     }, SLOW)
 
-    test("beforeWrite: the chat's lock is the first statement of each of three writes, once, and Chats.make sends none", async () => {
+    test("beforeWrite: the chat's lock is the first statement of each of three writes, once, and the one locking read of each; a transition is a plain select and an update by the key of the changed columns; Chats.make sends no lock", async () => {
       const name = await schema()
       const tenant = crypto.randomUUID()
       const got = await run(name, Effect.gen(function*() {
@@ -488,9 +513,10 @@ for (const server of PATHS) {
         const chat = yield* chats.make(tenant, PICK).pipe(Effect.provideService(Statement.CurrentTransformer, tracing(madeTrace)))
         const store = yield* chats.store(tenant, chat, LAUNCH)
         const traces: Array<Array<string>> = [[], [], []]
-        yield* store.setGoal("a goal").pipe(Effect.provideService(Statement.CurrentTransformer, tracing(traces[0]!)))
-        yield* store.append([{ kind: "user", text: "one" }, { kind: "asst", text: "two" }]).pipe(Effect.provideService(Statement.CurrentTransformer, tracing(traces[1]!)))
-        yield* store.putView({ name: "chat", parts: [[0, 0]], batch: false }).pipe(Effect.provideService(Statement.CurrentTransformer, tracing(traces[2]!)))
+        yield* store.setDraft("a draft").pipe(Effect.provideService(Statement.CurrentTransformer, tracing(traces[0]!)))
+        yield* store.commit(change({ messages: [{ kind: "user", text: "one" }, { kind: "asst", text: "two" }], views: [{ name: "chat", parts: [[0, 0]], batch: false }] }))
+          .pipe(Effect.provideService(Statement.CurrentTransformer, tracing(traces[1]!)))
+        yield* store.setWakeups(false).pipe(Effect.provideService(Statement.CurrentTransformer, tracing(traces[2]!)))
         return { madeTrace, traces }
       }))
       expect(ended(got).slice(0, 2)).toBe("ok")
@@ -498,9 +524,16 @@ for (const server of PATHS) {
       const { madeTrace, traces } = got.value
       for (const trace of traces) {
         expect(trace[0]).toBe(LOCK)
-        expect(trace.filter((text) => text === LOCK).length).toBe(1)
+        expect(trace.filter((text) => text.includes("for update"))).toEqual([LOCK])
         expect(trace.length).toBeGreaterThan(1)
       }
+      // The chat's switch, a transition: the row read by its key, with no
+      // lock of its own, then the changed columns updated by the key.
+      expect(traces[2]).toEqual([
+        LOCK,
+        "select wakeups, updated from everchat_chat where tenant = ? and id = ?",
+        "update everchat_chat set wakeups = ?, updated = ? where tenant = ? and id = ?"
+      ])
       expect(madeTrace.filter((text) => text.includes("for update"))).toEqual([])
       expect(madeTrace[0]).toBe("select id from everchat_tenant where id = ?")
     }, SLOW)
@@ -544,7 +577,7 @@ for (const server of PATHS) {
           const chat = yield* chats.make(tenant, PICK)
           const id = yield* idOf(sql, chat)
           const store = yield* chats.store(tenant, chat, LAUNCH)
-          yield* store.putView({ name: "chat", parts: [[0, 0]], batch: false })
+          yield* putView(store, { name: "chat", parts: [[0, 0]], batch: false })
           const held = yield* Deferred.make<void>()
           const release = yield* Deferred.make<void>()
           const holder = yield* Effect.forkChild(sql.withTransaction(Effect.gen(function*() {
@@ -553,17 +586,17 @@ for (const server of PATHS) {
             yield* Deferred.await(release)
           })))
           yield* Deferred.await(held)
-          const waited = yield* Effect.exit(store.putView({ name: "chat", parts: [[0, 1]], batch: true }))
+          const waited = yield* Effect.exit(putView(store, { name: "chat", parts: [[0, 1]], batch: true }))
           const during = (yield* store.view("chat")).pipe(Option.getOrUndefined)
           yield* Deferred.succeed(release, undefined)
           const holderEnd = ended(yield* Effect.exit(Fiber.join(holder)))
-          const next = ended(yield* Effect.exit(store.putView({ name: "chat", parts: [[0, 2]], batch: false })))
+          const next = ended(yield* Effect.exit(putView(store, { name: "chat", parts: [[0, 2]], batch: false })))
           const after = (yield* store.view("chat")).pipe(Option.getOrUndefined)
           return { waited: ended(waited), errno: errnoUnder(waited), during, holderEnd, next, after }
         }))
         expect(ended(got).slice(0, 2)).toBe("ok")
         if (!Exit.isSuccess(got)) return
-        expect(got.value.waited).toStartWith("fail StoreError putView: SqlError")
+        expect(got.value.waited).toStartWith("fail StoreError commit: SqlError")
         expect(got.value.errno).toBe(1205)
         expect(got.value.during).toEqual({ name: "chat", parts: [[0, 0]], batch: false })
         expect(got.value.holderEnd).toBe("ok null")
@@ -574,33 +607,36 @@ for (const server of PATHS) {
       }
     }, SLOW)
 
-    test("pendCall, tellApproval and fireWake: 20 calls of each at once on one chat give the answers of the same calls one after the other, with no SqlError", async () => {
+    test("pendCall, a commit that tells an approval and a commit that fires a wake-up: 20 calls of each at once on one chat give the answers of the same calls one after the other, with no SqlError", async () => {
       const name = await schema()
       const tenant = crypto.randomUUID()
       const got = await run(name, Effect.gen(function*() {
         const chats = yield* Chats
         // A chat with a running function's call, an approval that ended
-        // (`no`) and a message to tell it with, and a wake-up whose fire
-        // waits: the three acts, each once-only.
+        // (`no`), and a wake-up whose fire waits: the three acts, each
+        // once-only. The tell's note and the fire's message and turn are
+        // written with their act, in its commit.
         const ready = Effect.gen(function*() {
           const chat = yield* chats.make(tenant, PICK)
           const store = yield* chats.store(tenant, chat, LAUNCH)
-          const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+          const { turn } = yield* store.beginTurn({ head: "{}" }, 0)
           const program = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "return 1" })
           const told = yield* store.startCall({ turn: turn.id, parent: program, fn: "shell", input: "[\"ls\"]" })
           const pending = yield* store.startCall({ turn: turn.id, parent: program, fn: "shell", input: "[\"rm\"]" })
           const approval = yield* store.pendCall(told, (n) => `waits ${n}`)
           yield* store.answerApproval(approval, { yes: false, who: "person" })
-          const [message] = yield* store.append([{ kind: "note", text: "no" }])
           const made = yield* store.makeWake(ROUTINE, 20)
           if (made._tag !== "made") return yield* Effect.die(new Error("no wake-up made"))
           yield* store.pendWake(made.wake.id, { pending: ROUTINE.first, missed: 0, due: ROUTINE.first + H })
           const read = { pending: ROUTINE.first, missed: 0 }
-          return [
+          // A commit's answer: its pages' ids and its turn.
+          const shown = (committed: Committed) => ({ messages: committed.messages.map((message) => message.i), turn: committed.turn?.id ?? null })
+          const acts: ReadonlyArray<Effect.Effect<unknown, unknown>> = [
             store.pendCall(pending, (n) => `waits ${n}`),
-            store.tellApproval(approval, message!.i),
-            store.fireWake(made.wake.id, turn.id, read)
-          ] as const
+            Effect.map(store.commit(change({ messages: [{ kind: "note", text: "no" }], event: { _tag: "logged", then: [{ _tag: "tellApproval", approval }] } })), shown),
+            Effect.map(store.commit(change({ messages: [{ kind: "wake", text: ROUTINE.text }], event: { _tag: "offered", turn: { head: "{}" }, write: { _tag: "fireWake", wake: made.wake.id, read } } })), shown)
+          ]
+          return acts
         })
         const together = yield* ready
         const alone = yield* ready
@@ -612,7 +648,7 @@ for (const server of PATHS) {
       if (!Exit.isSuccess(got)) return
       const { atOnce, inTurn } = got.value
       // One after the other: each act wins once, at its first call.
-      expect(inTurn.map((all) => all.filter((one) => one.startsWith("ok")))).toEqual([["ok 2"], ["ok null"], ["ok null"]])
+      expect(inTurn.map((all) => all.filter((one) => one.startsWith("ok")))).toEqual([["ok 2"], [`ok {"messages":[0],"turn":null}`], [`ok {"messages":[1],"turn":2}`]])
       expect(atOnce.map((all) => all.toSorted())).toEqual(inTurn.map((all) => all.toSorted()))
       expect(atOnce.flat().filter((one) => one.includes("SqlError") || one.includes("1020"))).toEqual([])
     }, SLOW)

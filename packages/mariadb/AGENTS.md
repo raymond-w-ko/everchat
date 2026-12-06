@@ -397,8 +397,6 @@ MariaDB's `Dialect`, `MARIADB`, and the tag `Chats` over it: a hosted
 deployment's chats are made, opened and read on a MariaDB server through
 `Chats`, and only through it. Its rules:
 
-- **`forUpdate`** is ` for update`: the select of the keys that an update
-  then changes locks them.
 - **`pickOf`** gives a pick's id: a select of the id by its four columns;
   with no row, a plain insert, then the select; when that insert fails
   with 1062 (read by its `errno`, under the driver's `UniqueViolation`),
@@ -449,10 +447,12 @@ deployment's chats are made, opened and read on a MariaDB server through
 
 The writes of one chat run one after another: each takes the chat's lock
 as its first statement, and its reads after the lock see what the write
-before it committed. `pendCall`, `tellApproval` and `fireWake` read with a
-plain select before their locking select: 20 calls of each at once on one
-chat give the answers of the same calls one after the other, with no error
-of the server.
+before it committed. So a row that changes by a rule of the core (the
+shared store's `transition`) is read with a plain select by its key, and
+needs no lock of its own: the chat's lock holds it. 20 calls of
+`pendCall` (and of the commits that tell an approval or fire a wake-up)
+at once on one chat give the answers of the same calls one after the
+other, with no error of the server.
 
 What the first version does not have:
 

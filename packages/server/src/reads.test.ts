@@ -11,6 +11,7 @@ import { TestClock } from "effect/testing"
 import { type Event, Store, StoreError } from "@everchat/core/store"
 import { newFile, options } from "@everchat/local/testing"
 import { storeLayer } from "@everchat/sqlite/bun"
+import { startTurn } from "@everchat/sqlite/contract/writes"
 import { type Channel, type ChannelLimits, type Client, makeRegistry } from "./channel.ts"
 import { type Entry, fit } from "./fit.ts"
 import { DEFAULTS } from "./limits.ts"
@@ -97,13 +98,14 @@ const clientOf = (limits: Small, given = 0) =>
 const fork = (channel: Channel, client: Client, read: (after: number, limit: number) => Effect.Effect<ReadonlyArray<Event>, StoreError>, places: ReadPlaces, limits: Small = LIMITS) =>
   Effect.forkChild(firstRead({ channel, client, read, places, limits }))
 
-// A store of a new file with `count` events, numbered from 1, each a
-// `start` of one turn; `effect` runs with it.
+// A store of a new file with `count` events (1 or more), numbered from 1,
+// each a `start` of one turn: the first of its begin, the others of its
+// resumes; `effect` runs with it.
 const withEvents = <A, E>(count: number, effect: (store: typeof Store.Service) => Effect.Effect<A, E>) =>
   Effect.gen(function*() {
     const store = yield* Store
-    const turn = yield* store.startTurn({ pick: options().pick, head: "{}", firstMsg: 0 })
-    for (let k = 0; k < count; k++) yield* store.addEvent({ type: "start", turn: turn.id })
+    const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
+    for (let k = 1; k < count; k++) yield* store.resumeTurn(turn.id)
     return yield* effect(store)
   }).pipe(Effect.provide(storeLayer(newFile(), options())))
 
@@ -418,7 +420,7 @@ test("1,000 gives of the listener from another fiber while a first read runs: th
       // The listener: each event is in the store before it is given.
       const listener = yield* Effect.forkChild(Effect.forEach(range(1, 1_000), () =>
         Effect.gen(function*() {
-          const n = yield* store.addEvent({ type: "start", turn })
+          const n = yield* store.resumeTurn(turn)
           yield* channel.give(entryOf({ type: "start", n, turn }))
           yield* Effect.yieldNow
         }), { discard: true }))

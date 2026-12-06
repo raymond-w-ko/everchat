@@ -96,10 +96,8 @@ const bound = (sql: SqlClient.SqlClient) =>
 // -----------
 
 // SQLite's dialect: a transaction holds the file's write lock from its
-// `BEGIN IMMEDIATE`, so a `select` of keys needs no lock of its own, and
-// a write needs no statement before it.
+// `BEGIN IMMEDIATE`, so a write needs no statement before it.
 export const SQLITE: Dialect = {
-  forUpdate: "",
   pickOf: (sql, pick) =>
     Effect.gen(function*() {
       const { effort, model, speed, vendor } = pick

@@ -41,7 +41,8 @@ import { Effect, Layer } from "effect"
 import { FunctionError, Functions } from "@everchat/core/functions"
 import { type Ran, Sandbox } from "@everchat/core/sandbox"
 import { Store } from "@everchat/core/store"
-import { newFile, PICK, withStore } from "@everchat/sqlite/testing"
+import { newFile, withStore } from "@everchat/sqlite/testing"
+import { startTurn } from "@everchat/sqlite/contract/writes"
 
 // The limits of a case. `compute`: the engine's own bound of compute, in
 // milliseconds of the thread engine; an engine that counts otherwise maps
@@ -96,7 +97,7 @@ const runs = (make: Make, programs: ReadonlyArray<string>, limits: Limits): Prom
     Effect.gen(function*() {
       const store = yield* Store
       const box = yield* Sandbox
-      const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+      const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
       const results: Array<Ran> = []
       for (const [n, program] of programs.entries()) {
         const call = yield* store.startCall({ turn: turn.id, vendorId: "call_" + n, fn: "run", input: program })

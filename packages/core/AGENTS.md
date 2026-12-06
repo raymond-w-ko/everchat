@@ -117,6 +117,47 @@ passes an effect into a transaction; there is no `transaction` member.
 - An error that ends the transaction fails the whole member; nothing in
   the store catches it and goes on. No member runs twice.
 - An interrupted member rolls back and leaves no transaction open.
+- `Store` has no member that writes one table's rows alone: a caller
+  cannot split one event's rows into separate transactions. The writes
+  that a test needs to set a chat up go through `commit` and `beginTurn`
+  too (`@everchat/sqlite/contract/writes`). A restart's cut turn goes on
+  with its `start` event by `resumeTurn`, which refuses a turn that does
+  not run.
+
+## The rules of the rows that change
+
+A row that changes after its insert (a turn's end, a call's end and its
+process group, a call that waits for an answer, an approval's states, a
+wake-up's slots, fires, counts and stop, the chat's switch of its
+wake-ups) changes by a rule of the core, never by SQL:
+
+- A rule is a pure, synchronous function, `(row, input, now) => row'` or
+  a refusal (`Ruled` of `packages/core/src/rules.ts`): it reaches nothing
+  outside its arguments, so it cannot fork, stream, publish or read the
+  clock. `rules.ts` (the entry `./rules`) holds the turns', the calls',
+  the approvals' and the chat's; `wake.ts` (the entry `./wake`) the
+  wake-ups'.
+- The store reads the row by its key under the chat's lock, calls the
+  rule, and writes only the columns that changed, as bound values, in the
+  member's one transaction (the shared store's `transition`,
+  `@everchat/sqlite/sql`). How a write reads a refusal is the write's: a
+  failure (`pendCall`, and the steps `tellApproval` and `fireWake` of a
+  commit), or "nothing changed" (the step `endTurn`, `endCall`,
+  `setCallPgid`, `pendWake`, `settleWake`, `stopWake`, `setWakeups`,
+  `answerApproval`'s `closed`, `startApproval`, `endApproval`).
+- The checks of an input (`...Fault`: `ceilingFault`, `answerFault`,
+  `makeFault`, `pendFault`, `readFault`, `stopFault`) say why a store
+  refuses an input before its transaction. `numberFault` is the one check
+  of a number that a store writes: a whole number up to 2^53, and one of
+  32 bits for a column of 32 bits (a node's level, a turn's `steps`, a
+  call's `pgid`). So every store refuses the same numbers, with the same
+  `StoreError`.
+- The tests of the rules run in memory, once, with no store
+  (`rules.test.ts`, `wake.test.ts`): fixed cases of each rule, the
+  property that each row a rule gives keeps the table's checks, and the
+  comparison of the wake-ups' rules with a model of the page's states over
+  seeded sequences. The contract's suites keep a case of each member on
+  each database, for the wiring.
 
 ## A message from outside a turn: the source
 
@@ -168,9 +209,9 @@ and a write: no timer, no table and no approval.
   byte for byte. Only `user` and `work` steer a turn, and only they start
   one by themselves.
 - The ceiling of a wake turn: an offer may carry `ceiling: { steps,
-  tokens }`, both whole numbers over 0 (another is a defect of the source,
-  before anything is written); `startTurn` keeps it on the turn's row in
-  the offer's transaction, and the row keeps it through a restart. Before
+  tokens }`, both whole numbers over 0, steps of 32 bits (`ceilingFault`;
+  another is a defect of the source, before anything is written); the offer's `commit` keeps it on the turn's
+  row in the offer's transaction, and the row keeps it through a restart. Before
   each request `run` counts the turn's steps (its items of the kind
   `turn`) and its tokens (`input + cacheRead + cacheWrite + output` over
   its usage rows, read with `usage({ turn })` at each check, so a restart

@@ -14,6 +14,8 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { Chats, type Message, type Pick, type Reading, type Store, StoreError } from "@everchat/core/store"
 import { chatsLayer } from "@everchat/sqlite/bun"
+import { change } from "@everchat/sqlite/contract/harness"
+import { append, startTurn } from "@everchat/sqlite/contract/writes"
 import { utf8 } from "./fit.ts"
 import {
   cutMessages,
@@ -58,24 +60,24 @@ const write = <A>(tenant: string, chat: string, f: (store: typeof Store.Service)
   Effect.runPromise(Effect.scoped(Effect.flatMap(chats.store(tenant, chat, { ...LAUNCH, runTag: "run-" + ++launches }), f)))
 
 const newChat = (tenant: string) => Effect.runPromise(chats.make(tenant, PICK))
-const texts = (store: typeof Store.Service, list: ReadonlyArray<string>) => store.append(list.map((text) => ({ kind: "user" as const, text })))
+const texts = (store: typeof Store.Service, list: ReadonlyArray<string>) => append(store, list.map((text) => ({ kind: "user" as const, text })))
 
 // A's chat of 120 messages and 3 events; A's empty chat; A's chat with a
 // turn that runs; B's chat, whose texts are marked.
 const A120 = await newChat(TENANT_A)
 await write(TENANT_A, A120, (store) =>
   Effect.gen(function*() {
-    yield* texts(store, Array.from({ length: 120 }, (_, i) => "message " + i))
-    yield* store.addEvent({ type: "message", msg: 0, msgLast: 0 })
-    yield* store.addEvent({ type: "message", msg: 1, msgLast: 1 })
-    yield* store.addEvent({ type: "message", msg: 2, msgLast: 2 })
+    // The first 3 pages with their `message` events, the rest with none.
+    const first = Array.from({ length: 3 }, (_, i) => ({ kind: "user" as const, text: "message " + i }))
+    yield* store.commit(change({ messages: first, event: { _tag: "logged", then: [] } }))
+    yield* texts(store, Array.from({ length: 117 }, (_, i) => "message " + (i + 3)))
   }))
 const EMPTY = await newChat(TENANT_A)
 const RUNNING = await newChat(TENANT_A)
 const TURN = await write(TENANT_A, RUNNING, (store) =>
   Effect.gen(function*() {
     yield* texts(store, ["hello"])
-    return yield* store.startTurn({ pick: PICK, head: "{\"system\":\"HEAD-OF-THE-TURN\"}", firstMsg: 0 })
+    return yield* startTurn(store, { head: "{\"system\":\"HEAD-OF-THE-TURN\"}", firstMsg: 0 })
   }))
 const B1 = await newChat(TENANT_B)
 await write(TENANT_B, B1, (store) => texts(store, ["B-SECRET-ONE", "B-SECRET-TWO"]))

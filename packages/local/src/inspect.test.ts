@@ -14,6 +14,7 @@ import { body } from "@everchat/openai"
 import type { Reply, Request } from "@everchat/core/request"
 import { ProcessAlive, readsLayer } from "@everchat/sqlite/bun"
 import { Store } from "@everchat/core/store"
+import { append, startTurn } from "@everchat/sqlite/contract/writes"
 import { HEAD, Turns } from "@everchat/core/turn"
 
 // Asks the inspector about the chat in `file`, as a process of its own.
@@ -359,8 +360,8 @@ test("a request that is asked now is the turn's items so far", async () => {
   // A turn as a stop of the program leaves it while its first request is asked.
   await withStore(file, Effect.gen(function*() {
     const store = yield* Store
-    yield* store.append([{ kind: "user", text: "are you there?" }])
-    const turn = yield* store.startTurn({ pick: options().pick, head: JSON.stringify(head(DECLARATIONS)), firstMsg: 0 })
+    yield* append(store, [{ kind: "user", text: "are you there?" }])
+    const turn = yield* startTurn(store, { head: JSON.stringify(head(DECLARATIONS)), firstMsg: 0 })
     const blocks = [{ text: "<chat>\n", mark: true }, { text: "</chat>\n", mark: false }, { text: HEAD + "are you there?", mark: true }]
     yield* store.addTurnItem(turn.id, "user", JSON.stringify({ kind: "user", blocks }))
   }))

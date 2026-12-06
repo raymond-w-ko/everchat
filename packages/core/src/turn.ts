@@ -134,12 +134,12 @@
 //
 // Each event but a piece (`accepted`, `start`, `call`, `message`, `end`) has
 // its row of `everchat_event` and its number `n`, in the transaction of what
-// it reports (`store.addEvent`): `accepted` and the turn's `start`, when no
+// it reports: `accepted` and the turn's `start`, when no
 // turn runs, in the one of the person's message; each page's `message` in the
 // one that logs it; `call` with the call's row; a turn's `end` after its
 // note's `message`, with the turn's end; the `start` of the turn that a
 // waiting message starts, with that turn's row; a `start` after a restart in
-// one of its own. A piece (`text`, `thought`, `program`) has no number and no
+// one of its own (`resumeTurn`). A piece (`text`, `thought`, `program`) has no number and no
 // row. No event: a function's start and end, a compaction, the pick, the
 // goal, the draft.
 //
@@ -188,6 +188,7 @@ import { TOOL } from "./head.ts"
 import { Limit } from "./limit.ts"
 import { Memory, type Said } from "./memory.ts"
 import type { Call, Head, Item, Reply, Result } from "./request.ts"
+import { ceilingFault } from "./rules.ts"
 import { Sandbox } from "./sandbox.ts"
 import {
   type Begun,
@@ -887,12 +888,16 @@ export class Turns extends Context.Service<Turns, {
             if (!Object.hasOwn(HEADS, offered.kind) || offered.kind === "user" || offered.kind === "work") {
               return yield* Effect.die(new Error("a source offered a message of the kind " + offered.kind + ", which no source may offer"))
             }
-            // A ceiling the store would refuse: the source's defect, before
-            // the push, so that it never fails the offer's transaction.
+            // A ceiling the store would refuse (the core's rule,
+            // `ceilingFault`): the source's defect, before the push, so that
+            // it never fails the offer's transaction.
             const ceiling = offered.ceiling
-            const whole = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0
-            if (ceiling !== undefined && !(typeof ceiling === "object" && ceiling !== null && whole(ceiling.steps) && whole(ceiling.tokens))) {
-              return yield* Effect.die(new Error("a source offered a ceiling that is not whole numbers of steps and tokens over 0"))
+            if (
+              ceiling !== undefined &&
+              !(typeof ceiling === "object" && ceiling !== null && typeof ceiling.steps === "number" && typeof ceiling.tokens === "number" &&
+                ceilingFault(ceiling.steps, ceiling.tokens) === null)
+            ) {
+              return yield* Effect.die(new Error("a source offered a ceiling that is not whole numbers of steps (of 32 bits) and tokens over 0"))
             }
             return yield* recordPush(
               [{ kind: offered.kind, text: offered.text }],
@@ -1121,8 +1126,8 @@ export class Turns extends Context.Service<Turns, {
         const [cut] = yield* store.runningTurns(null)
         if (cut !== undefined) {
           yield* diagnostic(Effect.logInfo(`turn ${cut.id} was cut, and continues`))
-          // Its `start`, in a transaction of its own.
-          yield* record(Effect.map(store.addEvent({ type: "start", turn: cut.id }), (n) => [undefined, [{ type: "start", n, turn: cut.id }]] as const))
+          // Its `start`, in a transaction of its own (`resumeTurn`).
+          yield* record(Effect.map(store.resumeTurn(cut.id), (n) => [undefined, [{ type: "start", n, turn: cut.id }]] as const))
           yield* launch(cut)
         }
 

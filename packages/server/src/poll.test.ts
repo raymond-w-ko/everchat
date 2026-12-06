@@ -26,6 +26,7 @@ import { Chats, type Event, Store } from "@everchat/core/store"
 import { Turns } from "@everchat/core/turn"
 import { compactor, fakeWire, PICK, reply, rows } from "@everchat/local/testing"
 import { chatsLayer } from "@everchat/sqlite/bun"
+import { change } from "@everchat/sqlite/contract/harness"
 import type { Client, Registry } from "./channel.ts"
 import { type Entry, fit } from "./fit.ts"
 import { ERRORS, type Gate, makeGate } from "./http.ts"
@@ -69,12 +70,10 @@ const write = <A>(tenant: string, chat: string, f: (store: typeof Store.Service)
 // `count` messages, each with its `message` event: their event numbers.
 const addEvents = (tenant: string, chat: string, count: number, text = (k: number) => "event text " + k) =>
   write(tenant, chat, (store) =>
-    Effect.gen(function*() {
-      const messages = yield* store.append(Array.from({ length: count }, (_, k) => ({ kind: "user" as const, text: text(k) })))
-      const numbers: Array<number> = []
-      for (const message of messages) numbers.push(yield* store.addEvent({ type: "message", msg: message.i, msgLast: message.i }))
-      return numbers
-    }))
+    Effect.map(
+      store.commit(change({ messages: Array.from({ length: count }, (_, k) => ({ kind: "user" as const, text: text(k) })), event: { _tag: "logged", then: [] } })),
+      (committed) => committed.events
+    ))
 
 // A new chat of `tenant` with `count` events.
 const newChat = (tenant: string, count = 0, text?: (k: number) => string) =>

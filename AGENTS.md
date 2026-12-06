@@ -141,9 +141,10 @@ The rest:
   tiers; the MariaDB tier keeps its 2 files at one time by design (each
   file starts its own servers).
 - Deep check: `just deep`, the full check at the depth `deep`: the MariaDB
-  tier runs every file on 10.11 and on 11.8, and the seeded tests
-  (`packages/sqlite/tests/contract/store2.ts`,
-  `packages/mariadb/src/compare.test.ts`) run 100 seeds. About 135 s
+  tier runs every file on 10.11 and on 11.8, and the seeded comparison
+  of the two stores (`packages/mariadb/src/compare.test.ts`) runs 100
+  seeds (the comparison of the rules of a wake-up with its model,
+  `packages/core/src/wake.test.ts`, runs in memory, with its own count). About 135 s
   (ec-7, two runs: 134.6 s and 132.7 s, at most 3.64 GB): the MariaDB
   tier is the longest, 897 tests in 126 s. Run it each week, and before a
   release; the lead schedules it. It is not the landing's check: a change

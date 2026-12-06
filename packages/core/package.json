@@ -19,9 +19,11 @@
     "./memory": "./src/memory.ts",
     "./pace": "./src/pace.ts",
     "./request": "./src/request.ts",
+    "./rules": "./src/rules.ts",
     "./sandbox": "./src/sandbox.ts",
     "./store": "./src/store.ts",
-    "./turn": "./src/turn.ts"
+    "./turn": "./src/turn.ts",
+    "./wake": "./src/wake.ts"
   },
   "dependencies": {
     "effect": "4.1.2"

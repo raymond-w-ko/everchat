@@ -181,15 +181,6 @@ export interface Image {
   readonly bytes: Uint8Array
 }
 
-export interface NewImage {
-  readonly name: string
-  readonly type: string
-  readonly width: number
-  readonly height: number
-  readonly source: "person" | "tool"
-  readonly bytes: Uint8Array
-}
-
 // What one request to a model used.
 export interface NewUsage {
   readonly served: "turn" | "compaction" | "goal"
@@ -244,17 +235,6 @@ export interface Turn {
   // never changed.
   readonly steps: number | null
   readonly tokens: number | null
-}
-
-// `steps` and `tokens`: the turn's ceiling, both or neither, each a whole
-// number over 0; left out, the turn has none.
-export interface NewTurn {
-  readonly agent?: number | null | undefined
-  readonly pick: Pick
-  readonly head: string
-  readonly firstMsg: number
-  readonly steps?: number | null | undefined
-  readonly tokens?: number | null | undefined
 }
 
 export interface TurnItem {
@@ -593,10 +573,14 @@ export class NoChat extends Schema.TaggedError<NoChat>()("NoChat", {}) {
 // The writes of one event
 // -----------------------
 
-// A new turn, as the turn loop starts it: its head (JSON) and its ceiling
-// (`NewTurn`). Its pick is the launch's, else the chat's, read in the
-// transaction that writes the turn; its first message is given beside it
-// (`beginTurn`), or is the first page of the commit that starts it.
+// A new turn, as the turn loop starts it: its head (JSON, each one stored
+// once in the chat) and its ceiling: `steps` and `tokens`, both or neither,
+// each a whole number over 0 (`ceilingFault` of rules.ts); another fails
+// before the transaction, and writes nothing. Its pick is the launch's, else
+// the chat's, read in the transaction that writes the turn; its first
+// message is given beside it (`beginTurn`), or is the first page of the
+// commit that starts it. A turn has one pick and one head from its start to
+// its end.
 export interface TurnStart {
   readonly head: string
   readonly steps?: number | null | undefined
@@ -607,8 +591,11 @@ export interface TurnStart {
 // after its pages and their events, in the note's transaction: the
 // approval told by the note's first page (`tellApproval`), a wake turn's
 // end counted (`settleWake`), a wake-up stopped (`stopWake`), or the chat's
-// switch of its wake-ups (`setWakeups`). Each does what the member of its
-// name does, as a step of that transaction; its answer is not given.
+// switch of its wake-ups (`setWakeups`). The last three do what the member
+// of their name does, as a step of that transaction; their answer is not
+// given. `tellApproval` sets the approval's `msg` to that first page (the
+// rule `tellApproval` of rules.ts): it fails the transaction for a row that
+// is not there, not in a state of `TOLD`, or told already.
 export type NoteWrite =
   | { readonly _tag: "tellApproval"; readonly approval: number }
   | { readonly _tag: "settleWake"; readonly wake: number; readonly turn: number; readonly end: WakeEnd }
@@ -617,16 +604,30 @@ export type NoteWrite =
 
 // What a source writes on its own row (turn.ts, `Offer`), in the offer's
 // transaction, after the turn's row: the approval told by the offer's
-// first page (`tellApproval`), or the wake-up's fire, which started that
-// turn (`fireWake`).
+// first page (`tellApproval`, as a note's), or the wake-up's fire, which
+// started that turn (`fireWake`, the rule `fire` of wake.ts), of the slot
+// that the source read (`read`, from `pendingWake`): `slot` becomes
+// `read.pending`, `fired` grows by 1, `lastTurn` is the turn, and the row's
+// end is not counted yet (`settled` false). When `pending` is still
+// `read.pending`, the fire goes (`pending` null, `missed` 0); when the
+// firer wrote a newer slot since, that one waits on, and `missed` loses
+// `read.missed` + 1, not below 0 (a count at `WAKE_MISSED_MAX` stays). A
+// reminder stops, why `fired`, with nothing left to fire (`due`, `pending`
+// null, `missed` 0). It fails the transaction for a row that is not there,
+// not active, not settled, with no fire waiting, or whose waiting fire is
+// not `read`'s or newer, or a `read.pending` not after the row's `slot`
+// (lead, ec-muncvc, ruling 4a for the reminder); a `read` that is not of
+// whole numbers fails before it.
 export type OfferWrite =
   | { readonly _tag: "tellApproval"; readonly approval: number }
   | { readonly _tag: "fireWake"; readonly wake: number; readonly read: WakeRead }
 
 // A write of a logged event after its pages and their `message` events
-// (`Logged`): the end of a turn with its `end` event (`endTurn`), the end
-// of a program's call (`endCall`), a turn's item (`addTurnItem`), the
-// usage of a request (`addUsage`), or a note's own write (`NoteWrite`).
+// (`Logged`): the end of a turn with its `end` event (`endTurn`: the rule
+// `endTurn` of rules.ts closes a turn that runs; a turn that has ended
+// stays as it is, and the event is written), the end of a program's call
+// (`endCall`), a turn's item (`addTurnItem`), the usage of a request
+// (`addUsage`), or a note's own write (`NoteWrite`).
 export type Then =
   | { readonly _tag: "endTurn"; readonly turn: number; readonly status: "done" | "stopped" | "failed"; readonly why: string | null }
   | { readonly _tag: "endCall"; readonly call: number; readonly end: CallEnd }
@@ -656,6 +657,18 @@ export type Logged =
 // only the memory's rows: a compaction's node and its usage, or the views.
 // `from`, when given: the id that the first page must take, as the memory
 // counts the log; a page of another id is a defect, and nothing is written.
+//
+// The pages take the chat's next ids, with no gap, and come back as
+// written. `key`: the key of the sender of the message that the first page
+// starts (SENDER_KEY), written on its row only. A key of another form, a
+// key with no page, a key that the chat has already, and a key where the
+// chat's last message continues (`more`: the first page would not start a
+// message) fail, and nothing is written. A keyed message goes with its own
+// `accepted` event, whose `msg` is its first page (`keyed`). A node is
+// written once: a second write of a node fails. A view's row is replaced.
+// A number that a store would keep in one way and not in another (a
+// fraction, past 2^53, or past 32 bits for a node's level) fails before
+// the transaction (`numberFault` of rules.ts).
 export interface Change {
   readonly from?: number | undefined
   readonly messages: ReadonlyArray<NewMessage>
@@ -845,47 +858,17 @@ export class Store extends Context.Service<Store, Reading & {
   // gives the item's number.
   takeIn(turn: number, body: string, last: number): Effect.Effect<number, StoreError>
 
-  setPick(pick: Pick): Effect.Effect<void, StoreError>
-  setGoal(goal: string | null): Effect.Effect<void, StoreError>
+  // `resumeTurn`: the `start` event of the turn `turn`, which a restart
+  // goes on with (a cut turn), in a transaction of its own; it gives the
+  // event's number. It fails, and writes nothing, for a turn that is not
+  // there or does not run.
+  resumeTurn(turn: number): Effect.Effect<number, StoreError>
+
   setDraft(draft: string | null): Effect.Effect<void, StoreError>
-  setTaken(i: number): Effect.Effect<void, StoreError>
   // The chat's switch of its wake-ups (`Chat.wakeups`); it gives whether
   // the value changed. It may be the `write` of a note (`Turns.note`), in
   // the note's transaction.
   setWakeups(on: boolean): Effect.Effect<boolean, StoreError>
-
-  // The log. `append` gives the messages the next ids, with no gap, and
-  // returns them as written. `key`: the key of the sender of the message
-  // that the first of them starts (SENDER_KEY), written on its row only. A
-  // key of another form, a key with no message, a key that the chat has
-  // already, and a key where the chat's last message continues (`more`: the
-  // first of them would not start a message) fail, and nothing is written.
-  // A keyed append goes with its own `accepted` event, whose `msg` is the
-  // first of them, in one transaction (`keyed`).
-  append(messages: ReadonlyArray<NewMessage>, key?: string | null): Effect.Effect<Array<Message>, StoreError>
-
-  // The tree. A node is written once: a second write of a node fails.
-  putNodes(nodes: ReadonlyArray<NewNode>): Effect.Effect<Array<Node>, StoreError>
-
-  putView(view: View): Effect.Effect<void, StoreError>
-
-  // The images. `putImage` returns the id of the image with that name, and
-  // writes it only when it is not there.
-  putImage(image: NewImage): Effect.Effect<number, StoreError>
-
-  // The heads: each system prompt and tool list, stored once.
-  putHead(body: string): Effect.Effect<number, StoreError>
-
-  // The usage of one request.
-  addUsage(usage: NewUsage): Effect.Effect<void, StoreError>
-
-  // Turns. A turn has one pick and one head from its start to its end.
-  // `startTurn` writes its ceiling (`NewTurn`) with its row; a ceiling
-  // that is not both or neither, or not of whole numbers over 0, fails
-  // before the transaction, and writes nothing.
-  // `endTurn` closes a turn that runs; a turn that has ended stays as it is.
-  startTurn(turn: NewTurn): Effect.Effect<Turn, StoreError>
-  endTurn(id: number, status: "done" | "stopped" | "failed", why?: string | null): Effect.Effect<void, StoreError>
 
   // `addTurnItem` gives the next number of the turn.
   addTurnItem(turn: number, kind: "user" | "turn" | "back", body: string): Effect.Effect<number, StoreError>
@@ -922,15 +905,11 @@ export class Store extends Context.Service<Store, Reading & {
   // the host's `409 chat_elsewhere`); an open launch of another host is
   // closed as a crash, so on a database that two hosts share, two launches
   // of one chat can be live, until a deployment's lease.
-  // `tellApproval`: `msg` is the first page of the message that told the
-  // chat of the row's end. It fails, and writes nothing, for a row that is
-  // not there, not in a state of `TOLD`, or told already.
   answerApproval(id: number, answer: ApprovalAnswer): Effect.Effect<Answered, StoreError>
   expireApprovals(): Effect.Effect<Array<Approval>, StoreError>
   startApproval(id: number): Effect.Effect<Option.Option<Approval>, StoreError>
   endApproval(id: number, end: ApprovalEnd): Effect.Effect<Option.Option<Approval>, StoreError>
   cutApprovals(output: string): Effect.Effect<Array<Approval>, StoreError>
-  tellApproval(id: number, msg: number): Effect.Effect<void, StoreError>
 
   // A wake-up's row, in one transaction: `full` when the chat has `limit`
   // active rows (`stopped` null) or more, counted in it; else the row,
@@ -949,23 +928,6 @@ export class Store extends Context.Service<Store, Reading & {
   // the given slot, `missed` becomes the old `missed` + 1 + the given
   // count, at most `WAKE_MISSED_MAX`, and `due` is as given.
   pendWake(id: number, pend: WakePend): Effect.Effect<boolean, StoreError>
-
-  // The fire of the wake-up `id`, which started the turn `turn`, of the
-  // slot that a source read (`read`, from `pendingWake`), in one
-  // transaction; an offer's write `fireWake` is the same step, in the
-  // offer's `commit`, after the turn's row. `slot` becomes
-  // `read.pending`, `fired` grows by 1, `lastTurn` is `turn`, and the
-  // row's end is not counted yet (`settled` false). When `pending` is
-  // still `read.pending`, the fire goes (`pending` null, `missed` 0); when
-  // the firer wrote a newer slot since, that one waits on, and `missed`
-  // loses `read.missed` + 1, not below 0 (a count at `WAKE_MISSED_MAX`
-  // stays). A reminder stops, why `fired`, with nothing left to fire
-  // (`due`, `pending` null, `missed` 0). It fails, and writes nothing, for
-  // a row that is not there, not active, not settled, with no fire
-  // waiting, or whose waiting fire is not `read`'s or newer, or a
-  // `read.pending` not after the row's `slot` (lead, ec-muncvc, ruling 4a
-  // for the reminder).
-  fireWake(id: number, turn: number, read: WakeRead): Effect.Effect<void, StoreError>
 
   // The count of the end of the turn `turn`, the last fire of the wake-up
   // `id` (`WakeEnd`), in one transaction (a note's write `settleWake` is
@@ -986,14 +948,6 @@ export class Store extends Context.Service<Store, Reading & {
   // stopped the row: a row that is not active, or not there, changes
   // nothing. A call with the person's stop fails, and writes nothing.
   stopWake(id: number, why: WakeStop, call?: number | null): Effect.Effect<boolean, StoreError>
-
-  // An event's row, with the chat's next event number (its `seq` plus 1),
-  // which it gives back; `seq` becomes that number, in one transaction. An
-  // event's row belongs in the transaction of what it reports: `commit`,
-  // `beginTurn` and `startProgram` write theirs. Alone, it is for an event
-  // whose rows are written already: the `start` of a cut turn that goes on
-  // at a restart.
-  addEvent(event: NewEvent): Effect.Effect<number, StoreError>
 
   // `addDiagnostics` writes them in one transaction, in the order given.
   // `dropDiagnostics` deletes those from before `before` (a time), and
