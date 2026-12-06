@@ -25,11 +25,12 @@
 // - SIGKILL ends the process before anything runs: the root stays, one
 //   directory for the file, not one for each case.
 //
-// When it runs: `just test` runs `bun test --isolate`, which loads this
-// file again for each test file, in the same process, with a new global
-// state and `process.env` as at the start. So each test file has its own
-// root, made at its load and removed at its end. A plain `bun test` loads
-// it once: one root for the run.
+// When it runs: `just test` runs `bun test --parallel`, which implies
+// `--isolate`: each worker process loads this file again for each test file
+// that it runs, with a new global state and `process.env` as at the start
+// (as `bun test --isolate` does, in its one process). So each test file
+// has its own root, made at its load and removed at its end. A plain
+// `bun test` loads it once: one root for the run.
 //
 // A file that runs more than one time (`--rerun-each N`), as measured on
 // Bun 1.4.4: Bun runs the file's top again for each pass, before any hook

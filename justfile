@@ -11,10 +11,21 @@ test_timeout := "20000"
 default:
     @just --list
 
-# Run the tests of the new code, each file in its own process. The tests of
-# the old code are not part of this run (bunfig.toml): `cd ref && just test`.
+# The count of Bun's worker processes for `test` and `test-build`: the files
+# run side by side, each in a worker of its own, isolated as with
+# `--isolate`. At 16 the unit tier's time is about that of its longest file
+# (ec-3: 38.7 s at 16, 42.4 s at 8, 299 s one file after another); at more,
+# the run waits on that file. A caller sets another: `just workers=4 test`.
+workers := "16"
+
+# Run the tests of the new code, each file isolated, `workers` at a time, in
+# the run's scratch (tools/scratch.sh: on /dev/shm, where the machine has
+# it, so the stores' writes cost no write to a disk). The tests of the old
+# code are not part of this run (bunfig.toml): `cd ref && just test`.
 test *args:
-    bun test --isolate --timeout {{test_timeout}} {{args}}
+    #!/usr/bin/env sh
+    . {{quote(justfile_directory() / "tools/scratch.sh")}}
+    bun test --parallel={{workers}} --timeout {{test_timeout}} {{args}}
 
 # Check the types, one program for each package: the core alone, with no Bun
 # and no Node types (its guard); the core's tests, with the Bun types; the
@@ -76,9 +87,12 @@ build:
 # executable (and `alone` too, for one of them).
 build_tests := "packages/local/tests/main.test.ts packages/local/tests/pipe.test.ts packages/local/tests/inspect.test.ts packages/local/tests/serve.test.ts"
 
-# Build the executable, and run the tests of the whole program on it.
+# Build the executable, and run the tests of the whole program on it, as
+# `test` runs its files: side by side, in the run's scratch.
 test-build: build
-    EVERCHAT_BIN=./everchat bun test --isolate --timeout {{test_timeout}} {{build_tests}}
+    #!/usr/bin/env sh
+    . {{quote(justfile_directory() / "tools/scratch.sh")}}
+    EVERCHAT_BIN=./everchat bun test --parallel={{workers}} --timeout {{test_timeout}} {{build_tests}}
 
 # The servers of the MariaDB checks: the output paths of `mariadb_1011.server`
 # (10.11.18) and `mariadb_118.server` (11.8.9) at nixpkgs

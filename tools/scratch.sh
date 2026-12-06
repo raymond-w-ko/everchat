@@ -1,18 +1,21 @@
-# The scratch of a run on MariaDB
-# ===============================
-# Sourced by the recipes `test-mariadb` and `alone` (for a file of
-# packages/mariadb), in their own shell, before the run of Bun:
-# `. tools/scratch.sh`. Its tests are tools/scratch.test.ts.
+# The scratch of a test run
+# =========================
+# Sourced by the recipes `test`, `test-build`, `test-mariadb` and `alone`
+# (for a file of packages/mariadb), in their own shell, before the run of
+# Bun: `. tools/scratch.sh`. Its tests are tools/scratch.test.ts.
 #
 # It makes the run's scratch, a new directory `ecm-XXXXXX`, sets `scratch`
 # to its path, and makes it the run's `TMPDIR`, so that all that the run
 # writes is under it: the test files' temporary roots (tools/tmproot.ts),
-# the servers' directories with their data and sockets, the installed data
-# directory of each version (`EVERCHAT_MARIADB_TEMPLATES`, its
-# `templates`), and the report of `just alone`. The scratch is:
+# with the SQLite files of the stores, which write with `synchronous` full;
+# on MariaDB, the servers' directories with their data and sockets, the
+# installed data directory of each version (`EVERCHAT_MARIADB_TEMPLATES`,
+# its `templates`), and the report of `just alone`. The scratch is:
 #
 # - on /dev/shm, a file system in memory, when the machine has it as a
-#   writable directory, so the servers' data costs no write to a disk;
+#   writable directory, so the stores' and the servers' data cost no write
+#   to a disk (ec-3: the unit tier, one file after another, took 299 s
+#   there and 343 s on ext4 under /tmp);
 # - else under `$TMPDIR` (or /tmp), in the form given. A socket's path
 #   there is no longer than it was with no scratch (at most 107 bytes:
 #   packages/mariadb/tests/server.ts): the scratch's name adds 11 bytes,
