@@ -13,19 +13,14 @@
 //   then changes locks them.
 // - `pickOf`: a select of the pick's id by its four columns; with no row, a
 //   plain insert, then the select; when that insert fails with 1062 (the
-//   pick came in from another connection between the two): with no
-//   transaction of the client open, the select again, as a locking read
-//   (` lock in share mode`), which gives the id; inside a transaction,
-//   `PickRaced` (of the shared store), and no statement more. That
-//   transaction's snapshot is older than the other's commit: its plain
-//   reads find no row of the pick (on 10.11 a read that joins it gives
-//   none), and on 11.8 each reference to the row (a foreign key's check at
-//   the write's insert or update, a locking read of it) fails with 1020.
-//   So the write fails, having written nothing (1062 ends only its
-//   statement), and the shared store runs its outermost transaction once
-//   more (`again`), whose snapshot has the pick. Never `insert ignore` (it
-//   cuts a text with no error), never `on duplicate key update` (the rights
-//   of a hosted deployment's user refuse it).
+//   pick came in from another connection between the two, and committed:
+//   the insert waited for it), the select again, which gives the id, inside
+//   a transaction too. The session's isolation is READ COMMITTED
+//   (`./session`): each plain read sees what committed before it, so the
+//   other's row, and a reference to it is no snapshot's conflict (no 1020
+//   on 11.8). 1062 ends only its statement. Never `insert ignore` (it cuts
+//   a text with no error), never `on duplicate key update` (the rights of a
+//   hosted deployment's user refuse it).
 // - `putView`: an update by the key `(chat, name)`; when the key matched no
 //   row, an insert; when that insert fails with 1062, the update again.
 //   "No row" is the count of the rows that the key matched, which the
@@ -43,10 +38,7 @@
 //   transaction, which locks the chat's row by its id and its tenant
 //   (` for update`); with no such row it fails with a `StoreError`, and the
 //   write writes nothing. So the writes of one chat run one after another,
-//   and each reads, after its lock, what the one before committed: they do
-//   not meet 1020 from each other (on 11.8, a locking read of a row that
-//   changed after the transaction's snapshot), since a locking read makes
-//   no snapshot and the lock comes before the write's first plain read.
+//   and each reads, after its lock, what the one before committed.
 //   With null (the launch's transaction of `open`, `Chats.make`): no
 //   statement yet. The lease's epoch, read by a locking read, comes here
 //   with the lease (a later batch), before the chat's lock.
@@ -56,10 +48,10 @@
 // tenant and a chat as texts and makes 16 bytes only of a UUID (`parsed`,
 // in the shared store).
 
-import { Clock, Effect, Layer, Option } from "effect"
+import { Clock, Effect, Layer } from "effect"
 import { SqlClient, SqlError } from "effect/sql"
 import { Chats, type Pick, StoreError } from "@everchat/core/store"
-import { chatsOf, type Dialect, only, PickRaced } from "@everchat/sqlite/sql"
+import { chatsOf, type Dialect, only } from "@everchat/sqlite/sql"
 import type { Options } from "./client.ts"
 import { errnoOf, session } from "./session.ts"
 
@@ -77,12 +69,11 @@ const inserted = <E, R>(insert: Effect.Effect<unknown, SqlError.SqlError | E, R>
     Effect.catchIf((error): error is SqlError.SqlError => SqlError.isSqlError(error) && duplicate(error), () => Effect.succeed(false))
   )
 
-// The id of a pick, read by its four columns: plainly, or as a locking
-// read, which reads the newest committed row.
-const pickRows = (sql: SqlClient.SqlClient, { effort, model, speed, vendor }: Pick, locking: boolean) =>
+// The id of a pick, read by its four columns.
+const pickRows = (sql: SqlClient.SqlClient, { effort, model, speed, vendor }: Pick) =>
   sql<{ id: number }>`
     select id from everchat_pick
-    where vendor = ${vendor} and model = ${model} and effort = ${effort} and speed = ${speed}${sql.literal(locking ? " lock in share mode" : "")}`
+    where vendor = ${vendor} and model = ${model} and effort = ${effort} and speed = ${speed}`
 
 // The rows that an update's key matched: the driver's `affectedRows`,
 // which counts them under the client's flag `FOUND_ROWS` (mysql2's default).
@@ -96,13 +87,12 @@ export const MARIADB: Dialect = {
   forUpdate: FOR_UPDATE,
   pickOf: (sql, pick) =>
     Effect.gen(function*() {
-      const have = (yield* pickRows(sql, pick, false))[0]
+      const have = (yield* pickRows(sql, pick))[0]
       if (have !== undefined) return have.id
       const { effort, model, speed, vendor } = pick
       const created = yield* Clock.currentTimeMillis
-      const wrote = yield* inserted(sql`insert into everchat_pick ${sql.insert({ vendor, model, effort, speed, created })}`)
-      if (!wrote && Option.isSome(yield* Effect.serviceOption(sql.transactionService))) return yield* new PickRaced({ pick })
-      return (yield* only(yield* pickRows(sql, pick, !wrote))).id
+      yield* inserted(sql`insert into everchat_pick ${sql.insert({ vendor, model, effort, speed, created })}`)
+      return (yield* only(yield* pickRows(sql, pick))).id
     }),
   putView: (sql, row) =>
     Effect.gen(function*() {

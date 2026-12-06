@@ -158,21 +158,10 @@ MariaDB (lead, ec-dwjz, R2; the full list is at the head of `sql.ts`):
   is found) and of the transaction of `Chats.make`, and a failure of it
   writes nothing and fails the launch or the make; these two transactions
   are not writes of `writer` (lead, ec-9qt2rc, W6).
-- A pick's race. The dialect's `pickOf` may fail with `PickRaced` (of
-  `sql.ts`) inside a transaction whose snapshot cannot read a pick that
-  another connection made after it. Then the transaction of the write
-  runs again whole (`again`): a member of the store, a launch (`open`) and
-  `Chats.make`, when the failure is `PickRaced`, bare or under one or more
-  `StoreError`. At most three runs in all (a run can meet the race of
-  another pick than the run before it), with no wait and no clock between
-  them; a third run that fails so ends the write with the member's
-  `StoreError` over `PickRaced`. A write inside a transaction of the
-  client that is not the store's (only a test opens one) runs once, and
-  its failure goes up. A run that failed committed nothing, and the next
-  begins a new transaction after the other's commit. The body of a write
-  is the store's own statements, so a run again repeats no effect of a
-  caller. With the pick there, a write sends the statements of one run.
-  SQLite's dialect never fails with `PickRaced`, so on SQLite each write
+- A pick's race. Two connections that make one new pick at once: the
+  dialect's `pickOf` gives both the same row's id, inside a transaction
+  too (on MariaDB its session's READ COMMITTED reads the other's commit:
+  `packages/mariadb/AGENTS.md`, "The store on MariaDB"). So each write
   runs once.
 
 ## The flat writes

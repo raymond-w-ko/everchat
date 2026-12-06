@@ -36,3 +36,23 @@ gives the fact, what to do, and the file or command that shows it.
    the pattern, and your own shell is one of them: a `pkill -f` can stop
    the shell that runs it. Put the pattern in a script file, or write it
    as `[i]nspect`, and keep the plain text out of the same command line.
+7. MariaDB's InnoDB isolation decides what a read in a transaction sees.
+   The server's default is REPEATABLE READ: after an insert fails with
+   1062 (another connection committed the same key), a plain select in
+   the same transaction still finds no row, and on 11.8 a locking read of
+   a row that changed after the transaction's first read fails with 1020
+   (`innodb_snapshot_isolation`). The store's session sets READ COMMITTED
+   (`packages/mariadb/src/session.ts`, `SESSION`), under which both reads
+   see the committed row. A test's own connection as root (`query` of
+   `packages/mariadb/tests/server.ts`) keeps the server's default, so a
+   probe there does not show the store's behavior. READ COMMITTED needs
+   `binlog_format` ROW or MIXED: the start's check refuses STATEMENT
+   (`packages/mariadb/src/check.ts`). To see it:
+   `packages/mariadb/src/session.test.ts`, the case "READ COMMITTED".
+8. In `effect`'s `withTransaction`, a failed `ROLLBACK` becomes a defect
+   (`Effect.orDie`, `node_modules/effect/src/sql/SqlClient.ts`,
+   `makeWithTransaction`), and the body's typed failure is lost. On
+   MariaDB this happens when the connection is lost inside a transaction
+   (mysql2's error with `fatal`). The store's client then answers no to
+   `isTransaction`, so no `ROLLBACK` is sent. To see it:
+   `packages/mariadb/src/session.test.ts`, the case of a killed connection.

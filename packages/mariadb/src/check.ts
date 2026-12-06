@@ -9,6 +9,11 @@
 //
 // - The texts: the text of each table's file by the table's name, given by
 //   the caller (R24): this module reads no file and imports none.
+// - The binary log's format: the store's session runs at READ COMMITTED
+//   (`./session`), under which InnoDB refuses a write that a binary log by
+//   statements would have to hold. So a server whose `@@binlog_format` (the
+//   value that a new connection of the pool gets) is STATEMENT is one
+//   difference, `StatementBinlog`, read first; ROW and MIXED pass.
 // - What it reads, and only reads (N2): first the kinds of the schema's
 //   objects (`show full tables`, whose names it keeps when they start with
 //   `everchat_`: the prefix is compared here, since `_` is a wildcard of
@@ -52,8 +57,8 @@
 //   difference says so and no row is compared.
 // - The caller's texts (N7): a name of `TABLES` with no text, and a text of
 //   a name that is not in `TABLES`.
-// - All at once (N8): every difference, in the order of `TABLES`, then N5's,
-//   then N6's, then N7's. The error holds lines of the files and of the
+// - All at once (N8): every difference: the binary log's first, then in
+//   the order of `TABLES`, then N5's, then N6's, then N7's. The error holds lines of the files and of the
 //   server's texts of those tables, names, and a kind's id and name: no other
 //   text of a row, no value of the session, no user or host.
 //
@@ -118,12 +123,15 @@ export type TooManyRows = typeof TooManyRows.Type
 // server: a view's names its definer.
 export const NotATable = Schema.TaggedStruct("NotATable", { table: Schema.String, what: Schema.Literals(["view", "sequence", "other"]) })
 export type NotATable = typeof NotATable.Type
+// The server's binary log is by statements (`binlog_format` STATEMENT),
+// which READ COMMITTED cannot write under.
+export const StatementBinlog = Schema.TaggedStruct("StatementBinlog", {})
 // A name of `TABLES` for which the caller gave no text.
 export const NoText = Schema.TaggedStruct("NoText", { table: Schema.String })
 // A text that the caller gave for a name that is not in `TABLES`.
 export const NoTable = Schema.TaggedStruct("NoTable", { table: Schema.String })
 
-export const Difference = Schema.Union([LineDifference, Missing, NotATable, Unlisted, KindRow, TooManyRows, NoText, NoTable])
+export const Difference = Schema.Union([StatementBinlog, LineDifference, Missing, NotATable, Unlisted, KindRow, TooManyRows, NoText, NoTable])
 export type Difference = typeof Difference.Type
 
 // One line of the message for a difference. Each text from the server or
@@ -131,6 +139,8 @@ export type Difference = typeof Difference.Type
 export const describe = (difference: Difference): string => {
   const q = (text: string | null) => (text === null ? "none" : JSON.stringify(text))
   switch (difference._tag) {
+    case "StatementBinlog":
+      return "the server's binlog_format is STATEMENT: the store runs at READ COMMITTED, which needs ROW or MIXED"
     case "Missing":
       return `${difference.table}: missing, or the user has no right on it`
     case "NotATable":
@@ -377,6 +387,8 @@ const read = (connection: SqlConnection.Connection, texts: Readonly<Record<strin
   Effect.gen(function*() {
     const listed = new Set<string>(TABLES)
     const found: Array<Difference> = []
+    const format = yield* connection.executeValuesUnprepared("select @@binlog_format", [])
+    if (stringOf(format[0]?.[0]).toUpperCase() === "STATEMENT") found.push({ _tag: "StatementBinlog" })
     // Q1: the kinds of the schema's objects first, read once for Q1 and N5.
     const all = yield* connection.executeValuesUnprepared("show full tables", [])
     const kinds = new Map(all.map(([name, type]) => [stringOf(name), type]))

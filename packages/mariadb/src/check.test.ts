@@ -8,6 +8,7 @@
 // test-mariadb`), each case on a schema of its own from `make`: the schema
 // as made has none, also with rows; a user with `SELECT` alone gets the
 // same answer, and a table on which it has no right is one that is missing;
+// a connection whose binary log is by statements is one difference, first;
 // each change made as root gives the one difference that names it; the rows
 // of `everchat_kind`, also with its id or name of another type, and 257 of
 // them; five changes give one error with the five in their
@@ -425,6 +426,8 @@ const brief = (difference: Difference) => {
       return [difference.table, difference.view ? "view" : "table"]
     case "NotATable":
       return [difference.table, "not a table", difference.what]
+    case "StatementBinlog":
+      return [difference._tag]
     default:
       return [difference.table, difference._tag]
   }
@@ -652,6 +655,39 @@ for (const server of PATHS) {
         // says that the check's own session was set.
         expect(seen.failed).toEqual([["everchat_turn", "more", "column", "extra"]])
         expect(seen.afterFail).toEqual(seen.before)
+      })
+    }, SLOW)
+
+    test("a connection whose binlog_format is STATEMENT gives the one difference StatementBinlog, first, before a table's, and its line of the message; ROW and MIXED give none", async () => {
+      await onSchema(server, async (one) => {
+        // A pool of one connection: the check's is the case's.
+        const single = MysqlClient.layer({ username: "root", database: "acme_dev", maxConnections: 1, poolConfig: { socketPath: one.socket } })
+        const under = (format: string) =>
+          Effect.gen(function*() {
+            const sql = yield* SqlClient.SqlClient
+            yield* sql.unsafe(`set session binlog_format = '${format}'`)
+            return yield* check(FILES).pipe(
+              Effect.as({ differences: [] as ReadonlyArray<ReadonlyArray<unknown>>, message: "" }),
+              Effect.catchTag("WrongSchema", (error) => Effect.succeed({ differences: error.differences.map(brief), message: error.message }))
+            )
+          })
+        const seen = await Effect.runPromise(
+          Effect.gen(function*() {
+            const row = yield* under("ROW")
+            const mixed = yield* under("MIXED")
+            const statement = yield* under("STATEMENT")
+            yield* Effect.promise(() => one.query("use acme_dev; alter table everchat_turn add column `extra` int"))
+            const both = yield* under("STATEMENT")
+            return { row, mixed, statement, both: both.differences }
+          }).pipe(Effect.provide(single))
+        )
+        expect(seen.row).toEqual({ differences: [], message: "" })
+        expect(seen.mixed).toEqual({ differences: [], message: "" })
+        expect(seen.statement).toEqual({
+          differences: [["StatementBinlog"]],
+          message: "the server's binlog_format is STATEMENT: the store runs at READ COMMITTED, which needs ROW or MIXED"
+        })
+        expect(seen.both).toEqual([["StatementBinlog"], ["everchat_turn", "more", "column", "extra"]])
       })
     }, SLOW)
 

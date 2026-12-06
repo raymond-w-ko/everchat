@@ -115,8 +115,7 @@ passes an effect into a transaction; there is no `transaction` member.
   side effect. A publish goes after the commit (the memory's `then`, the
   turn loop's `publish`).
 - An error that ends the transaction fails the whole member; nothing in
-  the store catches it and goes on. A pick's race on MariaDB runs the whole
-  member again (`packages/sqlite/AGENTS.md`, "The one form").
+  the store catches it and goes on. No member runs twice.
 - An interrupted member rolls back and leaves no transaction open.
 
 ## A message from outside a turn: the source

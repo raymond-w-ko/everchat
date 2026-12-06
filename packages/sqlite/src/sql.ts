@@ -46,7 +46,7 @@
 //   wrote: SQLite reads the old row, MariaDB the new value. Bind the value
 //   from the selected row, or assign that column last.
 
-import { Clock, Data, Effect, Exit, Option, Schema } from "effect"
+import { Clock, Effect, Exit, Option, Schema } from "effect"
 import { SqlClient, SqlError, type Statement } from "effect/sql"
 import {
   ANSWER_MAX,
@@ -411,10 +411,7 @@ const chatOf = (sql: SqlClient.SqlClient, tenant: string, chat: string) =>
 // - `forUpdate`: the text after the `select` of the keys that an `update`
 //   then changes (the rule at the store's head).
 // - `pickOf`: the id of a pick in the shared list, made when it is not
-//   there. Inside a transaction whose snapshot cannot read a pick that
-//   another connection made after it (on MariaDB: its insert met 1062), it
-//   fails with `PickRaced`, and writes nothing: the outermost transaction
-//   of the write then runs once more (`again`). SQLite's never does.
+//   there.
 // - `putView`: a view's row, made or changed by its key `(chat, name)`.
 // - `version`: the number that changes when another connection writes
 //   (`Reads.version`).
@@ -431,43 +428,12 @@ const chatOf = (sql: SqlClient.SqlClient, tenant: string, chat: string) =>
 //   fails the launch or the make.
 export interface Dialect {
   readonly forUpdate: string
-  readonly pickOf: (sql: SqlClient.SqlClient, pick: Pick) => Effect.Effect<number, SqlError.SqlError | PickRaced>
+  readonly pickOf: (sql: SqlClient.SqlClient, pick: Pick) => Effect.Effect<number, SqlError.SqlError>
   readonly putView: (sql: SqlClient.SqlClient, row: ViewWrite) => Effect.Effect<void, SqlError.SqlError>
   readonly version: (sql: SqlClient.SqlClient) => Effect.Effect<number, SqlError.SqlError | StoreError>
   readonly ownerLive: (open: { readonly pid: number; readonly host: string }, input: LaunchInput) => Effect.Effect<boolean>
   readonly beforeWrite?: ((sql: SqlClient.SqlClient, bound: Bound | null) => Effect.Effect<void, SqlError.SqlError | StoreError>) | undefined
 }
-
-// A pick that another connection made after the snapshot of the
-// transaction that asked for it (the dialect's `pickOf`): that transaction
-// cannot read the pick's row (on MariaDB 10.11 a plain read finds none; on
-// 11.8 each reference to it fails with 1020), so it fails with this.
-export class PickRaced extends Data.TaggedError("PickRaced")<{ readonly pick: Pick }> {}
-
-// Whether `error` is `PickRaced`, bare or under one or more of the store's
-// errors (a step of a `commit`, under the commit's own).
-const raced = (error: unknown): boolean => error instanceof PickRaced || (error instanceof StoreError && raced(error.cause))
-
-// The most runs of one write after a pick's race. Not two: a run can fail
-// by the race of another pick than the run before it (a body that brings
-// two new picks, a turn's and the compactor's).
-const RUNS = 3
-
-// Runs `effect`, the transaction of a write, again when a pick's race
-// failed it (`PickRaced`, `raced`), at most RUNS runs in all, with no wait
-// between them. A store's member is never inside another's; inside a
-// transaction of the client that is not the store's (a test's), it runs
-// once, and its failure goes up. A run that failed committed nothing; the
-// next one begins a new transaction, after the other's commit, so its
-// snapshot has the pick. The body is the store's own statements, so a run
-// again repeats no effect of a caller. The last run's failure is the
-// write's: the member's `StoreError` over `PickRaced`.
-const again = <A, E, R>(sql: SqlClient.SqlClient, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-  Effect.flatMap(Effect.serviceOption(sql.transactionService), (open) => {
-    if (Option.isSome(open)) return effect
-    const run = (left: number): Effect.Effect<A, E, R> => (left <= 1 ? effect : Effect.catchIf(effect, raced, () => run(left - 1)))
-    return run(RUNS)
-  })
 
 // A view's row as the store writes it.
 export interface ViewWrite {
@@ -492,15 +458,11 @@ export interface ViewWrite {
 // An error of a statement fails the body, and the transaction rolls back
 // whole; nothing in the store catches it and goes on. An interruption of
 // the body rolls it back too (Effect's `withTransaction`).
-//
-// A pick's race (`PickRaced`, `again`): the whole write runs once more, at
-// most RUNS runs in all, when a pick's race failed it. The body is the
-// store's own statements, so a run again repeats no effect of a caller.
 export const writer = (sql: SqlClient.SqlClient, dialect: Dialect, bound: Bound) => {
   const before = dialect.beforeWrite
   return <A, E, R>(how: "transaction" | "statement", effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | SqlError.SqlError | StoreError, R> => {
-    if (before === undefined) return how === "transaction" ? again(sql, sql.withTransaction(effect)) : effect
-    return again(sql, sql.withTransaction(Effect.andThen(before(sql, bound), effect)))
+    if (before === undefined) return how === "transaction" ? sql.withTransaction(effect) : effect
+    return sql.withTransaction(Effect.andThen(before(sql, bound), effect))
   }
 }
 
@@ -1090,28 +1052,19 @@ const endLaunch = (sql: SqlClient.SqlClient, dialect: Dialect, bound: Bound, n: 
 // `found` and before any write: a failure of it writes nothing and fails
 // the launch (`StoreError`, op `launch`). The transaction stays the
 // launch's own: no write of `writer`, no mark. With none (SQLite) it runs
-// as it is. A pick's race (the launch's pick, or the chat's when `found`
-// makes it) runs the launch's transaction again (`again`); the failed
-// run's registration of the end is dropped with it, and a last run that
-// fails so fails the launch with its `StoreError` over `PickRaced`.
+// as it is.
 export const open = <E>(sql: SqlClient.SqlClient, dialect: Dialect, found: Effect.Effect<Bound, E | SqlError.SqlError>, input: LaunchInput) =>
   Effect.gen(function*() {
     const before = dialect.beforeWrite
-    const { bound, launch } = yield* again(
-      sql,
-      sql.withTransaction(
-        Effect.gen(function*() {
-          if (before !== undefined) yield* before(sql, null).pipe(failed("launch"))
-          const bound = yield* found
-          const launch = yield* takeChat(sql, dialect, bound, input)
-          yield* sql.afterCommit(Effect.addFinalizer(endLaunch(sql, dialect, bound, launch.id)))
-          return { bound, launch }
-        })
-      )
-    ).pipe(
-      Effect.catchTag("SqlError", (cause) => Effect.fail(new StoreError({ op: "launch", cause }))),
-      Effect.catchTag("PickRaced", (cause) => Effect.fail(new StoreError({ op: "launch", cause })))
-    )
+    const { bound, launch } = yield* sql.withTransaction(
+      Effect.gen(function*() {
+        if (before !== undefined) yield* before(sql, null).pipe(failed("launch"))
+        const bound = yield* found
+        const launch = yield* takeChat(sql, dialect, bound, input)
+        yield* sql.afterCommit(Effect.addFinalizer(endLaunch(sql, dialect, bound, launch.id)))
+        return { bound, launch }
+      })
+    ).pipe(Effect.catchTag("SqlError", (cause) => Effect.fail(new StoreError({ op: "launch", cause }))))
     return yield* storeOf(sql, dialect, bound, launch)
   })
 
@@ -2039,8 +1992,7 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
 // ones that the local layers give for the file's chat. With the dialect's
 // `beforeWrite`, the make's transaction runs `beforeWrite(sql, null)` as
 // its first statement (lead, ec-9qt2rc, W6): a failure of it writes
-// nothing and fails the make. A pick's race runs the make's transaction
-// again (`again`).
+// nothing and fails the make.
 export const chatsOf = (sql: SqlClient.SqlClient, dialect: Dialect) =>
   Chats.of({
     make: Effect.fn("Chats.make")(function*(tenant: string, pick: Pick) {
@@ -2048,7 +2000,7 @@ export const chatsOf = (sql: SqlClient.SqlClient, dialect: Dialect) =>
       if (Option.isNone(id)) return yield* new StoreError({ op: "make", cause: new Error("the tenant is no UUID") })
       const before = dialect.beforeWrite
       const make = newChat(sql, dialect, id.value, pick)
-      const made = yield* again(sql, sql.withTransaction(before === undefined ? make : Effect.andThen(before(sql, null), make))).pipe(failed("make"))
+      const made = yield* sql.withTransaction(before === undefined ? make : Effect.andThen(before(sql, null), make)).pipe(failed("make"))
       return made.uuid
     }),
     store: (tenant: string, chat: string, launch: LaunchInput) => open(sql, dialect, chatOf(sql, tenant, chat), launch),

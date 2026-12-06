@@ -12,7 +12,7 @@ itself is `schema/mariadb/` at the root ("The schema's files"). The root
   entries, no `.`:
 - `./check` (`packages/mariadb/src/check.ts`): `check(texts)`, the start's
   check of the schema that the client's connection uses against each
-  table's file ("The start's check"), its error `WrongSchema` and the data
+  table's file, and of the server's binary log ("The start's check"), its error `WrongSchema` and the data
   of a difference (`Difference`), and `compare`, its comparison of two
   texts with no effect.
 - `./client` (`packages/mariadb/src/client.ts`): `client(options)`, the
@@ -300,16 +300,27 @@ layer holds what MariaDB's driver does otherwise. Its rules:
   has, before it: `sql_mode` exactly
   `STRICT_ALL_TABLES,SIMULTANEOUS_ASSIGNMENT,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION`
   (`SQL_MODE`; the server writes the words in its own order),
-  `sql_quote_show_create = 1`, `time_zone = '+00:00'`, and the isolation
-  REPEATABLE READ. It holds for every connection of a full pool, for one
-  that the pool makes later (after one was lost), and inside a transaction.
-  The layer sends `SESSION` (two `set` statements in one text) at a
-  connection's first use, and keeps the connections that have run it, by
-  mysql2's connection of the pool, held weakly: one round trip more at a
-  connection's first use, none after it. A driver whose connection it
-  cannot read so would cost one more round trip for each statement, with
-  the same session. A statement of the store that changes the session sets
-  it back (the start's check does).
+  `sql_quote_show_create = 1`, `time_zone = '+00:00'`, autocommit on, and
+  the isolation READ COMMITTED. It holds for every connection of a full
+  pool, for one that the pool makes later (after one was lost), and inside
+  a transaction. The layer sends `SESSION` (two `set` statements in one
+  text) at a connection's first use, and keeps the connections that have
+  run it, by mysql2's connection of the pool, held weakly: one round trip
+  more at a connection's first use, none after it. A driver whose
+  connection it cannot read so would cost one more round trip for each
+  statement, with the same session. A statement of the store that changes
+  the session sets it back (the start's check does).
+- **READ COMMITTED.** Each write locks its chat's row first (`beforeWrite`,
+  "The store on MariaDB"), so the writes of one chat run one after
+  another, and a snapshot of the whole transaction would buy nothing. Each
+  plain read sees what committed before it: a pick that another connection
+  made is read after its insert's 1062, inside a transaction too, and on
+  11.8 a locking read of a row that changed after the transaction's first
+  read gives the new row, not 1020 (11.8's `innodb_snapshot_isolation`
+  gave it under REPEATABLE READ; `src/session.test.ts` reads the new row on
+  both versions). READ COMMITTED needs a binary log by
+  rows: InnoDB refuses its writes under `binlog_format` STATEMENT, so the
+  start's check refuses such a server ("The start's check").
 - **Bytes out (R19).** A parameter that is a `Uint8Array` goes to the server
   as bytes, at any depth that the store gives one: a value of a statement,
   of `sql.insert`, of `sql.in`. The driver sends a `Buffer` as a blob and
@@ -326,36 +337,43 @@ layer holds what MariaDB's driver does otherwise. Its rules:
   1062 (a duplicate key) keeps the driver's `UniqueViolation`, the class
   that SQLite's driver gives a UNIQUE refusal, so the two stores fail
   alike, its `errno` readable in the same place. Errors 1213
-  (`DeadlockError`), 1205 (`LockTimeoutError`), 1020 (unknown) and each
-  other keep the driver's class, their `errno` readable in the same place.
-- **The transaction (R18).** A transaction of the layer that fails is rolled
-  back, on its own connection, and the pool's next statement runs: after a
-  deadlock (1213, the server's victim), after a lock's wait past the
-  server's `innodb_lock_wait_timeout` (1205, which ends only the statement
-  on the server), and on 11.8 after 1020 (a plain read, another
-  connection's commit, then a locking read of the same row, under
-  `innodb_snapshot_isolation`). On 10.11 the same steps give the new row
-  and no error. A statement of a nested transaction that the server ends
-  with 1213 ends every level around it, at any depth, with that typed
-  failure: no defect, and no `ROLLBACK TO SAVEPOINT` that meets a savepoint
-  that is gone (1305). The clean-up (`ROLLBACK`, `ROLLBACK TO SAVEPOINT`,
-  `RELEASE SAVEPOINT`) is sent only where the server still holds the
-  transaction, and the layer reads no statement's text to know it: a
-  connection that Effect took for a transaction holds the server's
-  transaction, and `SqlClient.make`'s `isTransaction` gives yes (whatever
-  text began it, `BeginTransaction` too), until an error that ends the
-  whole transaction (1213, 1020) comes on that connection; from then it
-  gives no, until the connection goes back to the pool, and its next taking
-  starts with yes. Nothing after the end: in the same taking, a statement
-  after such an error is not sent, and fails with the error that ended the
-  transaction, so a body that catches a deadlock and goes on writes
-  nothing outside a transaction, the `COMMIT` is not sent, and the
-  transaction fails with that error. What the server does, on 10.11 and
-  11.8: 1213 rolls the whole transaction back, its savepoints too; 1205
-  (with the server's default `innodb_rollback_on_timeout` off) takes back
-  the statement alone, and keeps the transaction and its savepoints, so
-  the clean-up is sent; on 11.8, 1020 rolls the whole transaction back, as
-  1213 does.
+  (`DeadlockError`), 1205 (`LockTimeoutError`) and each other keep the
+  driver's class, their `errno` readable in the same place.
+- **The end of a transaction (R18).** A write of the store is flat: its
+  statements one after another in one fiber, no savepoint, and none after
+  a failure (`packages/sqlite/AGENTS.md`, "The flat writes"). A
+  transaction of the layer that fails is rolled back on its own
+  connection, and the pool's next statement runs: after a body's own
+  failure, after a deadlock (1213, the server's victim) and after a lock's
+  wait past the server's `innodb_lock_wait_timeout` (1205). The layer
+  keeps, for each taking of a connection (a statement outside a
+  transaction, or a transaction), whether its transaction ended, and puts
+  right three things that the server and the driver do. Their caller is
+  each write of the store (`writer`, the launch of `open`, `Chats.make`):
+  - After 1213 (`ENDS`) the server has rolled the whole transaction back.
+    A later statement of the taking is not sent, and fails with that
+    error: a step that caught it and went on would write in autocommit.
+    Effect's `ROLLBACK` is not sent either (`isTransaction` gives no).
+    On 1205 the server (with its default `innodb_rollback_on_timeout`
+    off) takes back the statement alone, so the `ROLLBACK` is sent.
+  - A lost connection (the driver's error with `fatal`: a killed
+    connection, a server gone) ends the taking as 1213 does: the server
+    rolls the transaction back as it drops the connection, and Effect's
+    `ROLLBACK` on that connection would fail, which Effect makes a
+    defect, so the write would not fail with its `StoreError`. So the
+    transaction fails with the driver's error, typed.
+  - An interrupted statement (a turn's stop, a timeout) ends the taking:
+    the driver kills it and drops its answer, and the layer cannot tell
+    whether the server did it, took it back or ended the transaction. A
+    later statement of the taking fails with the layer's own error
+    (`UnknownError`, no errno), Effect's `ROLLBACK` is not sent, and the
+    taking's end, before the driver gives the connection back to the pool,
+    sends a plain `ROLLBACK` (which the server takes when no transaction
+    is open too); if that fails, the connection is broken and the pool
+    drops it. So an interrupted write leaves no transaction open on a
+    pooled connection, and its fiber ends interrupted, with no defect.
+- **No stream.** The store runs none: a stream of the layer fails with the
+  layer's error.
 
 It holds no statement of the store, no dialect and no `Chats`, no limit of
 a lock's wait of its own (the server's holds), and no TCP and no TLS.
@@ -373,19 +391,13 @@ deployment's chats are made, opened and read on a MariaDB server through
 - **`pickOf`** gives a pick's id: a select of the id by its four columns;
   with no row, a plain insert, then the select; when that insert fails
   with 1062 (read by its `errno`, under the driver's `UniqueViolation`),
-  the pick came in from another connection. With no transaction of the
-  client open, the select runs again as a locking read (` lock in share
-  mode`) and gives its id. Inside a transaction it fails with `PickRaced`
-  (of the shared store) and sends no statement more: the transaction's
-  snapshot is older than the other's commit, so its plain reads find no
-  row of the pick (on 10.11 a read that joins it gives none), and on 11.8
-  each reference to the row (the check of a foreign key at the write's
-  insert or update, a locking read of it) fails with 1020. The write then
-  fails having written nothing (1062 ends only its statement), and the
-  shared store runs its outermost transaction once more, whose snapshot
-  has the pick (`packages/sqlite/AGENTS.md`, "The one form"). Never
-  `insert ignore` (it cuts a text with no error), never `on duplicate key
-  update` (the rights of a hosted deployment's user refuse it).
+  the pick came in from another connection, which committed it (the
+  insert waited for that). The select then gives its id, inside a
+  transaction too: the session's READ COMMITTED reads what committed
+  before it, and a reference to the row is no conflict of a snapshot (no
+  1020 on 11.8). 1062 ends only its statement, so the write runs once.
+  Never `insert ignore` (it cuts a text with no error), never `on duplicate
+  key update` (the rights of a hosted deployment's user refuse it).
 - **`putView`** writes a view's row by its key `(chat, name)`: an update by
   the key; when the key matched no row, an insert; when that insert fails
   with 1062, the update again. "No row" is the count of the rows that the
@@ -413,32 +425,21 @@ deployment's chats are made, opened and read on a MariaDB server through
   that is no UUID fails `make` with its `StoreError`, and `store` and
   `reads` with `NoChat`, and writes no row.
 
-Why the normal work does not meet 1020 (on 11.8, a locking read of a row
-that changed after the transaction's snapshot): each write of the store
-takes the chat's lock as its first statement, so the writes of one chat
-run one after another; a locking read makes no snapshot, and each write's
-first plain read comes after the lock, when the write before it has
-committed. `pendCall`, `tellApproval` and `fireWake` read with a plain
-select before their locking select: 20 calls of each at once on one chat
-give the answers of the same calls one after the other, with no error of
-the server.
+The writes of one chat run one after another: each takes the chat's lock
+as its first statement, and its reads after the lock see what the write
+before it committed. `pendCall`, `tellApproval` and `fireWake` read with a
+plain select before their locking select: 20 calls of each at once on one
+chat give the answers of the same calls one after the other, with no error
+of the server.
 
 What the first version does not have:
 
 - No lease: two processes on one chat are not refused yet; the second
   closes the first's launch as a crash and takes the chat.
-- No second run of a transaction after 1020, 1213 or 1205: the write fails
-  with a `StoreError` whose cause holds the server's error, and wrote
-  nothing. A lock's wait is the server's `innodb_lock_wait_timeout`. The
-  one exception is a pick's race (`pickOf`, `PickRaced`): the
-  transaction of the write (a member of the store, a launch,
-  `Chats.make`) runs again whole, each of its statements, at most three
-  runs in all, with no wait between them: a run can meet the race of
-  another pick than the run before it (a commit that brings two new
-  picks). A third run that fails so ends the write with
-  the member's `StoreError` over `PickRaced`. Inside a transaction that is
-  not the store's own, the write runs once and fails with its
-  `StoreError` over `PickRaced`.
+- No second run of a transaction after 1213, 1205 or a lost connection:
+  the write fails with a `StoreError` whose cause holds the driver's
+  error, and wrote nothing. A lock's wait is the server's
+  `innodb_lock_wait_timeout`.
 - No limit `store` (SQLite's `Database.Limits`): a call waits as long as
   the server's own waits.
 - No start's check at the layer's build yet, and no config.
@@ -453,6 +454,11 @@ the schema that the client's connection uses is the files', and fails with
 `WrongSchema` when it is not. Another failure of a statement is the
 driver's `SqlError`, passed on.
 
+- **The binary log.** The store's session runs at READ COMMITTED ("The
+  store's client"), under which InnoDB refuses a write that a binary log
+  by statements would have to hold. So a server whose `@@binlog_format` (a
+  new connection's value, which the check's connection reads first) is
+  STATEMENT is one difference, `StatementBinlog`; ROW and MIXED pass.
 - **The texts.** The caller gives the text of each table's file by the
   table's name; the module reads no file and imports none. A name of
   `TABLES` with no text, and a text of a name that is not in `TABLES`, are
@@ -504,9 +510,9 @@ driver's `SqlError`, passed on.
   is one more than `KINDS` (`@everchat/core/store`), with the id and the
   two names. Two texts that differ only in a line's indent or comma are one
   difference of the whole text.
-- **All at once.** The error holds every difference, in the order of
-  `TABLES`, then the tables of the prefix, then the rows of the kinds, then
-  the caller's texts; its message has one line for each. It holds lines of
+- **All at once.** The error holds every difference: the binary log's
+  first, then in the order of `TABLES`, then the tables of the prefix,
+  then the rows of the kinds, then the caller's texts; its message has one line for each. It holds lines of
   the files and of the server's texts of those tables, names, and a kind's
   id and name: no other text of a row, no value of the session, no user and
   no host.
