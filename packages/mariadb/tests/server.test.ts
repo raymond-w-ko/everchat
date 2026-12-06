@@ -645,16 +645,19 @@ for (const server of PATHS) {
       expect(fs.readdirSync(one.dir).sort()).toEqual(expect.arrayContaining(["error.log", "tmp"]))
     }, SLOW)
 
-    test("the server's storage: the log flushed about once a second, no doublewrite, the tables in the system tablespace, no sync of a .frm, a log of 4 MiB, no sync of InnoDB's files; the sql_mode, the isolation and the lock's wait are the server's defaults", async () => {
+    test("the server's storage: the log flushed about once a second, no doublewrite, no sync of a .frm, a log of 4 MiB, no sync of InnoDB's files; a file for each table, the sql_mode, the isolation and the lock's wait are the server's defaults", async () => {
       await using([() => start(server, place())], async ([one]) => {
         const storage = (await one!.query(
           "select @@innodb_flush_log_at_trx_commit, @@innodb_doublewrite, @@innodb_file_per_table, @@sync_frm, @@innodb_log_file_size, @@innodb_flush_method"
         )).trim().split("\t")
         // `innodb_doublewrite` is a boolean on 10.11, and on 11.8 a choice (`OFF`, `ON`, `fast`).
-        expect(storage).toEqual(["0", versionOf(server).startsWith("10.") ? "0" : "OFF", "0", "0", "4194304", "nosync"])
+        expect(storage).toEqual(["0", versionOf(server).startsWith("10.") ? "0" : "OFF", "1", "0", "4194304", "nosync"])
         await one!.query("create database stored; create table stored.t (v int) engine=InnoDB")
-        // No file of the table's own (`.ibd`): its pages are in the system tablespace.
-        expect(fs.readdirSync(path.join(one!.dir, "data", "stored")).sort()).toEqual(["db.opt", "t.frm"])
+        // The table's own file (`.ibd`), as with the server's defaults.
+        expect(fs.readdirSync(path.join(one!.dir, "data", "stored")).sort()).toEqual(["db.opt", "t.frm", "t.ibd"])
+        // A compressed table, which InnoDB makes only in a file of its own.
+        await one!.query("create table stored.c (v int) engine=InnoDB row_format=compressed; insert into stored.c values (7)")
+        expect((await one!.query("select row_format from information_schema.tables where table_schema = 'stored' and table_name = 'c'; select v from stored.c")).trim().split("\n")).toEqual(["Compressed", "7"])
         // What a statement answers is the server's own: the defaults of 10.11 and 11.8.
         expect((await one!.query("select @@sql_mode, @@innodb_lock_wait_timeout")).trim().split("\t")).toEqual([
           "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",

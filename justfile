@@ -92,24 +92,25 @@ mariadb_118 := "/nix/store/dzxs9nkr6zyqi580gbcivncpz2n7bixl-mariadb-server-11.8.
 # be fetched, it fails with a line that says which: the full check never
 # passes with the servers left out. packages/mariadb/tests/server.ts starts
 # each server on a socket in the test's temporary directory, and stops it.
-# The run's temporary directory is a new one in /dev/shm, a memory file
-# system, when the machine has it writable (else in $TMPDIR, or /tmp), and
-# is removed at the run's end (a SIGKILL leaves it): the servers' data
-# directories there cost no write to a disk. It holds the installed data
-# directory of each version too (EVERCHAT_MARIADB_TEMPLATES), which each
-# start copies in place of an install of its own. Two test files run at
-# one time (`--parallel=2`, each in a worker process of its own, each file
-# isolated as with `--isolate`), so two servers at most; the run held 1.5
-# to 1.7 GB at its peak, under the 3 GB cap of a test run.
+# The run's scratch (tools/scratch.sh, which says the whole rule) is a new
+# directory in /dev/shm, a memory file system, when the machine has it
+# writable, and is then the run's temporary directory: the servers' data
+# directories there cost no write to a disk. Else it is under $TMPDIR (or
+# /tmp), which stays the temporary directory, so a socket's path is no
+# longer than with no scratch. It holds the installed data directory of
+# each version (EVERCHAT_MARIADB_TEMPLATES), which each start copies in
+# place of an install of its own. It is removed at the run's end; a run
+# that a SIGKILL left behind is removed by the next run's start. At most
+# two test files run at one time (`--parallel=2`, each in a worker process
+# of its own, each file isolated as with `--isolate`); a file starts one
+# server at a time, or more (tests/server.test.ts starts up to three at
+# once). The run held 1.5 to 1.8 GB at its peak, under the 3 GB cap of a
+# test run.
 # The tests on private MariaDB servers, of 10.11 and of 11.8.
 test-mariadb: mariadb-servers
     #!/usr/bin/env sh
-    base=/dev/shm; [ -d "$base" ] && [ -w "$base" ] || base=${TMPDIR:-/tmp}
-    scratch=$(mktemp -d "$base/everchat-mariadb-XXXXXX") || exit 1
-    trap 'rm -rf "$scratch"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    TMPDIR=$scratch EVERCHAT_MARIADB_TEMPLATES=$scratch/templates EVERCHAT_MARIADB="{{mariadb_1011}} {{mariadb_118}}" bun test --isolate --parallel=2 --timeout {{test_timeout}} packages/mariadb
+    . {{quote(justfile_directory() / "tools/scratch.sh")}}
+    EVERCHAT_MARIADB="{{mariadb_1011}} {{mariadb_118}}" bun test --isolate --parallel=2 --timeout {{test_timeout}} packages/mariadb
 
 # The guards of the MariaDB servers, for `test-mariadb` and `alone`: `nix`
 # is there, the system is x86_64-linux, and both pinned paths are fetched.
@@ -191,16 +192,11 @@ alone *args:
         {{quote(just_executable())}} --justfile {{quote(justfile())}} --working-directory {{quote(justfile_directory())}} mariadb-servers || exit 1
         EVERCHAT_MARIADB="{{mariadb_1011}} {{mariadb_118}}"
         export EVERCHAT_MARIADB
-        # As `test-mariadb`: the servers' data in a new directory in /dev/shm
-        # when the machine has it, removed at the end.
-        base=/dev/shm; [ -d "$base" ] && [ -w "$base" ] || base=${TMPDIR:-/tmp}
-        scratch=$(mktemp -d "$base/everchat-mariadb-XXXXXX") || exit 1
-        trap 'rm -rf "$scratch"' EXIT
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
-        TMPDIR=$scratch
-        EVERCHAT_MARIADB_TEMPLATES=$scratch/templates
-        export TMPDIR EVERCHAT_MARIADB_TEMPLATES
+        # As `test-mariadb`: the run's scratch (tools/scratch.sh), which
+        # also holds the count's report, so that its removal at an end
+        # takes the report too.
+        . {{quote(justfile_directory() / "tools/scratch.sh")}}
+        report=$scratch/report.xml
         run ""
         exit 0
         ;;

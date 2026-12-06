@@ -106,6 +106,9 @@ The rest:
   code. `tools/probe.ts` sends real requests to a vendor (see "Model access
   through the author's inference gateway"). `tools/sample.ts` makes a chat
   with no model, to look at in the inspector (`just sample <home>`).
+  `tools/scratch.sh` makes the scratch of a run on MariaDB, which
+  `just test-mariadb` and `just alone` source, and `tools/scratch.test.ts`
+  is its tests.
 - `ref/`: the old code, for reading only, outside the packages. See
   `docs/history.md`, "A rewrite, in place". It has the old layout inside (`ref/src/`,
   `ref/tests/`), and also the old site (`ref/web/`), the old iOS app

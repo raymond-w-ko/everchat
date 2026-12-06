@@ -161,13 +161,16 @@ The install and the server take `STORAGE`: options that change only when
 and how InnoDB writes to its files, never what a statement answers or
 refuses (no `sql_mode`, isolation, lock's wait, character set, collation
 or check of keys). The log is written and flushed about once a second,
-not at each commit; there is no doublewrite buffer; the tables are in the
-system tablespace (a `create table` makes no `.ibd` file); a table's
-`.frm` is not synced; the log is 4 MiB; InnoDB syncs no file
-(`flush_method=nosync`). Two of them have `loose-`, since 11.8 calls them
-deprecated: a later version that drops them starts with a warning. A
-crash of a test's server can lose its last second of commits, or tear a
-page: no test restarts a server on its data, and the stop removes it.
+not at each commit; there is no doublewrite buffer; a table's `.frm` is
+not synced; the log is 4 MiB; InnoDB syncs no file
+(`flush_method=nosync`). That one has `loose-`, since 11.8 calls it
+deprecated: a later version that drops it starts with a warning. A crash
+of a test's server can lose its last second of commits, or tear a page:
+no test restarts a server on its data, and the stop removes it.
+`innodb_file_per_table` keeps its default (on): off, it changes an answer
+(InnoDB refuses a `ROW_FORMAT=COMPRESSED` table, 1005 with errno 140), and
+the whole tier took 107 s with it off and 111 s with it on (at a load of
+about 2).
 
 With `EVERCHAT_MARIADB_TEMPLATES` set (a directory that the recipe makes
 for one run), the install runs once for each server path, into that
@@ -549,13 +552,12 @@ other.
   `withReads` builds a store's layer (its pool) for the place, closed when
   the call ends.
 - **The server's storage.** The harness sets nothing on its server: the
-  start gives it `STORAGE` ("The servers of the checks"). Two of those
-  options were first measured as the harness's `set global`, on both
-  versions (two rounds at a load average of about 30):
-  `innodb_file_per_table = 0` (a schema in 306 and 157 ms in place of 513
-  and 277 ms on 10.11, a copy in 312 and 204 ms in place of 744 and 255 ms;
-  11.8 alike), and `innodb_flush_log_at_trx_commit = 0` (an append of the
-  store in 1.2 to 2.5 ms in place of 3.2 to 4.2 ms, on both).
+  start gives it `STORAGE` ("The servers of the checks").
+  `innodb_flush_log_at_trx_commit = 0` was first measured as the harness's
+  `set global`, on both versions (two rounds at a load average of about
+  30, on a disk): an append of the store in 1.2 to 2.5 ms in place of 3.2
+  to 4.2 ms. `innodb_file_per_table = 0` gained time then, on a disk, and
+  is no longer set: it changes an answer ("The servers of the checks").
 - **Two versions, one harness.** The suites keep their harness in a
   module's variable (`store1.ts`'s helpers read the one that `storeCases1`
   set; `tenant.ts` keeps its databases in `alone` and `both`), so a test

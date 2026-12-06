@@ -84,16 +84,17 @@ export const TEMPLATES = "EVERCHAT_MARIADB_TEMPLATES"
 // character set), only what a crash of the server would lose, and a test's
 // server holds only that test's data. The log written and flushed about
 // once a second, not at each commit; no doublewrite buffer (it guards
-// pages torn by a crash); the tables in the system tablespace, so a
-// `create table` makes no file of its own; no sync of a table's `.frm`; a
-// log of 4 MiB in place of 96 MiB, so an install writes and a data
-// directory holds less (InnoDB writes a checkpoint sooner, which changes
-// no answer). `loose-` for the two that 11.8 calls deprecated: a later
-// version that drops them starts with a warning, not a refusal.
+// pages torn by a crash); no sync of a table's `.frm`; a log of 4 MiB in
+// place of 96 MiB, so an install writes and a data directory holds less
+// (InnoDB writes a checkpoint sooner, which changes no answer); no sync of
+// InnoDB's files. `loose-` for the one that 11.8 calls deprecated: a later
+// version that drops it starts with a warning, not a refusal.
+// `innodb_file_per_table` keeps its default (on): off, it changes an
+// answer, since InnoDB then refuses a `ROW_FORMAT=COMPRESSED` table (1005,
+// errno 140), and the tier was no slower with it on.
 export const STORAGE = [
   "--innodb-flush-log-at-trx-commit=0",
   "--innodb-doublewrite=0",
-  "--loose-innodb-file-per-table=0",
   "--sync-frm=0",
   "--innodb-log-file-size=4M",
   "--loose-innodb-flush-method=nosync"
