@@ -135,9 +135,39 @@ mariadb-servers:
     @[ "$(uname -m)-$(uname -s)" = "x86_64-Linux" ] || { echo "test-mariadb: the pinned MariaDB servers are for x86_64-linux, and this system is $(uname -m)-$(uname -s)." >&2; exit 1; }
     @nix --extra-experimental-features nix-command build --no-link {{mariadb_1011}} {{mariadb_118}} || { echo "test-mariadb: nix could not fetch the pinned MariaDB servers from the binary cache." >&2; exit 1; }
 
-# The full check: the types, the tests from source, the tests of the whole
-# program on the executable, and the tests on MariaDB.
-full: check test test-build test-mariadb
+# The full check: the types, then the three tiers side by side: the tests
+# from source, the tests of the whole program on the executable, and the
+# tests on MariaDB (ec-3: about 125 s side by side, where one after another
+# took about 170 s; the MariaDB tier is the longest). The output is that of
+# one tier after another, in this order: the first tier's lines come as it
+# runs, and each other tier's when the tiers before it have ended. All
+# three tiers run to their end; the code is the first tier's code that is
+# not 0, in that order. A signal to the run's process group (Ctrl+C, or
+# `timeout`) ends the three; with a SIGTERM to `just` alone, each tier's
+# Bun runs to its own end, as with `test-mariadb`: the tiers' shells wait
+# for their Bun.
+full: check
+    #!/usr/bin/env sh
+    logs=$(mktemp -d "${TMPDIR:-/tmp}/everchat-full-XXXXXX") || exit 1
+    trap 'rm -rf "$logs"' EXIT
+    trap 'kill $built $mariadb 2> /dev/null; exit 130' INT
+    trap 'kill $built $mariadb 2> /dev/null; exit 143' TERM
+    tier() { {{quote(just_executable())}} --justfile {{quote(justfile())}} --working-directory {{quote(justfile_directory())}} "$1"; }
+    tier test-build > "$logs/build" 2>&1 &
+    built=$!
+    tier test-mariadb > "$logs/mariadb" 2>&1 &
+    mariadb=$!
+    tier test
+    code=$?
+    wait "$built"
+    built_code=$?
+    cat "$logs/build"
+    wait "$mariadb"
+    mariadb_code=$?
+    cat "$logs/mariadb"
+    for one in "$code" "$built_code" "$mariadb_code"; do
+      [ "$one" -eq 0 ] || exit "$one"
+    done
 
 # The scoped check, for the files of one change: the types, and the test
 # files given.
