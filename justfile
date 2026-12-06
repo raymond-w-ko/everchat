@@ -100,8 +100,8 @@ mariadb_118 := "/nix/store/dzxs9nkr6zyqi580gbcivncpz2n7bixl-mariadb-server-11.8.
 # It holds the installed data directory of each version too
 # (EVERCHAT_MARIADB_TEMPLATES), which each start copies in place of an
 # install of its own. It is removed at the run's end. A run that a SIGKILL
-# left behind is removed by a later run's start, once no process of it is
-# left. At most
+# left behind is removed by a later run's start, once its lock is free:
+# the shell takes it, and the shell's children, Bun first, hold it. At most
 # two test files run at one time (`--parallel=2`, each in a worker process
 # of its own, each file isolated as with `--isolate`); a file starts one
 # server at a time, or more (tests/server.test.ts starts up to three at

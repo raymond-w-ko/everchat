@@ -185,8 +185,9 @@ but for its cases of the copy.
 `TMPDIR` in a new directory, the run's scratch (`tools/scratch.sh`): on
 `/dev/shm`, a file system in memory, when the machine has it writable,
 else under `$TMPDIR` (or `/tmp`). It removes that directory at its end,
-and a later run removes one that a SIGKILL left, once no process of its
-run is left. The templates are in it. Its pages count against the memory
+and a later run removes one that a SIGKILL left, once its lock is free
+(the recipe's shell takes it, and its children, Bun first, hold it; what
+Bun starts ends with Bun). The templates are in it. Its pages count against the memory
 cap of a test run, which is why the stop removes the data. On a disk, the
 scratch's name adds 11 bytes to a socket's path, and the server's names
 (`m-XXXXXX`, the socket `s`) save them. Two test files run at one time
