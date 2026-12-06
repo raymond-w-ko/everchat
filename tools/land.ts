@@ -37,30 +37,37 @@
 //
 // Then the tiers, after `just check`, which always runs:
 //
-// - the tests of whole packages: each changed package, and each package
-//   that names one of them in its `dependencies` (or `peerDependencies`,
-//   `optionalDependencies`), directly or not: its own code may change. All
-//   their test files run.
-// - the test files of the other packages, and of `tools/`, one by one: a
-//   file runs when it imports, directly or through the files of its own
-//   package (its relative imports), an entry of a whole package, or an
-//   exported test's file that runs or is reached (`@everchat/local/testing`).
-//   No other file can see the change: `tools/graph.ts` holds that a file
-//   that is not a test imports only its package's `dependencies`, and no
-//   test's file. The imports are those of graph.ts's parser (Bun's). The
-//   rule fails safe: when a file of a package that names a reached package
-//   cannot be read, or one of its imports names no file of the tree and no
-//   entry of the package's exports, all the tests of its package run.
-// - test-build: when `packages/local` is whole: the executable is built
-//   from its code and its dependencies. A change of the build itself (the
-//   `justfile`) or of the dependencies (`bun.lock`, the root
-//   `package.json`) runs `just full`.
+// - the tests: the test files of each changed package, and of each package
+//   that the change reaches through the packages' manifests (their
+//   `workspace:*` dependencies), directly or not. A package that names a
+//   reached package in its `dependencies` (or `peerDependencies`,
+//   `optionalDependencies`) is reached, whole: its own code may change.
+//   One that names it only in its `devDependencies` is reached in its tests
+//   only, and reaches no further: `tools/graph.ts` holds that a file that
+//   is not a test imports no development package. The exception: a reached
+//   package that exports a test's file (`@everchat/local/testing`) reaches
+//   the tests of each package that names it, in any of these fields, since
+//   only a test may import such a file (`tools/graph.ts`, the rule
+//   "manifest"). Each reached package runs all its test files. Also each
+//   test file of `tools/` that imports a reached package, directly or
+//   through the files of `tools/` that it imports (by graph.ts's parser);
+//   when the walk meets a file that it cannot read, or a relative import of
+//   no file, the test file runs whenever a package is reached. A test file
+//   of `tools/` whose path the recipe would split (a space, a sign) runs as
+//   `tools/`, the directory.
+// - test-build: when `packages/local` is reached: a change of `local`, of
+//   a package that it imports (`codemode`, ...), or of their manifests. A
+//   change of the build itself (the `justfile`) or of the dependencies
+//   (`bun.lock`, the root `package.json`) runs `just full`.
 // - the MariaDB tier (`just test-mariadb`, with its guards): when a path
 //   of `packages/mariadb/`, `packages/sqlite/`, `schema/`, or the core's
 //   store changes. The core's store: the core's `package.json`, the file of
 //   its entry `./store`, and the files of the core that it imports,
-//   directly or not. With no such entry, each path of the core is the
-//   store's.
+//   directly or not: by a relative path, or by an entry of the core
+//   (`@everchat/core/storepart`), which the walk follows to its file. With
+//   no such entry, or an import that the walk cannot follow (a file it
+//   cannot read, a relative path to no file, an entry that the core's
+//   exports lack), each path of the core is the store's.
 //
 // Each tier runs by its own recipe (`just check`, `just test <paths>`,
 // `just test-build`, `just test-mariadb`, `just full`), so that it has the
@@ -120,16 +127,25 @@ const NOT_CODE = [".html", ".txt", ".md", ".json"]
 
 const sorted = (set: Iterable<string>) => [...set].sort()
 const nameOf = (specifier: string) => specifier.split("/").slice(0, specifier.startsWith("@") ? 2 : 1).join("/")
-const isTestFile = (file: string) => file.endsWith(".test.ts")
-// The package of a path from the root: its directory's name, or "tools".
-const ownerOf = (file: string) => (file.startsWith("packages/") ? file.split("/")[1]! : file.startsWith("tools/") ? "tools" : "")
+// A test's file, as tools/graph.ts says: a `*.test.ts` file, or a file
+// under a package's `tests/`.
+const isTestPath = (file: string) => file.endsWith(".test.ts") || /^packages\/[^/]+\/tests\//.test(file)
 
-// The core's store: paths from the root, and a directory that ends in "/"
-// when the store is not known.
+// Where a relative import of `from` leads: a file of the tree, null for a
+// file of text (no code), or undefined for no file that the planner knows.
+const relative = (byFile: ReadonlyMap<string, Source>, from: string, specifier: string): string | null | undefined => {
+  const target = path.posix.join(path.posix.dirname(from), specifier)
+  if (byFile.has(target)) return target
+  return NOT_CODE.some((kind) => target.endsWith(kind)) ? null : undefined
+}
+
+// The core's store: paths from the root, or the core's directory, with
+// "/", when the walk cannot follow the store.
 export const storeOf = (tree: Tree): Array<string> => {
+  const all = ["packages/" + CORE + "/"]
   const core = tree.members.find((one) => one.dir === CORE)
   const entry = core?.exports["./store"]
-  if (entry === undefined) return ["packages/" + CORE + "/"]
+  if (core === undefined || entry === undefined) return all
   const byFile = new Map(tree.files.map((one) => [one.file, one]))
   const found = new Set<string>()
   const queue = [entry]
@@ -137,10 +153,14 @@ export const storeOf = (tree: Tree): Array<string> => {
     const at = queue.shift()!
     if (found.has(at)) continue
     found.add(at)
-    for (const specifier of byFile.get(at)?.imports ?? []) {
-      if (!specifier.startsWith(".")) continue
-      const target = path.posix.join(path.posix.dirname(at), specifier)
-      if (target.startsWith("packages/" + CORE + "/") && byFile.has(target)) queue.push(target)
+    const source = byFile.get(at)
+    if (source === undefined || source.imports === null) return all
+    for (const specifier of source.imports) {
+      let target: string | null | undefined = null
+      if (specifier.startsWith(".")) target = relative(byFile, at, specifier)
+      else if (nameOf(specifier) === core.name) target = core.exports[specifier === core.name ? "." : "." + specifier.slice(core.name.length)]
+      if (target === undefined) return all
+      if (target !== null) queue.push(target)
     }
   }
   return sorted(new Set(["packages/" + CORE + "/package.json", ...found]))
@@ -196,101 +216,94 @@ export const scope = (paths: ReadonlyArray<string>, tree: Tree): Scope => {
     return { line: "land: check only: " + (paths.length === 0 ? "no change" : "docs only"), steps: [["check"]] }
   }
 
-  // The whole packages: the changed ones, and those that name one of them
-  // in their dependencies, directly or not.
+  // The reach: `whole`, a package whose own code may change; `tests`, one
+  // whose tests only may.
   const byName = new Map(tree.members.map((one) => [one.name, one]))
+  const dirsOf = (names: ReadonlyArray<string>) => names.flatMap((name) => byName.get(name)?.dir ?? [])
+  const exportsTests = (dir: string) => Object.values(tree.members.find((one) => one.dir === dir)?.exports ?? {}).some(isTestPath)
   const whole = new Set(changed)
+  const tests = new Set<string>()
   for (let grew = true; grew;) {
     grew = false
+    const add = (set: Set<string>, dir: string) => {
+      if (!set.has(dir)) {
+        set.add(dir)
+        grew = true
+      }
+    }
     for (const one of tree.members) {
-      if (!whole.has(one.dir) && one.dependencies.some((name) => whole.has(byName.get(name)?.dir ?? ""))) {
-        whole.add(one.dir)
-        grew = true
-      }
+      const dependencies = dirsOf(one.dependencies)
+      const named = [...dependencies, ...dirsOf(one.devDependencies)]
+      if (dependencies.some((dir) => whole.has(dir))) add(whole, one.dir)
+      if (named.some((dir) => whole.has(dir))) add(tests, one.dir)
+      if (named.some((dir) => (whole.has(dir) || tests.has(dir)) && exportsTests(dir))) add(tests, one.dir)
     }
   }
+  const reached = new Set([...whole, ...tests])
 
-  // Where an import leads: a file of the tree, nothing that the change can
-  // reach (a built-in, a package from outside, a file of text), or
-  // `unsure`: a relative path to no file of the tree, or an entry that the
-  // package's exports lack.
-  const byFile = new Map(tree.files.map((one) => [one.file, one]))
-  type Target = { readonly file: string } | { readonly unsure: true } | null
-  const resolve = (from: string, specifier: string): Target => {
-    if (specifier.startsWith(".")) {
-      const target = path.posix.join(path.posix.dirname(from), specifier)
-      if (byFile.has(target)) return { file: target }
-      return NOT_CODE.some((kind) => target.endsWith(kind)) ? null : { unsure: true }
-    }
-    if (specifier.includes(":")) return null
-    const member = byName.get(nameOf(specifier))
-    if (member === undefined) return null
-    const entry = specifier === member.name ? "." : "." + specifier.slice(member.name.length)
-    const target = member.exports[entry]
-    return target === undefined ? { unsure: true } : { file: target }
-  }
-  // The files of the other packages, and of `tools/`, that the change
-  // reaches: those that import an entry of a whole package, or a reached
-  // file. `unsure`: the files that the planner cannot follow, and those
-  // that import one of them.
-  const reached = new Set<string>()
-  const unsure = new Set<string>()
-  const others = tree.files.filter((one) => !whole.has(ownerOf(one.file)))
-  for (let grew = true; grew;) {
-    grew = false
-    for (const one of others) {
-      const targets = one.imports === null ? null : one.imports.map((specifier) => resolve(one.file, specifier))
-      if (!unsure.has(one.file) && (targets === null || targets.some((target) => target !== null && ("unsure" in target || unsure.has(target.file))))) {
-        unsure.add(one.file)
-        grew = true
-      }
-      if (!reached.has(one.file) && targets !== null && targets.some((target) => target !== null && "file" in target && (whole.has(ownerOf(target.file)) || reached.has(target.file)))) {
-        reached.add(one.file)
-        grew = true
-      }
-    }
-  }
-  // A package with a test file that the planner cannot follow runs all its
-  // tests, when it names a package that the change reaches (tools/ names
-  // them all).
-  const touched = new Set([...whole, ...[...reached].map(ownerOf)])
-  const names = (one: Member) => [...one.dependencies, ...one.devDependencies].map((name) => byName.get(name)?.dir ?? "")
-  const blind = sorted(new Set([...unsure].filter(isTestFile).map(ownerOf).filter((owner) => {
-    if (owner === "tools") return touched.size > 0
-    const member = tree.members.find((one) => one.dir === owner)
-    return member === undefined || names(member).some((dir) => touched.has(dir))
-  })))
+  // The test files of `tools/` that import a reached package.
+  const toolTests = toolsOf(tree)
+    .filter((one) => (one.imports === "all" ? reached.size > 0 : one.imports.some((dir) => reached.has(dir))))
+    .map((one) => one.file)
   // The recipe `test` passes its arguments to Bun split at the spaces: a
-  // test file whose path holds a sign other than a letter, a digit, ".",
-  // "_", "-" or "/" runs with all the tests of its package.
+  // path with a sign other than a letter, a digit, ".", "_", "-" or "/"
+  // runs as its directory, `tools/`.
   const plain = (file: string) => /^[A-Za-z0-9._\/-]+$/.test(file)
-  const files = [...reached].filter((file) => isTestFile(file) && !blind.includes(ownerOf(file)) && !read.has(ownerOf(file)))
-  const named = sorted(new Set(files.filter((file) => !plain(file)).map(ownerOf)))
-  const dirs = sorted(new Set([...whole, ...read, ...blind, ...named].map((dir) => (dir === "tools" ? "tools/" : "packages/" + dir + "/"))))
-  const picked = sorted(files.filter((file) => !named.includes(ownerOf(file))))
-  const build = whole.has("local")
-  const steps: Array<ReadonlyArray<string>> = [["check"], ["test", ...dirs, ...picked.map((file) => "./" + file)]]
+  const toolTargets = toolTests.every(plain) ? toolTests.map((file) => "./" + file) : ["tools/"]
+
+  const build = reached.has("local")
+  const targets = [...sorted(new Set([...reached, ...read])).map((dir) => "packages/" + dir + "/"), ...toolTargets]
+  const steps: Array<ReadonlyArray<string>> = [["check"], ["test", ...targets]]
   if (build) steps.push(["test-build"])
   if (tier.length > 0) steps.push(["test-mariadb"])
 
-  const importers = sorted([...whole].filter((dir) => !changed.has(dir)))
-  const counts = new Map<string, number>()
-  for (const file of picked) counts.set(ownerOf(file), (counts.get(ownerOf(file)) ?? 0) + 1)
+  const importers = sorted([...reached].filter((dir) => !changed.has(dir)))
   const why = [
     ...(changed.size > 0 ? ["changed " + sorted(changed).join(" ")] : []),
     ...(read.size > 0 ? ["tests that read " + SCHEMA_PAGE + ": " + sorted(read).join(" ")] : []),
     ...(importers.length > 0 ? ["importers " + importers.join(" ")] : []),
-    ...(counts.size > 0 ? ["test files of " + sorted(counts.keys()).map((owner) => owner + " " + counts.get(owner)).join(", ")] : []),
-    ...(blind.length > 0 ? ["all tests, imports not followed: " + blind.join(" ")] : []),
-    ...(named.length > 0 ? ["all tests, a test file's path with a space or a sign: " + named.join(" ")] : [])
+    ...(toolTests.length > 0 ? ["tools " + toolTests.join(" ")] : [])
   ]
   const tiers = [
     "check",
     "test (" + why.join("; ") + ")",
-    ...(build ? ["test-build (local whole)"] : []),
+    ...(build ? ["test-build (local reached)"] : []),
     ...(tier.length > 0 ? ["test-mariadb (" + tier[0] + (tier.length > 1 ? " and " + (tier.length - 1) + " more" : "") + ")"] : [])
   ]
   return { line: "land: " + tiers.join(", "), steps }
+}
+
+// The test files of `tools/`, each with the packages (their directories'
+// names) that it imports,
+// directly or through the files of `tools/`: "all" when the walk meets a
+// file that it cannot read, or a relative import of no file.
+const toolsOf = (tree: Tree): Array<{ readonly file: string; readonly imports: ReadonlyArray<string> | "all" }> => {
+  const byFile = new Map(tree.files.map((one) => [one.file, one]))
+  const walk = (file: string): ReadonlyArray<string> | "all" => {
+    const packages = new Set<string>()
+    const seen = new Set<string>()
+    const queue = [file]
+    while (queue.length > 0) {
+      const at = queue.shift()!
+      if (seen.has(at)) continue
+      seen.add(at)
+      const source = byFile.get(at)
+      if (source === undefined || source.imports === null) return "all"
+      for (const specifier of source.imports) {
+        if (specifier.startsWith(".")) {
+          const target = relative(byFile, at, specifier)
+          if (target === undefined) return "all"
+          if (target !== null && target.startsWith("tools/")) queue.push(target)
+          else if (target !== null && target.startsWith("packages/")) packages.add(target.split("/")[1]!)
+        } else if (!specifier.includes(":")) {
+          const member = tree.members.find((one) => one.name === nameOf(specifier))
+          if (member !== undefined) packages.add(member.dir)
+        }
+      }
+    }
+    return sorted(packages)
+  }
+  return tree.files.filter((one) => one.file.startsWith("tools/") && one.file.endsWith(".test.ts")).map((one) => ({ file: one.file, imports: walk(one.file) })).sort((x, y) => (x.file < y.file ? -1 : 1))
 }
 
 // What the planner knows, read from the tree at `root`.

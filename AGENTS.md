@@ -153,11 +153,11 @@ The rest:
 - Landing check: `just land main` (or `just land --base <commit>`), for a
   change on a branch, before you ask for its landing. It finds the paths
   that changed since the base (and the work tree's own), and runs
-  `just check` and only the tiers that they can break: all the test files
-  of each changed package and of the packages that depend on it, the test
-  files of the other packages (and of `tools/`) that import one of them,
-  `test-build` when `packages/local` is among them, the MariaDB tier for a
-  change of `mariadb`, `sqlite`, the core's store or `schema/`. A change of
+  `just check` and only the tiers that they can break: the test files of
+  each changed package and of the packages that import it (their tests
+  too), with the tests of `tools/` that import one of them, `test-build`
+  when `packages/local` is among them, the MariaDB tier for a change of
+  `mariadb`, `sqlite`, the core's store or `schema/`. A change of
   docs only runs `just check`; a change of what every tier depends on (the
   root's manifests, `bun.lock`, `bunfig.toml`, `tsconfig*.json`, the
   `justfile`, `tools/`) runs `just full`. Its first line says the scope and
