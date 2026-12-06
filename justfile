@@ -24,6 +24,23 @@ export EVERCHAT_TEST_TIMEOUT := test_timeout
 default:
     @just --list
 
+# The depth of a run of the tests (AGENTS.md, "Checks"): `full`, the
+# landing's, or `deep`, for the weekly run and before a release. The depth
+# sets the count of the seeds of the seeded comparisons (20 at `full`, 100
+# at `deep`: packages/sqlite/tests/contract/store2.ts, `seedCount`, reads
+# `EVERCHAT_DEPTH`) and the MariaDB servers of the MariaDB tier
+# (`mariadb_servers`: 10.11 at `full`, with the files of `mariadb_both` on
+# 11.8 too; 10.11 and 11.8 at `deep`). `just deep` is `full` at the depth
+# `deep`; a caller sets it for any recipe, as with `test_timeout`:
+# `just depth=deep alone <file>`. `seeds` sets another count of seeds, at
+# either depth (`just seeds=50 deep`); empty, the depth's. The values go to
+# the recipes that a recipe starts in the environment (`EVERCHAT_DEPTH`,
+# `EVERCHAT_SEEDS`).
+depth := env("EVERCHAT_DEPTH", "full")
+export EVERCHAT_DEPTH := if depth == "full" { depth } else if depth == "deep" { depth } else { error("the depth is full or deep, not " + depth) }
+seeds := env("EVERCHAT_SEEDS", "")
+export EVERCHAT_SEEDS := seeds
+
 # The count of Bun's worker processes for `test` and `test-build`: the files
 # run side by side, each in a worker of its own, isolated as with
 # `--isolate`. At 16 the unit tier's time is about that of its longest file
@@ -120,6 +137,19 @@ test-build: build
 mariadb_1011 := "/nix/store/cz7csf2phhwnc2nwh9x54zkb3zncj6q0-mariadb-server-10.11.18"
 mariadb_118 := "/nix/store/dzxs9nkr6zyqi580gbcivncpz2n7bixl-mariadb-server-11.8.9"
 
+# The servers of the MariaDB tier at the depth: 10.11 at `full` (the
+# version that the product's stages run), 10.11 and 11.8 at `deep`.
+mariadb_servers := if depth == "deep" { mariadb_1011 + " " + mariadb_118 } else { mariadb_1011 }
+
+# The files whose cases differ between 10.11 and 11.8, which the depth
+# `full` runs on 11.8 too: session.test.ts (a plain read, another
+# connection's commit and a locking read end the transaction with 1020 on
+# 11.8, and give the new row on 10.11) and mariadb.test.ts (the pick's
+# race, whose 1020 comes on 11.8 only). No other file of the package has a
+# case that differs by version, but the helper's own (tests/server.test.ts:
+# the name and the values of a setting), which only `deep` runs on 11.8.
+mariadb_both := "packages/mariadb/src/session.test.ts packages/mariadb/src/mariadb.test.ts"
+
 # With no `nix`, on another system than x86_64-linux, or when a path cannot
 # be fetched, it fails with a line that says which: the full check never
 # passes with the servers left out. packages/mariadb/tests/server.ts starts
@@ -136,17 +166,28 @@ mariadb_118 := "/nix/store/dzxs9nkr6zyqi580gbcivncpz2n7bixl-mariadb-server-11.8.
 # the shell takes it, and the shell's children, Bun first, hold it. At most
 # two test files run at one time (`--parallel=2`, each in a worker process
 # of its own, each file isolated as with `--isolate`); a file starts one
-# server at a time, or more (tests/server.test.ts starts up to three at
-# once). The run held 1.5 to 1.8 GB at its peak, under the 3 GB cap of a
-# test run. The 2 is fixed by design, and `workers` does not apply here:
+# server at a time. At the depth `full` the run held 1.43 GB at its peak
+# (ec-7), and at `deep`, with both versions, 1.5 to 1.8 GB (ec-3), under
+# the 3 GB cap of a test run. The 2 is fixed by design, and `workers` does not apply here:
 # each file starts its own servers, so the count of files at one time is
 # bound by memory and by the count of servers, not by the cores.
-# The tests on private MariaDB servers, of 10.11 and of 11.8.
+# The tests on private MariaDB servers: each file on the servers of the
+# depth (`mariadb_servers`), and at the depth `full`, then, the files of
+# `mariadb_both` on 11.8. Both runs run to their end; the code is the
+# first one's that is not 0.
 test-mariadb: mariadb-servers
     #!/usr/bin/env sh
     . {{quote(justfile_directory() / "tools/scratch.sh")}}
-    export EVERCHAT_MARIADB="{{mariadb_1011}} {{mariadb_118}}"
+    export EVERCHAT_MARIADB="{{mariadb_servers}}"
     scratch_run bun test --isolate --parallel=2 --timeout {{test_timeout}} packages/mariadb
+    code=$?
+    if [ {{quote(depth)}} = full ]; then
+      EVERCHAT_MARIADB="{{mariadb_118}}"
+      scratch_run bun test --isolate --parallel=2 --timeout {{test_timeout}} {{mariadb_both}}
+      both=$?
+      [ "$code" -ne 0 ] || code=$both
+    fi
+    exit "$code"
 
 # The guards of the MariaDB servers, for `test-mariadb` and `alone`: `nix`
 # is there, the system is x86_64-linux, and both pinned paths are fetched.
@@ -158,8 +199,9 @@ mariadb-servers:
 
 # The full check: the types, then the three tiers side by side: the tests
 # from source, the tests of the whole program on the executable, and the
-# tests on MariaDB (ec-3: about 125 s side by side, where one after another
-# took about 170 s; the MariaDB tier is the longest). The output is that of
+# tests on MariaDB (ec-7: about 55 s side by side at the depth `full`, the
+# unit tier the longest; about 135 s at `deep`, the MariaDB tier the
+# longest). The output is that of
 # one tier after another, in this order: the first tier's lines come as it
 # runs, and each other tier's when the tiers before it have ended. All
 # three tiers run to their end; the code is the first tier's code that is
@@ -204,6 +246,17 @@ full: check
     for one in "$code" "$built_code" "$mariadb_code"; do
       [ "$one" -eq 0 ] || exit "$one"
     done
+
+# The deep check: `full` at the depth `deep`: the MariaDB tier on 10.11
+# and 11.8, and 100 seeds of each seeded comparison. The `just` of `full`
+# gets the depth on its command line, which wins over the `full` that this
+# one exported. For the weekly run and
+# before a release (AGENTS.md, "Checks"); `full` is the landing's. `exec`
+# makes the shell's pid that of the `just` of `full`, which a SIGTERM to
+# this `just` reaches.
+deep:
+    #!/usr/bin/env sh
+    exec {{quote(just_executable())}} --justfile {{quote(justfile())}} --working-directory {{quote(justfile_directory())}} depth=deep full
 
 # The scoped check, for the files of one change: the types, and the test
 # files given.
@@ -280,7 +333,12 @@ alone *args:
     case $path in
       packages/mariadb/*)
         {{quote(just_executable())}} --justfile {{quote(justfile())}} --working-directory {{quote(justfile_directory())}} mariadb-servers || exit 1
-        EVERCHAT_MARIADB="{{mariadb_1011}} {{mariadb_118}}"
+        # The servers of the depth, and 11.8 too for a file of
+        # `mariadb_both`, as `test-mariadb` runs it.
+        EVERCHAT_MARIADB="{{mariadb_servers}}"
+        for both in {{mariadb_both}}; do
+          [ "$path" = "$both" ] && EVERCHAT_MARIADB="{{mariadb_1011}} {{mariadb_118}}"
+        done
         export EVERCHAT_MARIADB
         # As `test-mariadb`: the run's scratch (tools/scratch.sh), which
         # also holds the count's report, so that its removal at an end

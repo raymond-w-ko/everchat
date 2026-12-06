@@ -127,32 +127,48 @@ The rest:
 
 ## Checks
 
-- Full check: `just full`, about 120 s (ec-3.3, two runs at a load of
-  about 4: 121.6 s and 117.1 s, at most 3.45 GB for the three tiers
-  together). `just check` takes about 7 s; then the three tiers run side
-  by side: 2,413 tests in 41 s on 12 workers (2.45 GB at most, alone), 65
-  tests on the executable in 16 s, and 916 tests on MariaDB in 110 to
-  115 s, the longest. One tier after another, the run takes about 170 s;
-  before ec-3, with each tier's files one after another, 483 s.
+- Full check: `just full`, about 55 s (ec-7, at a load of about 3:
+  55.5 s, at most 3.71 GB for the three tiers together). It is the
+  landing's depth, `full`: the MariaDB tier runs on 10.11 only, with the
+  files whose cases differ by version on 11.8 too, and the seeded tests
+  run 20 seeds. `just check` takes about 7 s; then the three tiers run
+  side by side: 2,398 tests in 43 s on 12 workers, the longest, 65 tests
+  on the executable in 17 s, and 512 tests on MariaDB in 49 s (467 on
+  10.11 in 41 s, then 45 on 11.8 in 7 s). Before ec-7, with both versions
+  and 100 seeds, the run took about 120 s, and before ec-3, with each
+  tier's files one after another, 483 s.
   `just workers=<n> full` sets the count of workers of the unit and build
   tiers; the MariaDB tier keeps its 2 files at one time by design (each
   file starts its own servers).
+- Deep check: `just deep`, the full check at the depth `deep`: the MariaDB
+  tier runs every file on 10.11 and on 11.8, and the seeded tests
+  (`packages/sqlite/tests/contract/store2.ts`,
+  `packages/mariadb/src/compare.test.ts`) run 100 seeds. About 135 s
+  (ec-7, two runs: 134.6 s and 132.7 s, at most 3.64 GB): the MariaDB
+  tier is the longest, 897 tests in 126 s. Run it each week, and before a
+  release; the lead schedules it. It is not the landing's check: a change
+  lands on `just full`. `just seeds=<n> full` (or `deep`) runs another
+  count of seeds; the depth is the variable `depth` of the `justfile`
+  (`EVERCHAT_DEPTH` for the tests), and the count `EVERCHAT_SEEDS`.
 - To stop a run of tests: a SIGINT to its process group (Ctrl+C), or a
   SIGTERM to `just`. A SIGINT to the pid of `just` alone does not stop it:
   `just` passes on SIGTERM only, by its design (the `justfile`'s head).
 - Full check of one file: `just alone`, with the file's path from the root
   as its one argument (`just alone packages/server/src/reads.test.ts`). It
   runs the tests of that file as `just full` runs them, with no check of
-  the types: a file of `packages/mariadb` on the two MariaDB servers, and
-  a file of `just test-build` from the source and then on the executable.
-  A file that failed in the full check runs alone by it.
+  the types: a file of `packages/mariadb` on the MariaDB servers of the
+  depth, and a file of `just test-build` from the source and then on the
+  executable. A file that failed in the full check runs alone by it, and
+  one that failed in the deep check by `just depth=deep alone <file>`.
 - MariaDB check: `just test-mariadb`, every test of `packages/mariadb` (the
   helper `packages/mariadb/tests/server.ts`, the driver's client, and the
-  schema's files of `schema/mariadb/`, made on each server) on two
-  private MariaDB servers, 10.11 and 11.8, each on a socket in the test's
-  temporary directory, with no TCP port. It needs `nix` (on x86_64-linux),
-  which fetches the two pinned servers from the binary cache; with no
-  `nix` it fails. `just full` ends with it.
+  schema's files of `schema/mariadb/`, made on each server) on private
+  MariaDB servers, each on a socket in the test's temporary directory,
+  with no TCP port: at the depth `full` on 10.11, and the files whose
+  cases differ by version (`mariadb_both` in the `justfile`) on 11.8 too;
+  at the depth `deep` every file on 10.11 and 11.8. It needs `nix` (on
+  x86_64-linux), which fetches the two pinned servers from the binary
+  cache; with no `nix` it fails. `just full` ends with it.
 - Scoped check: `just scoped <test files>`, for the files of one change,
   with their paths from the root (for example
   `just scoped packages/core/src/memory.test.ts` or

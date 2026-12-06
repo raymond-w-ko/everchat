@@ -20,8 +20,9 @@
 //   `TestClock`: a step sets the clock, runs its call on SQLite's store,
 //   then on MariaDB's.
 // - The sequence. `seeded(seed)` of the contract's model of the wake-ups
-//   (no `Math.random`), for the seeds of `SEEDS` (1 to 100), `STEPS` steps
-//   a seed. A step is one call of a member that writes (`GENERATORS`, one
+//   (no `Math.random`), for the seeds of `SEEDS` (1 to the count of
+//   `seedCount`: 20 at the depth `full`, 100 at `deep`), `STEPS` steps a
+//   seed. A step is one call of a member that writes (`GENERATORS`, one
 //   for each such member of `Store`; none is left out: `NOT_GENERATED` is
 //   empty), with its arguments from the generator and from the chat that
 //   the sequence made (a row's number that is there, one that is not, one
@@ -36,7 +37,11 @@
 //   `next`): a function's call to `pendCall`, an approval answered, started,
 //   ended and told of its end less often; a wake-up made, its fire waiting
 //   and fired; so that each list that the end reads has two rows and more
-//   (`LISTS`). The generator's times stay safe integers (`atMost`).
+//   (`LISTS`). The ways steer on purpose by the chat's state (two running
+//   turns of each agent, two answered yes, two stopped rows, a node and a
+//   key that are new), so that a seed of a focus reaches each of its
+//   lists most often, not by chance (the floor's rule, at `LISTED`). The
+//   generator's times stay safe integers (`atMost`).
 // - The tokens (`TEXTS` and the lists beside it). Texts that are empty,
 //   that end with a space, that differ only in a letter's case or in an
 //   accent (composed and not), with an emoji (4 bytes in UTF-8), a quote
@@ -86,7 +91,8 @@
 //   state (`STATES`), the seeds where it gave a row and left out one of the
 //   chat for that state (`untoldApprovals`: a told approval); each at
 //   least a share `LISTED` of the seeds. And the seeds whose
-//   end reads a keyed message, at least a share `REACHED`.
+//   end reads a keyed message, at least a share `REACHED`. Both floors are
+//   shares of the count, so they hold at 20 seeds as at 100.
 //
 // The generator stays in this file, with its seeds: a review runs it with
 // other seeds (`SEEDS`), more steps (`STEPS`) and wider tokens.
@@ -131,15 +137,17 @@ import { errnoOf } from "./session.ts"
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
 
-// The steps of a seed, and the seeds of one case. 50 steps: at 40, with
-// the members of the flat writes in the bag, some floors of the reach
-// (below) were not met.
-const STEPS = 50
+// The steps of a seed, and the seeds of one case. At 40 steps a seed of
+// the approvals could not reach its five approvals in their states (two
+// waiting or answered yes, two ends untold, one told) in about one seed in
+// three (ec-7.1); at 60 it does in about 9 of 10.
+const STEPS = 60
 const GROUP = 10
 
-// What the seeds reach: at least this share of them (20 of the 100
-// committed seeds) read a keyed message at the end, so that a change of the
-// generator that loses them fails (and `LISTED` for the lists).
+// What the seeds reach: at least this share of them read a keyed message at
+// the end, so that a change of the generator that loses them fails (and
+// `LISTED` for the lists). Measured on the seeds 1 to 1,200 (ec-7.1): each
+// window of 20 seeds in a row had 6 or more (the floor is 4).
 const REACHED = 0.2
 
 // The hang limit of a start or a stop of a server, and of a case: no
@@ -377,12 +385,14 @@ const newMessage = (c: Context_): NewMessage => {
     text: random.pick(TEXTS),
     more: random.pick([undefined, false, false, true]),
     line: random.pick([undefined, null, random.pick(TEXTS)]),
-    turn: maybe(random, 0.3, () => anId(random, turnIds(c), callIds(c))),
-    call: maybe(random, 0.2, () => anId(random, callIds(c), turnIds(c))),
-    images: maybe(random, c.focus === "messages" ? 0.6 : 0.2, () => {
+    // In a seed of the messages, a turn and a call less often, so that the
+    // message is kept (its images: `imagesOf`).
+    turn: maybe(random, c.focus === "messages" ? 0.1 : 0.3, () => anId(random, turnIds(c), callIds(c))),
+    call: maybe(random, c.focus === "messages" ? 0.05 : 0.2, () => anId(random, callIds(c), turnIds(c))),
+    images: maybe(random, c.focus === "messages" ? 0.7 : 0.2, () => {
       const have = c.seen.images.map((image) => image.id)
       // Two images that are there, most often when there are two.
-      if (have.length >= 2 && chance(random, 0.6)) {
+      if (have.length >= 2 && chance(random, c.focus === "messages" ? 0.8 : 0.6)) {
         const first = random.pick(have)
         return [first, random.pick(have.filter((id) => id !== first))]
       }
@@ -391,7 +401,15 @@ const newMessage = (c: Context_): NewMessage => {
   }
 }
 
-const aKey = (c: Context_) => (c.keys.length > 0 && chance(c.random, 0.3) ? c.random.pick(c.keys) : c.random.pick(KEYS))
+// A key that the seed gave, or a token; in a seed of the messages, most
+// often a new key of the form, so that the keyed messages are kept
+// (`keyed`, `eventsAfter`).
+const aKey = (c: Context_) =>
+  c.keys.length > 0 && chance(c.random, 0.3)
+    ? c.random.pick(c.keys)
+    : c.focus === "messages" && chance(c.random, 0.8)
+    ? `m${c.keys.length}`
+    : c.random.pick(KEYS)
 
 // A node's (l, i): one that is there, or another; for `putNodes`, its `l`
 // below 2^31 (`NAMED`).
@@ -399,6 +417,9 @@ const aPart = (c: Context_, below = false): readonly [number, number] =>
   c.seen.nodes.length > 0 && chance(c.random, 0.6)
     ? c.random.pick(c.seen.nodes)
     : [c.random.pick(below ? [0, 1, 2, BITS_32 - 1] : [0, 1, 2, MAX]), c.random.pick([0, 1, 3, MAX])]
+
+// The agents whose running turns the end reads (`runningTurns`).
+const AGENTS: ReadonlyArray<number | null> = [null, 1, MAX]
 
 const aCeiling = (random: Random) =>
   random.pick<{ steps?: number | null; tokens?: number | null }>([
@@ -448,15 +469,27 @@ const GENERATORS: Record<Member, Generator> = {
     const messages = Array.from({ length: c.random.pick([0, 1, 1, 1, 2, 3]) }, () => newMessage(c))
     return chance(c.random, 0.5) ? [messages, c.random.pick([undefined, null, aKey(c)])] : [messages]
   },
-  putNodes: (c) => [
-    Array.from({ length: between(c.random, 0, 3) }, () => {
-      // In a seed of the tree, most often a new node of the three lowest
-      // levels, so that each level holds two nodes and more (`nodesIn`).
-      const tree = c.focus === "tree"
-      const [l, i] = chance(c.random, tree ? 0.2 : 0.5) ? aPart(c, true) : [c.random.pick([0, 0, 1, 2]), between(c.random, 0, tree ? 2 : 3)]
-      return { l, i, text: c.random.pick(TEXTS) }
-    })
-  ],
+  putNodes: (c) => {
+    // In a seed of the tree, most often new nodes of the three lowest
+    // levels, each at the first index that its level has free (none that
+    // is there, which fails the write), so that each level holds two nodes
+    // and more (`nodesIn`), level 0 its nodes 1 and 2 too.
+    const tree = c.focus === "tree"
+    const taken = new Set(c.seen.nodes.map(([l, i]) => `${l} ${i}`))
+    const fresh = (l: number) => {
+      let i = 0
+      while (taken.has(`${l} ${i}`)) i++
+      taken.add(`${l} ${i}`)
+      return [l, i] as const
+    }
+    const newOnly = tree && chance(c.random, 0.85)
+    return [
+      Array.from({ length: newOnly ? between(c.random, 1, 3) : between(c.random, 0, 3) }, () => {
+        const [l, i] = newOnly ? fresh(c.random.pick([0, 0, 1, 2])) : chance(c.random, tree ? 0.2 : 0.5) ? aPart(c, true) : [c.random.pick([0, 0, 1, 2]), between(c.random, 0, tree ? 2 : 3)]
+        return { l, i, text: c.random.pick(TEXTS) }
+      })
+    ]
+  },
   putView: (c) => [{
     name: c.random.pick(["chat", "seen"] as const),
     parts: Array.from({ length: between(c.random, 0, 3) }, () => aPart(c)),
@@ -481,31 +514,57 @@ const GENERATORS: Record<Member, Generator> = {
     const count = () => c.random.pick(small ? [0, 1, 2, 1000] : NUMBERS)
     return [{
     served: c.random.pick(["turn", "compaction", "goal"] as const),
-    // Most often a turn that is there, as the turn loop gives it.
-    turn: c.seen.turns.length > 0 && chance(c.random, 0.6) ? c.random.pick(c.seen.turns).id : c.random.pick([undefined, null, anId(c.random, turnIds(c), callIds(c))]),
-    node: c.seen.nodes.length > 0 && chance(c.random, 0.3) ? c.random.pick(c.seen.nodes) : c.random.pick([undefined, null, aPart(c)]),
+    // Most often a turn that is there, as the turn loop gives it: in a seed
+    // of the turns, its first turn half the time (two rows of usage of one
+    // turn: `usage({ turn })`). In a seed of the tree, most often none (a
+    // compaction's), so that the row is kept where the seed has no turn.
+    turn: c.focus === "tree" && chance(c.random, 0.7)
+      ? c.random.pick([undefined, null])
+      : c.seen.turns.length > 0 && chance(c.random, c.focus === "turns" ? 0.8 : 0.6)
+      ? (c.focus === "turns" && chance(c.random, 0.7) ? Math.min(...turnIds(c)) : c.random.pick(c.seen.turns).id)
+      : c.random.pick([undefined, null, anId(c.random, turnIds(c), callIds(c))]),
+    // In a seed of the tree, most often a node that is there, its first one
+    // most often: two rows of usage of one node (`usage({ node })`).
+    // In a seed of the turns, most often none, so that the row is kept.
+    node: c.seen.nodes.length > 0 && chance(c.random, c.focus === "tree" ? 0.8 : 0.3)
+      ? (c.focus === "tree" && chance(c.random, 0.6) ? c.seen.nodes[0]! : c.random.pick(c.seen.nodes))
+      : c.focus === "turns" && chance(c.random, 0.8)
+      ? c.random.pick([undefined, null])
+      : c.random.pick([undefined, null, aPart(c)]),
     pick: c.random.pick(PICKS),
     request: c.random.pick([undefined, null, ...upTo(255)]),
     input: count(),
     cacheRead: count(),
     cacheWrite: count(),
     output: count(),
-    searches: c.random.pick([undefined, ...NUMBERS]),
-    micros: c.random.pick([undefined, null, ...NUMBERS]),
-    expected: c.random.pick([undefined, null, ...NUMBERS])
+    searches: c.random.pick([undefined, ...(small ? [0, 1] : NUMBERS)]),
+    micros: c.random.pick([undefined, null, ...(small ? [0, 1, 1000] : NUMBERS)]),
+    expected: c.random.pick([undefined, null, ...(small ? [0, 1, 1000] : NUMBERS)])
   }]
   },
-  startTurn: (c) => [{
-    // Half the time the agent of a turn that runs: two running turns of one
-    // agent (`runningTurns`).
-    agent: c.seen.turns.some((turn) => turn.status === "running") && chance(c.random, c.focus === "turns" ? 0.6 : 0.5)
-      ? c.random.pick(c.seen.turns.filter((turn) => turn.status === "running")).agent
-      : c.random.pick(c.focus === "turns" ? [null, 1, MAX, MAX] : [undefined, null, 1, 2, MAX]),
-    pick: c.random.pick(PICKS),
-    head: c.seen.heads.length > 0 && chance(c.random, 0.3) ? c.random.pick(c.seen.heads).body : c.random.pick(["{}", ...TEXTS]),
-    firstMsg: c.random.pick([0, c.seen.count, MAX, -1]),
-    ...aCeiling(c.random)
-  }],
+  startTurn: (c) => {
+    const running = c.seen.turns.filter((turn) => turn.status === "running")
+    // In a seed of the turns, most often the agent of `AGENTS` with the
+    // fewest running turns, and a ceiling that the store takes: two
+    // running turns of each (`runningTurns`). Else half the time the agent
+    // of a turn that runs.
+    const fewest = () => {
+      const counts = AGENTS.map((agent) => running.filter((turn) => turn.agent === agent).length)
+      return c.random.pick(AGENTS.filter((_, k) => counts[k] === Math.min(...counts)))
+    }
+    const steered = c.focus === "turns" && chance(c.random, 0.85)
+    return [{
+      agent: steered
+        ? fewest()
+        : running.length > 0 && chance(c.random, 0.5)
+        ? c.random.pick(running).agent
+        : c.random.pick(c.focus === "turns" ? [null, 1, MAX, MAX] : [undefined, null, 1, 2, MAX]),
+      pick: c.random.pick(PICKS),
+      head: c.seen.heads.length > 0 && chance(c.random, 0.3) ? c.random.pick(c.seen.heads).body : c.random.pick(["{}", ...TEXTS]),
+      firstMsg: c.random.pick([0, c.seen.count, MAX, -1]),
+      ...(steered ? c.random.pick([{}, { steps: 20, tokens: 100_000 }]) : aCeiling(c.random))
+    }]
+  },
   endTurn: (c) => {
     const running = c.seen.turns.filter((turn) => turn.status === "running").map((turn) => turn.id)
     return [anId(c.random, running.length > 0 && chance(c.random, 0.8) ? running : turnIds(c), callIds(c)), c.random.pick(["done", "stopped", "failed"] as const), ...(chance(c.random, 0.7) ? [c.random.pick([null, ...TEXTS])] : [])]
@@ -557,7 +616,9 @@ const GENERATORS: Record<Member, Generator> = {
     return [anId(c.random, functions.length > 0 && chance(c.random, 0.9) ? functions : callIds(c), turnIds(c)), c.random.pick(["approval {n}", "", `${emoji} {n} {n}`, "a\u0000{n}"])]
   },
   answerApproval: (c) => [prefer(c.random, inState(c, "pending"), approvalIds(c), callIds(c)), {
-    yes: c.random.pick([true, false]),
+    // In a seed of the approvals, most often a yes, which stays (no
+    // expiry): two rows of `approvals(pending, yes)`.
+    yes: chance(c.random, c.focus === "approvals" ? 0.7 : 0.5),
     // Half the time a well-formed name, so that the answer is kept.
     who: chance(c.random, 0.5) ? "a" : c.random.pick(WHO),
     ...(chance(c.random, 0.8) ? { text: c.random.pick(ANSWERS) } : {})
@@ -577,20 +638,21 @@ const GENERATORS: Record<Member, Generator> = {
     const formed = chance(random, c.focus === "approvals" ? 0.8 : c.focus === "wakes" ? 0.7 : 0.5)
     const first = random.pick(formed ? [c.now - 2 * H, c.now - H, c.now, c.now + H] : [c.now - 2 * H, c.now - H, c.now, c.now + H, c.now + 3 * H, MAX])
     const right = formed || chance(random, 0.9)
-    // A formed row names only a turn and a call that are there.
-    const by = formed && c.seen.calls.length === 0
-      ? (c.seen.turns.length === 0 ? "none" : random.pick(["none", "one"] as const))
-      : random.pick(formed ? ["none", "both", "both", "both", "one"] as const : ["none", "none", "both", "one"] as const)
+    // A formed row names a turn and a call that are there, or neither (the
+    // table's check: both or none), and its `at` is its first slot.
+    const by = formed
+      ? (c.seen.calls.length === 0 ? "none" : random.pick(["none", "both", "both", "both"] as const))
+      : random.pick(["none", "none", "both", "one"] as const)
     // A function's call most often, the newest one half the time (so that
     // one program makes two rows): a row that `wakesOf` gives.
     const functions = c.seen.calls.filter((call) => call.parent !== null)
     const call = functions.length > 0 && chance(random, 0.7)
-      ? (chance(random, 0.5) ? functions.at(-1)! : random.pick(functions))
+      ? (chance(random, c.focus === "wakes" ? 0.8 : 0.5) ? functions.at(-1)! : random.pick(functions))
       : c.seen.calls.length > 0 ? random.pick(c.seen.calls) : undefined
     return [{
       text: formed ? random.pick(["a", "A", "a ", "é", emoji]) : random.pick(WAKE_TEXTS),
       ...(routine === right ? { cron: formed ? random.pick(["0 * * * *", "0 9 * * 1-5"]) : random.pick(["0 * * * *", "0 9 * * 1-5", ...upTo(256)]) } : {}),
-      ...(routine !== right || !right ? { at: random.pick([first, atMost(first + 1)]) } : {}),
+      ...(routine !== right || !right ? { at: formed ? first : random.pick([first, atMost(first + 1)]) } : {}),
       zone: formed ? random.pick(["Europe/Berlin", "UTC"]) : random.pick(["Europe/Berlin", "UTC", "europe/berlin", ...upTo(128)]),
       first,
       ...(by === "both" ? { turn: call?.turn ?? anId(random, turnIds(c)), call: call?.id ?? anId(random, callIds(c)) } : {}),
@@ -605,7 +667,7 @@ const GENERATORS: Record<Member, Generator> = {
     // In a seed of the wake-ups, most often the firer's own write: the slot
     // now, none missed, and the next slot: none, in an hour, or due at once
     // (a slot that the clock passed, as after a sleep: `dueWakes`).
-    if (c.focus === "wakes" && chance(c.random, 0.5)) return [id, { pending: c.now, missed: 0, due: c.random.pick([null, atMost(c.now + H), c.now]) }]
+    if (c.focus === "wakes" && chance(c.random, 0.7)) return [id, { pending: c.now, missed: 0, due: c.random.pick([null, atMost(c.now + H), c.now]) }]
     return [id, {
       pending: c.random.pick([...slots(row, c.now), MAX]),
       missed: c.random.pick([0, 1, 999, 1000, 1001, MAX]),
@@ -619,7 +681,7 @@ const GENERATORS: Record<Member, Generator> = {
     const id = row?.id ?? anId(c.random, wakeIds(c))
     const pending = row?.pending ?? c.now
     // In a seed of the wake-ups, most often the fire that the row waits for.
-    const exact = c.focus === "wakes" && chance(c.random, 0.7)
+    const exact = c.focus === "wakes" && chance(c.random, 0.85)
     return [id, prefer(c.random, turnIds(c), turnIds(c), callIds(c)), {
       pending: exact ? pending : c.random.pick([pending, pending, pending - 1, atMost(pending + 1)]),
       missed: exact ? row?.missed ?? 0 : c.random.pick([row?.missed ?? 0, 0, 1, 1000])
@@ -656,15 +718,17 @@ const GENERATORS: Record<Member, Generator> = {
     const ended = c.seen.turns.filter((turn) => turn.status !== "running").map((turn) => turn.id)
     return [{ type, turn: anId(random, type === "end" && ended.length > 0 && chance(random, 0.8) ? ended : turnIds(c), callIds(c)) }]
   },
+  // In a seed of the messages, one row and more (`diagnostics(1, 2)`).
   addDiagnostics: (c) => [
-    Array.from({ length: between(c.random, 0, 3) }, () => ({
+    Array.from({ length: between(c.random, c.focus === "messages" ? 1 : 0, 3) }, () => ({
       level: c.random.pick(["debug", "info", "warn", "error"] as const),
       source: c.random.pick(["turn", ...upTo(64)]),
       text: c.random.pick(TEXTS),
       created: c.random.pick([c.now, c.now - H, c.now - 2 * H, c.now + 0.5, MAX, 0])
     }))
   ],
-  dropDiagnostics: (c) => [c.random.pick([c.now, c.now - H, c.now - H + 1, 0, MAX])]
+  // In a seed of the messages, most often a time before its rows'.
+  dropDiagnostics: (c) => [c.focus === "messages" && chance(c.random, 0.7) ? 0 : c.random.pick([c.now, c.now - H, c.now - H + 1, 0, MAX])]
 }
 
 // `say`'s arguments: the pages of one message of the person, the last one
@@ -805,42 +869,61 @@ const WAYS = (c: Context_): ReadonlyArray<readonly [Name, number, number]> => {
         // An end told at a message (the tell's reference needs one), while
         // another stays untold: the chat keeps both (`untoldApprovals`).
         ["append", untold(c).length > 0 && c.seen.count === 0 ? 1 : 0, 0.5],
-        ["tellApproval", c.seen.count > 0 && untold(c).length >= 2 ? untold(c).length : 0, 0.25],
-        ["pendCall", c.seen.calls.filter((call) => call.parent !== null && call.status === "running").length, 0.5],
+        // The first tell at two untold ends, the others at three: one told
+        // and two untold stay.
+        ["tellApproval", c.seen.count > 0 && untold(c).length >= (c.seen.approvals.some((approval) => approval.msg !== null) ? 3 : 2) ? untold(c).length : 0, 0.3],
+        // Two answered yes first, which no expiry takes
+        // (`approvals(pending, yes)`).
+        ["answerApproval", inState(c, "yes").length < 2 ? inState(c, "pending").length : 0, 0.5],
+        ["pendCall", c.seen.calls.filter((call) => call.parent !== null && call.status === "running").length, 0.7],
         ["startCall", programsRunning, 0.4],
         ["startTurn", turnsRunning === 0 ? 1 : 0, 0.3],
         ["startCall", turnsRunning > 0 && programsRunning === 0 ? 1 : 0, 0.4],
-        ["expireApprovals", c.seen.approvals.filter((approval) => approval.status === "pending" && c.now - approval.created > WAIT).length, 0.3],
-        ["answerApproval", inState(c, "pending").length, 0.2],
-        ["startApproval", inState(c, "yes").length, 0.2],
+        // An expiry while two others wait or are answered yes, which stay.
+        ["expireApprovals", inState(c, "pending").length + inState(c, "yes").length >= 3 ? c.seen.approvals.filter((approval) => approval.status === "pending" && c.now - approval.created > WAIT).length : 0, 0.3],
+        ["answerApproval", inState(c, "pending").length, 0.3],
+        // Two answered yes stay so (`approvals(pending, yes)`).
+        ["startApproval", inState(c, "yes").length >= 3 ? inState(c, "yes").length : 0, 0.2],
         ["endApproval", inState(c, "running").length, 0.3],
         // A wake-up that a function's call makes or stops (`wakesOf`).
-        ["makeWake", c.seen.calls.some((call) => call.parent !== null) ? 1 : 0, 0.3],
+        ["makeWake", c.seen.calls.some((call) => call.parent !== null) ? 1 : 0, 0.15],
         ["stopWake", c.seen.calls.some((call) => call.parent !== null) ? active.length : 0, 0.08]
       ]
     case "wakes":
       return [
         ["startTurn", c.seen.turns.length === 0 ? 1 : 0, 0.3],
-        ["startCall", turnsRunning > 0 && c.seen.calls.filter((call) => call.parent !== null).length < 3 ? 1 : 0, 0.3],
-        ["makeWake", active.length < 3 ? 1 : 0, 0.35],
-        ["pendWake", active.filter((wake) => wake.pending === null && wake.settled).length, 0.3],
+        // A program's function calls first, which make rows (`wakesOf`).
+        ["startCall", turnsRunning > 0 && c.seen.calls.filter((call) => call.parent !== null).length < 3 ? 1 : 0, c.seen.calls.length < 2 ? 0.6 : 0.3],
+        // Rows enough for two of each state on purpose: active, stopped,
+        // fired and not settled (`unsettledWakes`), and due, which a row
+        // is not while its fire waits or is not settled (`dueWakes`); so
+        // fires less often once two rows are not settled, and stops less
+        // often once two rows stopped.
+        ["makeWake", active.length < 5 ? 1 : 0, 0.45],
+        ["pendWake", active.filter((wake) => wake.pending === null && wake.settled).length, active.filter((wake) => !wake.settled).length < 2 ? 0.3 : 0.05],
         ["fireWake", active.filter((wake) => wake.pending !== null && wake.settled).length, 0.45],
-        ["stopWake", active.length, 0.1]
+        ["stopWake", active.length >= 2 ? active.length : 0, c.seen.wakes.length - active.length < 2 ? 0.15 : 0.03]
       ]
     case "tree":
-      return [["putNodes", 1, 0.35], ["addUsage", c.seen.nodes.length, 0.25]]
+      return [["putNodes", 1, 0.35], ["addUsage", c.seen.nodes.length, 0.3]]
     case "turns":
       return [
-        ["startTurn", 1, 0.25],
+        // Two running turns of each of `AGENTS`, and then fewer new turns.
+        ["startTurn", 1, turnsRunning < 2 * AGENTS.length ? 0.25 : 0.08],
         ["addTurnItem", turnsRunning, 0.25],
-        ["addUsage", c.seen.turns.length, 0.2],
+        ["addUsage", c.seen.turns.length, 0.25],
         // The fires of wake-ups, each of a turn that is there.
         ["makeWake", 1, 0.06],
         ["pendWake", active.filter((wake) => wake.pending === null && wake.settled).length, 0.1],
         ["fireWake", active.filter((wake) => wake.pending !== null && wake.settled).length, 0.2]
       ]
     case "messages":
-      return [["putImage", 1, 0.2], ["append", c.seen.images.length >= 2 ? 1 : 0, 0.25], ["say", 1, 0.15], ["addDiagnostics", 1, 0.1]]
+      return [
+        ["putImage", c.seen.images.length < 3 ? 1 : 0, 0.3],
+        ["append", c.seen.images.length >= 2 ? 1 : 0, 0.25],
+        ["say", 1, 0.2],
+        ["addDiagnostics", 1, 0.15]
+      ]
   }
 }
 
@@ -1053,11 +1136,24 @@ const STATES: ReadonlyArray<{ readonly read: string; readonly whole: string; rea
 ]
 
 // The reads of the end whose answer is a list, by their family: each gives
-// two rows or more at the end of at least a share `LISTED` of the seeds (10
-// of the 100 committed), on SQLite's store, so that a change of the order
-// or of the rows on MariaDB is compared; and each of `STATES` gives a row
-// and leaves out a row of the chat in as many.
-const LISTED = 0.1
+// two rows or more at the end of at least a share `LISTED` of the seeds, on
+// SQLite's store, so that a change of the order or of the rows on MariaDB
+// is compared; and each of `STATES` gives a row and leaves out a row of the
+// chat in as many.
+//
+// The floor's rule (ec-7.1): the floor is a share of the count of seeds,
+// one in 20 (1 of 20 seeds, 5 of 100), and the generator reaches each list
+// in most seeds of its focus on purpose (`WAYS`), not by chance. A seed's
+// focus is its number modulo 5, so any 20 seeds in a row hold 4 of each
+// focus; a list that 9 seeds of 10 of its focus reach misses all 4 about
+// once in 10,000 runs. Measured on SQLite's store, the seeds 1 to 1,200:
+// each list and state reached in 83 % or more of the seeds of its focus;
+// in each of the 1,181 windows of 20 seeds in a row, each at least once;
+// in each window of 100, each at least 17 times. Before the rule (a floor
+// of 1 in 10 and a generator that reached some lists by chance in about 2
+// seeds of 5 of the focus), some lists met the floor at the seeds 1 to 100
+// by one seed, and missed it at other ranges.
+const LISTED = 0.05
 const LISTS: ReadonlyArray<string> = [
   "approvals()",
   "approvals(each)",

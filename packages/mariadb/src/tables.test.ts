@@ -5,9 +5,9 @@
 // references and checks in the schema's form; its columns are the page's
 // (`docs/schema.html`, the column tables), with the page's MariaDB types;
 // its columns with `not null` and their defaults, its keys and indexes, its
-// references and its checks' expressions are SQLite's
-// (`@everchat/sqlite/schema`, made in memory), but for the differences named
-// below. On each server that `EVERCHAT_MARIADB` names (`just test-mariadb`):
+// references are SQLite's (`@everchat/sqlite/schema`, made in memory), and
+// its checks SQLite's as pinned in pairs (`CHECK_TEXTS`), but for the
+// differences named below. On each server that `EVERCHAT_MARIADB` names (`just test-mariadb`):
 // the schema made from the files (`../tests/schema.ts`) has exactly the 19
 // tables, each shown as its file; the seed gives `KINDS` and can run again;
 // the references cascade; a short id is padded (what the store's edge must
@@ -92,24 +92,19 @@ const UNIQUE_NAMES: Readonly<Record<string, string>> = {
 const isReferenceIndex = (table: Table, key: Parsed["keys"][number]) =>
   !key.unique && parsed[table].references.some((ref) => ref.name === key.name && ref.columns.join() === key.columns.join())
 
-// SQLite's checks that have no check in a file, in the normal form of
-// `normal` below: the checks of an id's 16 bytes (see `CHECKS`).
-const NO_FILE_CHECK = ["everchat_tenant: (length(id) = 16)", "everchat_chat: (length(uuid) = 16)"]
+// SQLite's checks that have no check in a file, as SQLite's text writes
+// them: the checks of an id's 16 bytes (see `CHECKS`).
+const NO_FILE_CHECK = ["everchat_tenant: length(id) = 16", "everchat_chat: length(uuid) = 16"]
 
 // Each generated column, by its table and name: SQLite's text of it from
 // `as` on, and the file's from `GENERATED ALWAYS AS` on, each pinned whole,
-// so that a change of either fails. The normal form does not compare them:
-// it reads no `case`, SQLite's form (the page's section 8), and the server
-// shows the file's `case` as `if()`. The two are one meaning: 1 while
-// `ended` is null, else null.
+// so that a change of either fails, as the checks are (`CHECK_TEXTS`):
+// SQLite's form is a `case` (the page's section 8), and the server shows
+// the file's `case` as `if()`. The two are one meaning: 1 while `ended` is
+// null, else null.
 const GENERATED: Readonly<Record<string, { readonly sqlite: string; readonly file: string }>> = {
   "everchat_launch.live": { sqlite: "(case when ended is null then 1 end) virtual", file: "(if(`ended` is null,1,NULL)) VIRTUAL" }
 }
-
-// A file's check that the normal form cannot compare, by its name, each with
-// its reason. None today; if more than 8 of the 38 needed it, the rule of the
-// pages would be made narrower instead.
-const CHECKS_NOT_COMPARED: Readonly<Record<string, string>> = {}
 
 // One table's file, read line by line in the server's form. A line of
 // another form is in `unknown`.
@@ -277,109 +272,6 @@ test("each table's columns are the page's, in order, each with the page's MariaD
   expect(Object.keys(page).sort()).toEqual([...TABLES].sort())
 })
 
-// A check's expression in a normal form, the same for a file's text and for
-// SQLite's: the text is read as a tree, by its own dialect's precedence of
-// the operators, and written again with each operation in one pair of
-// parentheses. So the letters' case, the spaces, the backticks and the
-// parentheses that the server takes out (or that SQLite's text has more) do
-// not count; the operators, their operands and their order do. Words are
-// lowercase; one space around an operator and a word, none after a comma or
-// a parenthesis; `!=` and `==` are `<>` and `=` (the server writes `<>`). No
-// two names of a function are the same today (none of the files has a
-// function). A text that it cannot read throws, naming the text.
-//
-// The normal form holds the tree of a text, not the server's rewrites of
-// it. The server shows `not a = b` as `` `a` <> `b` ``: such a check fails
-// the checks' case with one meaning, and is then written in SQLite's schema
-// in the form that the server shows, or named in `CHECKS_NOT_COMPARED` with
-// its reason. The cases "the normal form keeps a text's meaning" compare its
-// reading with each engine's own, on texts made at random and on fixed ones.
-type Dialect = "mariadb" | "sqlite"
-const WORDS = new Set(["and", "or", "not", "is", "in", "null"])
-// The operators of a comparison, by level of precedence, the loosest first.
-// MariaDB: the comparisons and `is`, then `in`. Its rule: the right side of
-// a comparison is a predicate, which may be an `in`; the left side of an
-// `in` holds no comparison and no `is` but in parentheses (`a = b in (0,1)`
-// is `a = (b in (0,1))`, and `a is null in (0,1)` is refused). SQLite:
-// `=`, `<>`, `is` and `in` at one level, and `<`, `<=`, `>`, `>=` tighter
-// (`a = b in (0,1)` is `(a = b) in (0,1)`).
-const LEVELS: Readonly<Record<Dialect, ReadonlyArray<ReadonlyArray<string>>>> = {
-  mariadb: [["=", "==", "<>", "!=", "is", "<", "<=", ">", ">="], ["in"]],
-  sqlite: [["=", "==", "<>", "!=", "is", "in"], ["<", "<=", ">", ">="]]
-}
-const normal = (text: string, dialect: Dialect): string => {
-  // Each token: a word (of WORDS), a name, a number, a quoted text or a sign.
-  const tokens: Array<{ readonly kind: "word" | "name" | "value" | "sign"; readonly text: string }> = []
-  const lexer = /\s+|('(?:[^']|'')*')|`(\w+)`|([A-Za-z_]\w*)|(\d+)|(<>|!=|>=|<=|==|[=<>(),-])/y
-  while (lexer.lastIndex < text.length) {
-    const at = lexer.lastIndex
-    const m = lexer.exec(text)
-    if (m === null) throw new Error(`The normal form cannot read ${JSON.stringify(text)} at ${at}`)
-    if (m[1] !== undefined || m[4] !== undefined) tokens.push({ kind: "value", text: m[1] ?? m[4]! })
-    else if (m[2] !== undefined) tokens.push({ kind: "name", text: m[2].toLowerCase() })
-    else if (m[3] !== undefined) tokens.push({ kind: WORDS.has(m[3].toLowerCase()) ? "word" : "name", text: m[3].toLowerCase() })
-    else if (m[5] !== undefined) tokens.push({ kind: "sign", text: m[5] })
-  }
-  let i = 0
-  const fail = (): never => {
-    throw new Error(`The normal form cannot read ${JSON.stringify(text)} at its token ${i} (${tokens[i]?.text ?? "the end"})`)
-  }
-  const is = (kind: string, one: string) => tokens[i]?.kind === kind && tokens[i]?.text === one
-  const take = (kind: string, one: string) => (is(kind, one) ? void i++ : fail())
-  const or = (): string => {
-    let left = and()
-    while (is("word", "or")) (i++, left = `(${left} or ${and()})`)
-    return left
-  }
-  const and = (): string => {
-    let left = not()
-    while (is("word", "and")) (i++, left = `(${left} and ${not()})`)
-    return left
-  }
-  const not = (): string => (is("word", "not") ? (i++, `(not ${not()})`) : compare(0))
-  const list = (): string => {
-    take("sign", "(")
-    const items = [or()]
-    while (is("sign", ",")) (i++, items.push(or()))
-    take("sign", ")")
-    return `(${items.join(",")})`
-  }
-  const compare = (level: number): string => {
-    const signs = LEVELS[dialect][level]
-    if (signs === undefined) return operand()
-    let left = compare(level + 1)
-    for (;;) {
-      const one = tokens[i]
-      if (one === undefined || !signs.includes(one.text) || one.kind === "name" || one.kind === "value") return left
-      i++
-      if (one.text === "is") {
-        const negated = is("word", "not") ? (i++, true) : false
-        take("word", "null")
-        left = `(${left} is ${negated ? "not " : ""}null)`
-      } else if (one.text === "in") left = `(${left} in ${list()})`
-      else left = `(${left} ${one.text === "==" ? "=" : one.text === "!=" ? "<>" : one.text} ${compare(level + 1)})`
-    }
-  }
-  const operand = (): string => {
-    const one = tokens[i]
-    if (one === undefined) return fail()
-    if (one.kind === "sign" && one.text === "(") {
-      i++
-      const inner = or()
-      take("sign", ")")
-      return inner
-    }
-    if (one.kind === "sign" && one.text === "-" && /^\d+$/.test(tokens[i + 1]?.text ?? "")) return (i += 2, `-${tokens[i - 1]!.text}`)
-    if (one.kind === "value") return (i++, one.text)
-    if (one.kind === "word" && one.text === "null") return (i++, "null")
-    if (one.kind === "name") return (i++, is("sign", "(") ? `${one.text}${list()}` : one.text)
-    return fail()
-  }
-  const out = or()
-  if (i !== tokens.length) fail()
-  return out
-}
-
 // Each `check (...)` of an SQLite `create table` text, in its order: the
 // text in its parentheses. A quote opens or closes a quoted text (its `''`
 // closes and opens one), in which no word and no parenthesis counts. The
@@ -503,7 +395,7 @@ const sqlite = () => {
       defaults: columns.map((column) => `${table}.${column.name}: ${column.dflt_value ?? "none"}`),
       keys,
       unnamed,
-      checks: checksOf(text).map((check) => normal(check, "sqlite")),
+      checks: checksOf(text),
       // pragma table_xinfo: `hidden` 2 is a virtual generated column, 3 a
       // stored one.
       generated: Object.fromEntries(columns.filter((column) => column.hidden === 2 || column.hidden === 3).map((column) => [`${table}.${column.name}`, generatedOf(text, column.name)]))
@@ -587,301 +479,76 @@ test("each table's unique keys and plain indexes are SQLite's, by name and colum
   expect(TABLES.flatMap((table) => lite[table]!.unnamed).sort()).toEqual(Object.keys(UNIQUE_NAMES).sort())
 })
 
-test("each table's checks are SQLite's, in its order (section 8's, which the names <table>_ck<n> follow), each in the normal form, but for the differences named", () => {
+// Each check of a file, by its name, pinned beside SQLite's check of the
+// same place (the n-th of the table's checks, but for `NO_FILE_CHECK`): the
+// text in SQLite's `check (...)`, and the text that the server shows, each
+// whole. The two are one meaning, read by eye when a pair is written; a
+// change of either side fails the case "each table's checks", which shows
+// the two texts. (Until ec-7.1 a normal form of the two dialects, a reader of
+// each one's precedence with tests on random texts against both engines,
+// compared them; the pins replace it: 38 short texts, each reviewed with
+// its change, need no parser, and the contract's cases prove what each
+// check refuses on both stores.)
+const CHECK_TEXTS: Readonly<Record<string, readonly [sqlite: string, file: string]>> = {
+  everchat_chat_ck1: ["wakeups in (0, 1)", "`wakeups` in (0,1)"],
+  everchat_turn_ck1: ["status in ('running', 'done', 'stopped', 'failed')", "`status` in ('running','done','stopped','failed')"],
+  everchat_turn_ck2: ["steps > 0", "`steps` > 0"],
+  everchat_turn_ck3: ["tokens > 0", "`tokens` > 0"],
+  everchat_turn_ck4: ["(status = 'running') = (ended is null)", "`status` = 'running' = (`ended` is null)"],
+  everchat_turn_ck5: ["(steps is null) = (tokens is null)", "`steps` is null = (`tokens` is null)"],
+  everchat_turn_item_ck1: ["kind in ('user', 'turn', 'back')", "`kind` in ('user','turn','back')"],
+  everchat_call_ck1: ["status in ('running', 'done', 'failed', 'denied', 'cut', 'pending')", "`status` in ('running','done','failed','denied','cut','pending')"],
+  everchat_call_ck2: ["(parent is null) = (vendor_id is not null)", "`parent` is null = (`vendor_id` is not null)"],
+  everchat_call_ck3: ["(status = 'running') = (ended is null)", "`status` = 'running' = (`ended` is null)"],
+  everchat_msg_ck1: ["more in (0, 1)", "`more` in (0,1)"],
+  everchat_image_ck1: ["source in ('person', 'tool')", "`source` in ('person','tool')"],
+  everchat_node_ck1: ["l >= 0", "`l` >= 0"],
+  everchat_node_ck2: ["i >= 0", "`i` >= 0"],
+  everchat_view_ck1: ["name in ('chat', 'seen')", "`name` in ('chat','seen')"],
+  everchat_view_ck2: ["batch in (0, 1)", "`batch` in (0,1)"],
+  everchat_usage_ck1: ["served in ('turn', 'compaction', 'goal')", "`served` in ('turn','compaction','goal')"],
+  everchat_log_ck1: ["level in ('debug', 'info', 'warn', 'error')", "`level` in ('debug','info','warn','error')"],
+  everchat_event_ck1: ["type in ('accepted', 'start', 'call', 'message', 'end')", "`type` in ('accepted','start','call','message','end')"],
+  everchat_event_ck2: ["(msg is null) = (msg_last is null)", "`msg` is null = (`msg_last` is null)"],
+  everchat_event_ck3: ["msg_last >= msg", "`msg_last` >= `msg`"],
+  everchat_approval_ck1: ["status in ('pending', 'yes', 'no', 'expired', 'running', 'done', 'failed', 'cut')", "`status` in ('pending','yes','no','expired','running','done','failed','cut')"],
+  everchat_approval_ck2: ["(status = 'pending') = (answered is null)", "`status` = 'pending' = (`answered` is null)"],
+  everchat_approval_ck3: ["(status in ('done', 'failed', 'cut')) = (ended is not null)", "`status` in ('done','failed','cut') = (`ended` is not null)"],
+  everchat_approval_ck4: ["status <> 'expired' or who is null", "`status` <> 'expired' or `who` is null"],
+  everchat_wake_ck1: ["missed >= 0", "`missed` >= 0"],
+  everchat_wake_ck2: ["fired >= 0", "`fired` >= 0"],
+  everchat_wake_ck3: ["settled in (0, 1)", "`settled` in (0,1)"],
+  everchat_wake_ck4: ["failed >= 0", "`failed` >= 0"],
+  everchat_wake_ck5: ["why in ('fired', 'unwake', 'person', 'failed')", "`why` in ('fired','unwake','person','failed')"],
+  everchat_wake_ck6: ["(cron is null) <> (at is null)", "`cron` is null <> (`at` is null)"],
+  everchat_wake_ck7: ["at is null or first = at", "`at` is null or `first` = `at`"],
+  everchat_wake_ck8: ["(turn is null) = (call is null)", "`turn` is null = (`call` is null)"],
+  everchat_wake_ck9: ["(stopped is null) = (why is null)", "`stopped` is null = (`why` is null)"],
+  everchat_wake_ck10: ["stop_call is null or (why is not null and why = 'unwake')", "`stop_call` is null or `why` is not null and `why` = 'unwake'"],
+  everchat_wake_ck11: ["stopped is null or (due is null and pending is null)", "`stopped` is null or `due` is null and `pending` is null"],
+  everchat_wake_ck12: ["pending is null or slot is null or pending > slot", "`pending` is null or `slot` is null or `pending` > `slot`"],
+  everchat_wake_ck13: ["last_turn is not null or settled = 1", "`last_turn` is not null or `settled` = 1"]
+}
+
+test("each table's checks are SQLite's, in its order (section 8's, which the names <table>_ck<n> follow), each pinned with SQLite's text in CHECK_TEXTS, but for the differences named", () => {
   const lite = sqlite()
   const named: Array<string> = []
+  const have: Array<string> = []
+  const want: Array<string> = []
   for (const table of TABLES) {
-    const want = lite[table]!.checks
-      .filter((check) => {
-        const none = NO_FILE_CHECK.includes(`${table}: ${check}`)
-        if (none) named.push(`${table}: ${check}`)
-        return !none
-      })
-      .map((check, i) => `${table}_ck${i + 1}: ${check}`)
-      .filter((check) => !(check.split(":")[0]! in CHECKS_NOT_COMPARED))
-    const have = parsed[table].checks
-      .filter((check) => !(check.name in CHECKS_NOT_COMPARED))
-      .map((check) => `${check.name}: ${normal(check.text, "mariadb")}`)
-    expect(have).toEqual(want)
+    const kept = lite[table]!.checks.filter((check) => {
+      const none = NO_FILE_CHECK.includes(`${table}: ${check}`)
+      if (none) named.push(`${table}: ${check}`)
+      return !none
+    })
+    // Each of the file's checks, with SQLite's of its place.
+    parsed[table].checks.forEach((check, i) => have.push(`${check.name}: ${JSON.stringify([kept[i] ?? "(no check of SQLite there)", check.text])}`))
+    kept.slice(parsed[table].checks.length).forEach((check) => have.push(`${table}: ${JSON.stringify([check, "(no check of the file there)"])}`))
   }
+  for (const [name, pair] of Object.entries(CHECK_TEXTS)) want.push(`${name}: ${JSON.stringify(pair)}`)
+  expect(have).toEqual(want)
   // Each named difference is one: an SQLite check that is there.
   expect(named.sort()).toEqual([...NO_FILE_CHECK].sort())
-})
-
-test("the normal form of a check: the server's text and SQLite's give one text when they are one tree, and two when they are not", () => {
-  const both = (file: string, lite: string) => [normal(file, "mariadb"), normal(lite, "sqlite")]
-  // The parentheses that the server takes out, the backticks, the case, the spaces.
-  expect(both("`status` = 'pending' = (`answered` is null)", "(status = 'pending') = (answered is null)")).toEqual([
-    "((status = 'pending') = (answered is null))",
-    "((status = 'pending') = (answered is null))"
-  ])
-  expect(both("`stop_call` is null or `why` is not null and `why` = 'unwake'", "stop_call IS NULL or (why is not null and why = 'unwake')")).toEqual([
-    "((stop_call is null) or ((why is not null) and (why = 'unwake')))",
-    "((stop_call is null) or ((why is not null) and (why = 'unwake')))"
-  ])
-  expect(both("`status` in ('done','failed','cut') = (`ended` is not null)", "(status in ('done', 'failed', 'cut')) = (ended is not null)")).toEqual([
-    "((status in ('done','failed','cut')) = (ended is not null))",
-    "((status in ('done','failed','cut')) = (ended is not null))"
-  ])
-  // Another tree, another operator, another value: another text.
-  const [a, b] = both("`stop_call` is null or `why` is not null and `why` = 'unwake'", "(stop_call is null or why is not null) and why = 'unwake'")
-  expect(a).not.toBe(b!)
-  expect(normal("`steps` > 0", "mariadb")).not.toBe(normal("steps >= 0", "sqlite"))
-  expect(normal("`x` in (0,1)", "mariadb")).not.toBe(normal("x in (0, 2)", "sqlite"))
-  expect(normal("`s` = 'A'", "mariadb")).not.toBe(normal("s = 'a'", "sqlite"))
-  // Each dialect's own precedence: SQLite binds < tighter than =.
-  expect(normal("a = b < c", "sqlite")).toBe("(a = (b < c))")
-  expect(normal("`a` = `b` < `c`", "mariadb")).toBe("((a = b) < c)")
-  // A text that it cannot read throws.
-  expect(() => normal("`a` like 'b%'", "mariadb")).toThrow("The normal form cannot read")
-  expect(() => normal("a + 1 > 0", "sqlite")).toThrow("The normal form cannot read")
-  // MariaDB binds `in` tighter than a comparison; SQLite does not.
-  for (const sign of ["=", "<>"]) {
-    expect(normal(`\`a\` ${sign} \`b\` in (0,1)`, "mariadb")).toBe(`(a ${sign} (b in (0,1)))`)
-    expect(normal(`a ${sign} b in (0,1)`, "sqlite")).toBe(`((a ${sign} b) in (0,1))`)
-    expect(normal(`a ${sign} b in (0,1)`, "sqlite")).not.toBe(normal(`\`a\` ${sign} \`b\` in (0,1)`, "mariadb"))
-    expect(normal(`a ${sign} (b in (0,1))`, "sqlite")).toBe(normal(`\`a\` ${sign} \`b\` in (0,1)`, "mariadb"))
-  }
-  expect(() => normal("`a` is not null in (0,1)", "mariadb")).toThrow("The normal form cannot read")
-})
-
-// The normal form against the engines. Two readers of one text: an engine
-// and the normal form. For a text T of `d`'s dialect that the engine
-// accepts and `normal` reads: (1) the engine gives the same values for T and
-// for `normal(T, d)` on each row of `GRID`; (2) MariaDB and SQLite give the
-// same values for `normal(T, d)`. A null is a value: null is null, and not
-// 0. A text that the engine accepts and `normal` cannot read is allowed (the
-// checks' case then fails), and one that the engine refuses claims nothing:
-// both are counted, and each seed must give at least `ENOUGH` texts read.
-
-// The rows: `a`, `b` and `c` each null, 0, 1 or 2, in the order of `k`.
-const GRID_VALUES = [null, 0, 1, 2]
-const GRID = GRID_VALUES.flatMap((a) => GRID_VALUES.flatMap((b) => GRID_VALUES.map((c) => ({ a, b, c })))).map((row, k) => ({ k, ...row }))
-const GRID_TABLE = "create table grid (k int not null primary key, a int, b int, c int)"
-const GRID_INSERT = "insert into grid (k, a, b, c) values " +
-  GRID.map((row) => `(${[row.k, row.a, row.b, row.c].map((v) => (v === null ? "null" : String(v))).join(", ")})`).join(", ")
-// The statement of a text's values, one for each row, in the order of `k`.
-const gridSelect = (text: string) => `select ${text} as v from grid order by k`
-const gridValue = (v: unknown) => (v === null ? null : String(v))
-
-// The seeds of the random texts, the number of texts of each seed and
-// dialect, and how many of them each engine must accept and `normal` read.
-const SEEDS = [20261118, 7340033]
-const COUNT = 300
-const ENOUGH = 200
-
-// A small generator of numbers from a seed (mulberry32): `next(n)` gives an
-// integer from 0 to n - 1.
-const seeded = (seed: number) => {
-  let state = seed >>> 0
-  return (n: number): number => {
-    state = (state + 0x6d2b79f5) >>> 0
-    let t = state
-    t = Math.imul(t ^ (t >>> 15), t | 1)
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-    return ((t ^ (t >>> 14)) >>> 0) % n
-  }
-}
-
-// `COUNT` texts of `dialect` from `seed`: each a random tree of depth 1 to
-// 4 of the names `a`, `b`, `c` (in MariaDB's, in backticks at random), the
-// values 0, 1, 2, -1 and null, the comparisons, `is null`, `is not null`,
-// `in` with a list of one to three names or values, `not`, `and` and `or`,
-// written with a pair of parentheses around a part only at random (about
-// one part in four), so that most texts leave the reading to the
-// precedence. No quoted text and no function.
-const randomTexts = (seed: number, dialect: Dialect): Array<string> => {
-  const next = seeded(seed)
-  const signs = dialect === "sqlite" ? ["=", "<>", "<", "<=", ">", ">=", "==", "!="] : ["=", "<>", "<", "<=", ">", ">="]
-  const name = () => {
-    const one = ["a", "b", "c"][next(3)]!
-    return dialect === "mariadb" && next(2) === 0 ? `\`${one}\`` : one
-  }
-  const leaf = () => (next(2) === 0 ? name() : ["0", "1", "2", "-1", "null"][next(5)]!)
-  const part = (depth: number): string => {
-    const text = tree(depth)
-    return next(4) === 0 ? `(${text})` : text
-  }
-  // A tree of exactly `depth`: one side of an operation of two is one level
-  // less deep, the other at most that.
-  const tree = (depth: number): string => {
-    if (depth === 0) return leaf()
-    const deep = next(2) === 0
-    const left = () => part(deep ? depth - 1 : next(depth))
-    const right = () => part(deep ? next(depth) : depth - 1)
-    switch (next(8)) {
-      case 0:
-      case 1:
-        return `${left()} ${signs[next(signs.length)]} ${right()}`
-      case 2:
-        return `${part(depth - 1)} is ${next(2) === 0 ? "" : "not "}null`
-      case 3:
-        return `${part(depth - 1)} in (${Array.from({ length: 1 + next(3) }, leaf).join(", ")})`
-      case 4:
-        return `not ${part(depth - 1)}`
-      case 5:
-      case 6:
-        return `${left()} and ${right()}`
-      default:
-        return `${left()} or ${right()}`
-    }
-  }
-  return Array.from({ length: COUNT }, () => tree(1 + next(4)))
-}
-
-// The fixed texts, the same in both dialects. (a) Each ordered pair of two
-// operators on `a`, `b` and `c`, with no parentheses, each in its shape:
-// `not` before its operand, `is null`, `is not null` and `in (0,1)` after
-// it, the others between two (`a = b in (0,1)`, `a in (0,1) = b`,
-// `not a = b`, `a < b = c`). (b) The texts of the review that found that
-// MariaDB binds `in` tighter than a comparison, which this file had read at
-// one level with it.
-const OPERATORS = ["=", "<>", "<", "<=", ">", ">=", "is null", "is not null", "in (0,1)", "not", "and", "or"]
-const pairText = (first: string, second: string) => {
-  const names = ["a", "b", "c"]
-  let n = 0
-  const apply = (text: string | undefined, op: string) => {
-    if (op === "not") return `not ${text ?? names[n++]!}`
-    const left = text ?? names[n++]!
-    return op.startsWith("is ") || op.startsWith("in ") ? `${left} ${op}` : `${left} ${op} ${names[n++]!}`
-  }
-  return apply(apply(undefined, first), second)
-}
-const REVIEWED = [
-  "a = b in (0,1)",
-  "(a = b) in (0,1)",
-  "a = (b in (0,1))",
-  "a <> b in (0,1)",
-  "a in (0,1) = b",
-  "a = b is null",
-  "a = (b is null)",
-  "a is null = b",
-  "a = b < c",
-  "a = (b < c)",
-  "not a = b",
-  "a < b in (0,1)"
-]
-const FIXED = [...new Set([...OPERATORS.flatMap((first) => OPERATORS.map((second) => pairText(first, second))), ...REVIEWED])]
-// The texts that each engine must accept and `normal` read: the finding's,
-// and `not a = b`, which a `not` that read only its operand would throw on.
-const MUST_COMPARE = ["a = b in (0,1)", "a <> b in (0,1)", "a < b in (0,1)", "a = (b in (0,1))", "not a = b"]
-
-// The fixed texts that each engine refuses, and those that it accepts and
-// the normal form throws on, in the order of `FIXED`, each list compared
-// whole: a text that the normal form comes to throw on (a fault that fails
-// closed, which no comparison sees) changes a list, as does one that it
-// comes to read.
-const FIXED_REFUSED: Readonly<Record<Dialect, ReadonlyArray<string>>> = {
-  // The left side of an `in` holds no `is` but in parentheses (see `LEVELS`).
-  mariadb: ["a is null in (0,1)", "a is not null in (0,1)"],
-  sqlite: []
-}
-const FIXED_THROWN: Readonly<Record<Dialect, ReadonlyArray<string>>> = {
-  mariadb: [],
-  // SQLite binds <, <=, > and >= tighter than `is` and `in` (`LEVELS`): the
-  // normal form takes none of those signs after an `is null`, an `is not
-  // null` or an `in`.
-  sqlite: [
-    "a is null < b",
-    "a is null <= b",
-    "a is null > b",
-    "a is null >= b",
-    "a is not null < b",
-    "a is not null <= b",
-    "a is not null > b",
-    "a is not null >= b",
-    "a in (0,1) < b",
-    "a in (0,1) <= b",
-    "a in (0,1) > b",
-    "a in (0,1) >= b"
-  ]
-}
-
-// Two lists of values are the same: null only where null, each other value
-// as a text.
-const same = (a: ReadonlyArray<string | null>, b: ReadonlyArray<string | null> | undefined) =>
-  b !== undefined && a.length === b.length && a.every((v, i) => v === b[i])
-
-// One engine's reading of the texts of one dialect, by relation 1: `values`
-// gives a text's values, or undefined when the engine refuses it. Gives
-// each text compared with its normal form, with the seed or "fixed" and the
-// engine's values of that form (for relation 2), the counts, the fixed texts
-// refused and thrown on, and each fault of relation 1 (with the seed or
-// "fixed", and the text).
-interface Reading {
-  readonly compared: Map<string, { readonly from: string; readonly normal: string; readonly values: ReadonlyArray<string | null> }>
-  readonly counts: Record<string, { compared: number; thrown: number; refused: number }>
-  readonly fixed: { readonly refused: Array<string>; readonly thrown: Array<string> }
-  readonly faults: Array<string>
-}
-const readAll = async (
-  dialect: Dialect,
-  values: (text: string) => Promise<ReadonlyArray<string | null> | undefined>
-): Promise<Reading> => {
-  const reading: Reading = { compared: new Map(), counts: {}, fixed: { refused: [], thrown: [] }, faults: [] }
-  const sets: Array<[string, ReadonlyArray<string>]> = [["fixed", FIXED], ...SEEDS.map((seed): [string, ReadonlyArray<string>] => [String(seed), randomTexts(seed, dialect)])]
-  for (const [from, texts] of sets) {
-    const count = (reading.counts[from] = { compared: 0, thrown: 0, refused: 0 })
-    for (const text of texts) {
-      const engine = await values(text)
-      if (engine === undefined) {
-        count.refused++
-        if (from === "fixed") reading.fixed.refused.push(text)
-        continue
-      }
-      let form: string
-      try {
-        form = normal(text, dialect)
-      } catch {
-        count.thrown++
-        if (from === "fixed") reading.fixed.thrown.push(text)
-        continue
-      }
-      count.compared++
-      const again = await values(form)
-      if (!same(engine, again)) {
-        reading.faults.push(`${dialect} ${from}: ${JSON.stringify(text)} gives ${JSON.stringify(engine)}, its normal form ${JSON.stringify(form)} ${again === undefined ? "is refused" : "gives " + JSON.stringify(again)}`)
-      }
-      if (again !== undefined) reading.compared.set(text, { from, normal: form, values: again })
-    }
-  }
-  return reading
-}
-
-// The checks of `readAll`'s counts: each seed's texts compared, the texts
-// that must be, and the fixed texts refused and thrown on.
-const expectEnough = (reading: Reading, dialect: Dialect) => {
-  for (const seed of SEEDS) expect([dialect, seed, reading.counts[String(seed)]!.compared >= ENOUGH]).toEqual([dialect, seed, true])
-  expect([dialect, MUST_COMPARE.filter((text) => !reading.compared.has(text))]).toEqual([dialect, []])
-  expect([dialect, "refused", reading.fixed.refused]).toEqual([dialect, "refused", [...FIXED_REFUSED[dialect]]])
-  expect([dialect, "thrown on", reading.fixed.thrown]).toEqual([dialect, "thrown on", [...FIXED_THROWN[dialect]]])
-}
-
-// SQLite in memory with the rows of `GRID`, and its values of a text.
-const liteGrid = () => {
-  const db = new Database(":memory:")
-  db.run(GRID_TABLE)
-  db.run(GRID_INSERT)
-  const values = (text: string): ReadonlyArray<string | null> | undefined => {
-    try {
-      return db.prepare<{ v: unknown }, []>(gridSelect(text)).all().map((row) => gridValue(row.v))
-    } catch {
-      return undefined
-    }
-  }
-  return { db, values }
-}
-
-test("the normal form keeps a text's meaning in SQLite: on each row, a text of SQLite's that it reads gives the values of its normal form (the fixed texts and each seed's)", async () => {
-  const lite = liteGrid()
-  try {
-    const reading = await readAll("sqlite", async (text) => lite.values(text))
-    console.log(`the normal form against SQLite: ${JSON.stringify(reading.counts)}`)
-    expect(reading.faults).toEqual([])
-    expectEnough(reading, "sqlite")
-  } finally {
-    lite.db.close()
-  }
 })
 
 test("the seed names each id and name of KINDS, once", () => {
@@ -1038,45 +705,6 @@ for (const server of PATHS) {
       })
     }, SLOW)
 
-    test("the normal form keeps a text's meaning in MariaDB: on each row, a text of MariaDB's that it reads gives the values of its normal form; and the normal form of each text read, of either dialect, gives the same values in MariaDB and in SQLite", async () => {
-      await onServer(server, async (one) => {
-        await one.query(`create database acme_dev; use acme_dev; ${GRID_TABLE}; ${GRID_INSERT}`)
-        const lite = liteGrid()
-        try {
-          await Effect.runPromise(
-            Effect.gen(function*() {
-              const sql = yield* SqlClient.SqlClient
-              // One statement for each text: a refused one fails its own.
-              const maria = (text: string) =>
-                Effect.runPromise(
-                  sql.unsafe<{ v: unknown }>(gridSelect(text)).pipe(
-                    Effect.match({ onFailure: () => undefined, onSuccess: (got) => got.map((row) => gridValue(row.v)) })
-                  )
-                )
-              const mariaReading = yield* Effect.promise(() => readAll("mariadb", maria))
-              const liteReading = yield* Effect.promise(() => readAll("sqlite", async (text) => lite.values(text)))
-              console.log(`the normal form against MariaDB ${versionOf(server)}: ${JSON.stringify(mariaReading.counts)}`)
-              expect(mariaReading.faults).toEqual([])
-              expectEnough(mariaReading, "mariadb")
-              // Relation 2: each normal form read, in the other engine.
-              const faults: Array<string> = []
-              for (const [reading, dialect, other] of [[mariaReading, "mariadb", lite.values], [liteReading, "sqlite", maria]] as const) {
-                for (const [text, { from, normal: form, values }] of reading.compared) {
-                  const there = yield* Effect.promise(async () => other(form))
-                  if (!same(values, there)) {
-                    faults.push(`${dialect} ${from}: ${JSON.stringify(text)}, normal form ${JSON.stringify(form)}: ${dialect} gives ${JSON.stringify(values)}, the other ${there === undefined ? "refuses it" : "gives " + JSON.stringify(there)}`)
-                  }
-                }
-              }
-              expect(faults).toEqual([])
-            }).pipe(Effect.provide(client({ socket: one.socket, user: "root", schema: "acme_dev" })))
-          )
-        } finally {
-          lite.db.close()
-        }
-      })
-    }, SLOW)
-
     // Not a wanted behaviour: what the store's edge must hold (see `CHECKS`).
     test("MariaDB pads a short id, which the store's edge must hold: in strict mode, a tenant's id and a chat's uuid of 1 and of 2 bytes are each stored as 16 bytes with zero bytes after, a select by the 2 bytes finds no row, and 17 bytes are refused", async () => {
       await onServer(server, async (one) => {
@@ -1097,10 +725,10 @@ for (const server of PATHS) {
         expect(await rows(one, "acme_dev", `select hex(id), length(id) from everchat_tenant where id <> x'${tenant}' order by id`)).toEqual([padded, padded2])
         expect(await rows(one, "acme_dev", "select hex(uuid), length(uuid) from everchat_chat order by uuid")).toEqual([padded, padded2])
         expect(await rows(one, "acme_dev", "select (select count(*) from everchat_tenant where id = x'0102'), (select count(*) from everchat_chat where uuid = x'0102')")).toEqual([["0", "0"]])
-        await expect(one.query(`use acme_dev; insert into everchat_tenant (id, created) values (x'${seventeen}', 1)`)).rejects.toThrow("Data too long for column 'id'")
-        await expect(one.query(`use acme_dev; insert into everchat_chat (tenant, uuid, pick, created, updated) values (x'${tenant}', x'${seventeen}', 1, 1, 1)`)).rejects.toThrow(
-          "Data too long for column 'uuid'"
-        )
+        // The server's code of a value too long (1406, under strict mode),
+        // not its English text.
+        await expect(one.query(`use acme_dev; insert into everchat_tenant (id, created) values (x'${seventeen}', 1)`)).rejects.toThrow(/\bERROR 1406 /)
+        await expect(one.query(`use acme_dev; insert into everchat_chat (tenant, uuid, pick, created, updated) values (x'${tenant}', x'${seventeen}', 1, 1, 1)`)).rejects.toThrow(/\bERROR 1406 /)
         expect(await rows(one, "acme_dev", "select (select count(*) from everchat_tenant), (select count(*) from everchat_chat)")).toEqual([["3", "2"]])
       })
     }, SLOW)

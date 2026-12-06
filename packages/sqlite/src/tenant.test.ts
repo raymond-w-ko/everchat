@@ -180,7 +180,8 @@ for (const { column, key, parent, table } of shape.references) {
         const names = Object.keys(row)
         db.run(`insert into ${table} (${names.join(", ")}) values (${names.map(() => "?").join(", ")})`, names.map((name) => row[name]) as Array<never>)
       }
-      expect(() => insert(theirs!)).toThrow(/FOREIGN KEY constraint failed/)
+      // SQLite's code of a refused reference, not its English text.
+      expect(() => insert(theirs!)).toThrow(expect.objectContaining({ code: "SQLITE_CONSTRAINT_FOREIGNKEY" }))
       insert(own!)
     } finally {
       db.close()

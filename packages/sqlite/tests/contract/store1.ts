@@ -1063,8 +1063,8 @@ export const storeCases1 = (harness: Harness) => {
       const count = yield* Effect.promise(() => wakeCount(file))
       return { errors, count, next: yield* store.makeWake(REMINDER, 20) }
     }))
-    // Each store's database refuses each: its own text is its own (SQLite's
-    // is a case of its test file).
+    // Each store's database refuses each, with its own text, which no case
+    // reads: the outcome is the error's class and that nothing is written.
     expect(got.errors.map((error) => [error instanceof StoreError, error.op])).toEqual(Array.from({ length: 6 }, () => [true, "makeWake"]))
     expect(got.count).toBe(0)
     expect(got.next._tag === "made" ? got.next.wake.id : got.next._tag).toBe(1)
@@ -1304,8 +1304,8 @@ export const storeCases1 = (harness: Harness) => {
       for (const one of tries) results.push(yield* Effect.result(one))
       return { before, results, after: { wakes: yield* store.wakes(), turns: (yield* store.turns(null, 10)).length } }
     }))
-    // Each store's table refuses the null: its own text is its own (SQLite's
-    // is a case of its test file).
+    // Each store's table refuses the null, with its own text, which no case
+    // reads.
     expect(got.results.map((result) => (result._tag === "Failure" ? [result.failure instanceof StoreError, result.failure.op] : ["no error", result.success]))).toEqual([
       [true, "pendWake"],
       [true, "pendWake"],
@@ -1369,7 +1369,7 @@ export const storeCases1 = (harness: Harness) => {
       return { before, errors, after: { wakes: yield* store.wakes(), turns: (yield* store.turns(null, 10)).length } }
     }))
     // The sixth, a turn that the chat has not: each store's database refuses
-    // it, with its own text (SQLite's is a case of its test file).
+    // it, with its own text, which no case reads.
     expect(got.errors.map((error, k) => [error instanceof StoreError, error.op, k < 5 ? String(error.cause) : null])).toEqual([
       [true, "fireWake", "Error: the chat has no wake-up 9"],
       [true, "fireWake", "Error: the wake-up 4 stopped, and has no fire"],
