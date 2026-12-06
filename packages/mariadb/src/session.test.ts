@@ -58,7 +58,10 @@
 //   ends. A body that fails while another fiber's statement holds the
 //   permit, at depth 1 and 2, when that statement then gets 1213 or is
 //   interrupted: the clean-up that waited adds no defect, and nothing is
-//   written. Rolled back after
+//   written. A taking ends when its scope closes: a fiber that the body
+//   forked apart and that runs an insert after the rollback or the commit,
+//   or one whose insert queued on the permit behind the COMMIT, is not
+//   sent, and fails with the layer's error that the transaction is over. Rolled back after
 //   1213, after 1205, and on 11.8 after 1020 (on 10.11 the same steps give
 //   the new row and no error); the pool's next statement runs. In a
 //   nested transaction: a deadlock of a statement at depth 1, 2 and 3 ends
@@ -1132,6 +1135,78 @@ for (const server of PATHS) {
         open: 0,
         seen: ""
       })))
+    }, SLOW)
+
+    // The error of a taking whose scope closed, as the layer words it.
+    const OVER = "The transaction of this taking is over: its connection went back to the pool, and no later statement of it is sent"
+    // The reasons of an end, and the message of its first SqlError.
+    const said = (exit: Exit.Exit<unknown, unknown>) => {
+      const fail = Exit.isFailure(exit) ? exit.cause.reasons.find((reason) => reason._tag === "Fail") : undefined
+      return { reasons: reasons(exit), message: fail !== undefined && SqlError.isSqlError(fail.error) ? fail.error.reason.message : "(none)" }
+    }
+
+    test("a fiber that a transaction's body forked apart, held until the transaction rolled back or committed, then runs an insert: it is not sent, and fails with the layer's error that the transaction is over; a second connection sees the transaction's own mark only if it committed, and never the late one", async () => {
+      const cases = ["rolls back", "commits"] as const
+      const ran = []
+      for (const end of cases) {
+        const name = await schema([...TABLE_T, "create table mark (n int not null primary key)"])
+        const got = await run(name, Effect.gen(function*() {
+          const sql = yield* SqlClient.SqlClient
+          const go = yield* Deferred.make<void>()
+          let late: Fiber.Fiber<Exit.Exit<unknown, unknown>> | undefined
+          const outer = yield* Effect.exit(sql.withTransaction(Effect.gen(function*() {
+            yield* sql`insert into mark values (${1})`
+            late = yield* Effect.forkDetach(Effect.andThen(Deferred.await(go), Effect.exit(sql`insert into mark values (${99})`)))
+            if (end === "rolls back") return yield* Effect.fail("the body's own failure")
+          })))
+          yield* Deferred.succeed(go, undefined)
+          const lateEnded = late === undefined ? { reasons: ["(not forked)"], message: "(none)" } : said(yield* Fiber.join(late))
+          return { end, outer: reasons(outer), late: lateEnded }
+        }))
+        const seen = (await one().query(`select n from ${name}.mark order by n`)).trim()
+        ran.push(Exit.isSuccess(got) ? { ...got.value, seen } : { end, failed: reasons(got), seen })
+      }
+      expect(ran).toEqual([
+        { end: "rolls back", outer: ["Fail the body's own failure"], late: { reasons: ["Fail UnknownError -"], message: OVER }, seen: "" },
+        { end: "commits", outer: ["ok"], late: { reasons: ["Fail UnknownError -"], message: OVER }, seen: "1" }
+      ])
+    }, SLOW)
+
+    test("a fiber of a transaction whose insert queues on the permit behind the COMMIT is not sent: it fails with the layer's error that the transaction is over, and a second connection sees the transaction's rows but not its mark", async () => {
+      const name = await schema([...TABLE_T, "create table mark (n int not null primary key)"])
+      const got = await runTwo(name, (sql, other) =>
+        Effect.gen(function*() {
+          const held = { other: yield* Deferred.make<void>(), done: yield* Deferred.make<void>(), late: yield* Deferred.make<void>() }
+          // The other side holds row 2 until `done`.
+          const otherSide = yield* Effect.forkChild(Effect.exit(other.withTransaction(Effect.gen(function*() {
+            yield* other`update t set v = v + 1 where id = ${2}`
+            yield* Deferred.succeed(held.other, undefined)
+            yield* Deferred.await(held.done)
+          }))))
+          yield* Deferred.await(held.other)
+          let waiting: Fiber.Fiber<unknown, unknown> | undefined
+          let late: Fiber.Fiber<Exit.Exit<unknown, unknown>> | undefined
+          const outer = yield* Effect.exit(sql.withTransaction(Effect.gen(function*() {
+            yield* sql`insert into mark values (${1})`
+            // A statement that holds the permit while it waits for row 2,
+            // and a fiber that inserts once the body has ended.
+            waiting = yield* Effect.forkDetach(sql`update t set v = v + 1 where id = ${2}`, { startImmediately: true })
+            late = yield* Effect.forkDetach(Effect.andThen(Deferred.await(held.late), Effect.exit(sql`insert into mark values (${99})`)))
+            // The body ends: its COMMIT waits on the permit behind the
+            // statement. The late fiber then queues behind the COMMIT, and
+            // only then does the other side let row 2 go.
+            yield* Deferred.succeed(held.late, undefined)
+            yield* Deferred.succeed(held.done, undefined)
+          })))
+          const lateEnded = late === undefined ? { reasons: ["(not forked)"], message: "(none)" } : said(yield* Fiber.join(late))
+          const waited = waiting === undefined ? ["(not forked)"] : reasons(yield* Fiber.await(waiting))
+          return { outer: reasons(outer), waited, late: lateEnded, other: reasons(yield* Fiber.join(otherSide)) }
+        }))
+      const seen = (await one().query(`select n from ${name}.mark order by n`)).trim()
+      const row = (await one().query(`select v from ${name}.t where id = 2`)).trim()
+      expect(Exit.isSuccess(got)).toBe(true)
+      if (!Exit.isSuccess(got)) return
+      expect({ ...got.value, seen, row }).toEqual({ outer: ["ok"], waited: ["ok"], late: { reasons: ["Fail UnknownError -"], message: OVER }, other: ["ok"], seen: "1", row: "2" })
     }, SLOW)
   })
 }

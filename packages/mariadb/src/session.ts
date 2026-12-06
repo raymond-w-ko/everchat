@@ -114,6 +114,23 @@
 // stream; one that streams rows as they come would need a design of its
 // own.
 //
+// A taking ends when its scope closes (fail safe). Effect gives the
+// connection back to the pool when it closes the taking's scope, for any
+// exit (a commit, a rollback, a failure, an interruption), but a fiber
+// that the body forked (`forkDetach`, `forkIn` an outer scope) keeps the
+// transaction's connection, and its statement would run on the pooled
+// connection in autocommit. So the release of the taking (its finalizer,
+// before the driver's release) marks the taking ended at once, with an
+// error of its own (`closed`: `UnknownError`, no errno, "the transaction
+// of this taking is over"): no later statement of the taking is sent, from
+// any fiber, and each fails with that error. The mark comes first, and
+// only then does the release take the permit, to wait for a statement that
+// is already running (it is not cut mid-way, and its answer is heard as
+// before): the permit's queue is fair, so a statement that queued behind
+// the `COMMIT` or the `ROLLBACK` would get the permit before the release,
+// and the mark under the permit would come after it. The same holds for a
+// taking of `sql.reserve`.
+//
 // A clean-up that finds the taking ended. Effect asks `isTransaction`, and
 // only then takes the permit for its clean-up (`ROLLBACK`, `ROLLBACK TO
 // SAVEPOINT`, `RELEASE SAVEPOINT`): when a body fails while another fiber's
@@ -227,6 +244,17 @@ const interrupted = () =>
     })
   })
 
+// The error of a taking whose scope closed: its connection went back to
+// the pool.
+const closed = () =>
+  new SqlError.SqlError({
+    reason: new SqlError.UnknownError({
+      cause: new Error("the scope of this taking closed"),
+      message: "The transaction of this taking is over: its connection went back to the pool, and no later statement of it is sent",
+      operation: "execute"
+    })
+  })
+
 // The state after an interruption: ended, but by an error that came
 // before it.
 const cut = (state: State) =>
@@ -244,7 +272,7 @@ interface Wrapped extends SqlConnection.Connection {
 const heard = (state: State) => (error: SqlError.SqlError) =>
   Effect.sync(() => {
     const errno = errnoOf(error)
-    if (errno !== undefined && ENDS.has(errno)) state.ended = error
+    if (errno !== undefined && ENDS.has(errno)) state.ended ??= error
   })
 
 // Whether this call of the taking is a clean-up: the mark, taken off.
@@ -330,22 +358,28 @@ const keyOf = (conn: SqlConnection.Connection): object | undefined => {
   return typeof under === "object" && under !== null ? under : undefined
 }
 
-// The end of a taking whose statement was interrupted: a plain `ROLLBACK`
-// on the driver's connection, past the taking's end, so that the
-// connection goes back to the pool with no transaction open. Its failure is
-// left: the connection is then broken, and the driver's pool drops it.
-const rollbackAfterCut = (conn: SqlConnection.Connection, state: State) =>
-  Effect.suspend(() => (state.interrupted ? Effect.ignore(conn.executeUnprepared("ROLLBACK", [], undefined)) : Effect.void))
+// The release of a taking (the module's head): the taking is ended at once
+// (`closed`), and then, under the permit (after a statement that is
+// already running), a taking whose statement was interrupted gets a plain
+// `ROLLBACK` on the driver's connection, past the taking's end, so that
+// the connection goes back to the pool with no transaction open. Its
+// failure is left: the connection is then broken, and the driver's pool
+// drops it.
+const release = (conn: SqlConnection.Connection, state: State) =>
+  Effect.suspend(() => {
+    state.ended = closed()
+    return state.permit.withPermit(Effect.suspend(() => (state.interrupted ? Effect.ignore(conn.executeUnprepared("ROLLBACK", [], undefined)) : Effect.void)))
+  })
 
 // The acquirer of the layer's `SqlClient`: a connection of the driver's
 // pool, wrapped (a new state for each taking), whose session is set. The
 // end of the taking (the acquirer's scope, closed before the driver's
-// release) rolls back after an interruption.
+// release) is `release`.
 const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>): SqlConnection.Acquirer =>
   Effect.flatMap(driver.reserve, (conn) => {
     const wrapped = wrap(conn)
     const key = keyOf(conn)
-    return Effect.addFinalizer(() => rollbackAfterCut(conn, wrapped.state)).pipe(
+    return Effect.addFinalizer(() => release(conn, wrapped.state)).pipe(
       Effect.andThen(() => {
         if (key !== undefined && set.has(key)) return Effect.succeed(wrapped)
         return wrapped.executeUnprepared(SESSION, [], undefined).pipe(
