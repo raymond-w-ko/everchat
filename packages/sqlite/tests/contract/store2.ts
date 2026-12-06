@@ -13,6 +13,7 @@
 
 import { expect, test } from "bun:test"
 import { Cause, Effect, Exit, Option } from "effect"
+import { SqlError } from "effect/sql"
 import { TestClock } from "effect/testing"
 import {
   Chats,
@@ -64,7 +65,10 @@ let h: Harness
 // one not there; `setWakeups` off and on, also to the value it had; and the
 // clock moved on or back. The bounds: SEEDS sequences of STEPS steps each
 // (100 of 100: 10,000 steps), fixed seeds 1 to 100, in one case with its
-// own timeout (BOUND, 120 s); it ran in about 11 s at its writing (junit).
+// own timeout (BOUND, 600 s); on SQLite it ran in about 11 s at its writing
+// (junit). On MariaDB each seed's place is a new schema: it ran in 63 s on
+// 10.11 and 52 s on 11.8 (junit, at a load average of about 20). The
+// bound ends a hang; no case asserts a time.
 // A failure prints its seed and the whole sequence up to the step that
 // failed. It found no disagreement of the model and the store, so it has
 // no fixed case of its own; the planted faults that only it finds:
@@ -74,7 +78,7 @@ let h: Harness
 
 export const SEEDS = Array.from({ length: 100 }, (_, k) => 1 + k)
 export const STEPS = 100
-export const BOUND = 120_000
+export const BOUND = 600_000
 
 // A seeded generator (mulberry32): the same seed, the same sequence.
 export const seeded = (seed: number) => {
@@ -495,7 +499,7 @@ export const asUuid = (hex: string) => {
 }
 
 const eventRows = (file: string) =>
-  h.rows(file, "select chat, n, type, turn, call, msg, msg_last as msgLast from everchat_event order by n")
+  h.rows(file, "select chat, n, type, turn, e.call, msg, msg_last as msgLast from everchat_event e order by n")
 
 // Writes `rounds` rounds of the five types of event through the store's own
 // members, each in the transaction of what it reports, as the turn loop
@@ -953,6 +957,9 @@ export const storeCases2 = (harness: Harness) => {
     expect(got.error).toBeInstanceOf(StoreError)
     expect(got.alone).toBeInstanceOf(StoreError)
     expect(got.alone.op).toBe("append")
+    // The cause of each, on every store: the database's refusal of a key
+    // that the chat has, a SqlError of the class UniqueViolation.
+    expect([got.error, got.alone].map((one) => (SqlError.isSqlError(one.cause) ? one.cause.reason._tag : "(no SqlError)"))).toEqual(["UniqueViolation", "UniqueViolation"])
     expect({ count: got.count, seq: got.seq }).toEqual(got.before)
     expect(await counts(file)).toEqual({ messages: 2, events: 1, seq: 1 })
     expect(Option.map(got.keyed, (one) => [one.messages.map((page) => page.text), one.accepted])).toEqual(Option.some([["first", "its second page"], 1]))
@@ -1035,5 +1042,31 @@ export const storeCases2 = (harness: Harness) => {
     expect([got.accepted, got.other]).toEqual([1, 2])
     expect(await h.rows(file, "select n, type, msg from everchat_event order by n")).toEqual([{ n: 1, type: "accepted", msg: 0 }, { n: 2, type: "message", msg: 0 }])
     expect(Option.map(got.keyed, (one) => one.accepted)).toEqual(Option.some(1))
+  })
+
+  test("keyed: a key of another form than append takes gives none on a chat with a message keyed k: é, U+00A0, k with a space after or before, the empty key and 129 bytes; k gives its message", async () => {
+    const file = h.newFile()
+    const others = ["é", "\u00a0", "k ", " k", "", "k".repeat(129)]
+    const got = await h.withStore(file, Effect.gen(function*() {
+      const store = yield* Store
+      const accepted = yield* keyedSay(store, ["the message"], "k")
+      // Each answer as a text, so that one wrong answer does not hide the
+      // others: none, a message's texts, or the failure: the store's error,
+      // its cause's class, and the database's own error under it (its
+      // number, where the driver gives one, and its text).
+      const failure = (error: unknown) => {
+        const cause = error instanceof StoreError ? error.cause : error
+        const driver = SqlError.isSqlError(cause) ? (cause.reason.cause as { errno?: unknown; message?: unknown } | undefined) : undefined
+        return [String(error), SqlError.isSqlError(cause) ? cause.reason._tag : "", driver === undefined ? "" : `${String(driver.errno ?? "-")} ${String(driver.message)}`].join(" | ")
+      }
+      const answer = (key: string) =>
+        Effect.map(Effect.exit(store.keyed(key)), (exit) =>
+          Exit.isSuccess(exit)
+            ? Option.match(exit.value, { onNone: () => "none", onSome: (one) => "message " + one.messages.map((page) => page.text).join("|") })
+            : "fail " + failure(Cause.squash(exit.cause)))
+      return { accepted, others: yield* Effect.forEach(others, answer), k: yield* store.keyed("k") }
+    }))
+    expect(got.others).toEqual(others.map(() => "none"))
+    expect(Option.map(got.k, (one) => [one.messages.map((page) => page.text), one.accepted])).toEqual(Option.some([["the message"], got.accepted]))
   })
 }

@@ -9,7 +9,7 @@
 // the database comes from the harness.
 
 import type { Effect, Scope } from "effect"
-import type { Chats, LaunchInput, Options, Pick, Store } from "@everchat/core/store"
+import type { Chats, LaunchInput, Options, Pick, Reads, Store } from "@everchat/core/store"
 
 export const PICK: Pick = { vendor: "openai", model: "gpt-test", effort: "medium", speed: "slow" }
 
@@ -34,6 +34,11 @@ export interface Harness {
   // Runs `effect` with the tag `Chats` over `place`, in one scope: a store
   // that it takes ends its launch when the effect ends.
   readonly withChats: <A, E>(place: string, effect: Effect.Effect<A, E, Chats | Scope.Scope>, alive?: Alive) => Promise<A>
+  // Runs `effect` with the reads of the one chat of `place`, as a process
+  // that does not own the database reads it: no launch, also while a
+  // store has `place`. On SQLite the reads' layer over the file; on a
+  // server the reads of the place's chat by the tag `Chats`.
+  readonly withReads: <A, E>(place: string, effect: Effect.Effect<A, E, Reads>) => Promise<A>
   // Plain SQL straight to the database, with no store: the rows of a
   // query (a blob as a `Uint8Array`), and a statement with its values.
   readonly rows: <A = Record<string, unknown>>(place: string, query: string) => Promise<Array<A>>

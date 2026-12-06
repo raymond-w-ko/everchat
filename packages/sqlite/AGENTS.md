@@ -19,7 +19,9 @@ The root `AGENTS.md` holds the rules for every file.
   the launch to a turn's ceiling, `storeCases1`), `./contract/store2`
   (`packages/sqlite/tests/contract/store2.ts`, the store's cases, part 2:
   the comparison of a wake-up's states to the key of a message's sender,
-  `storeCases2`, and the model of the comparison) and `./contract/tenant`
+  `storeCases2`, and the model of the comparison), `./contract/reads`
+  (`packages/sqlite/tests/contract/reads.ts`, the reads' cases,
+  `readsCases`) and `./contract/tenant`
   (`packages/sqlite/tests/contract/tenant.ts`, the suite of two tenants,
   `tenantCases`). It has no entry `.`.
 - `packages/sqlite/tests/`: the tests of the store that need a second
@@ -37,7 +39,7 @@ The root `AGENTS.md` holds the rules for every file.
   (`harness` of `tests/help.ts`) and keeps the cases that need SQLite itself.
   `storeCases1(h)` (`tests/contract/store1.ts`) holds the store's cases from
   the launch to a turn's ceiling; `src/store.test.ts` runs it so, and keeps
-  the cases that need SQLite itself (the reads over a file, the probe of a
+  the cases that need SQLite itself (the reads' layer itself, the probe of a
   live owner, a trigger's refusal, and SQLite's own text of a refusal that
   a case of the suite asserts only as a `StoreError` and its op).
   `storeCases2(h)` (`tests/contract/store2.ts`) holds the store's cases from
@@ -45,10 +47,17 @@ The root `AGENTS.md` holds the rules for every file.
   message's sender; `src/store.test.ts` runs it after `storeCases1`, with the
   same harness (the helpers of part 1 that it uses read the harness that
   `storeCases1` set), and keeps the cases that need SQLite itself (the local
-  layers, a second connection, the reads over a file, a trigger's refusal,
+  layers, a second connection, the reads' layer itself, a trigger's refusal,
   a change of the schema, SQLite's own text). The model of the comparison
   (`SEEDS`, `STEPS`, `seeded`, `compareSeed` and the model's functions) is
   exported, for a comparison of two stores.
+  `readsCases(h)` (`tests/contract/reads.ts`) holds the cases of the reads:
+  what the reads of a chat give with no launch and beside one, and each
+  member that the store has too answering the same on the store and on the
+  reads; `src/store.test.ts` runs it after `storeCases2`, with the same
+  harness (the helpers of part 1 that it uses read the harness that
+  `storeCases1` set), and keeps the cases that need the reads' layer itself
+  (no file, another version, a connection that cannot write).
   A second store (MariaDB's, in its own package) runs a suite by giving its
   own `Harness`.
 - The harness (`tests/contract/harness.ts`, the type `Harness`): `newFile()`,
@@ -56,7 +65,11 @@ The root `AGENTS.md` holds the rules for every file.
   the file's path; on a server a schema's name; a case passes it on);
   `withStore(place, effect, opts?, alive?)` and `withChats(place, effect,
   alive?)`, promises, where `alive` answers the probe of a pid (a store
-  with no probe does not read it); `rows(place, query)` and `write(place,
+  with no probe does not read it); `withReads(place, effect)`, a promise,
+  with the reads of the one chat of `place` and no launch, also while a
+  store has `place` (on SQLite the reads' layer over the file; on a server
+  the reads of the place's chat by the tag `Chats`); `rows(place, query)`
+  and `write(place,
   statement, params?)`, plain SQL straight to the database with no store,
   each a promise on every store (a server has no synchronous client), a blob
   coming back as a `Uint8Array`; `copy(from)`, a new database with every row
@@ -84,8 +97,10 @@ The root `AGENTS.md` holds the rules for every file.
   when it needs one of: a pragma; a trigger's refusal of a raw statement; `rowid`;
   REPLACE; the mark (`DatabaseVersion`, `VERSION`); WAL; the limit `store`
   (`busy_timeout`); a `bun:sqlite` connection of its own; the reads' layer
-  over a file or a layer with no database (`readsLayer`,
-  `storeLayerNoDatabase`, `chatsLayerNoDatabase`); a child process; the
+  itself (`readsLayer`: no file, another version, a connection that cannot
+  write), not a case that only reads through it (`h.withReads`); a layer
+  with no database (`storeLayerNoDatabase`,
+  `chatsLayerNoDatabase`); a child process; the
   refusal of a live owner by the probe of its pid and host (`LaunchLive`);
   the view `everchat_msg_read`; the schema's text (`schema.ts`); a
   `Dialect` of the test's own; a statement that changes the schema (`drop
@@ -144,6 +159,25 @@ MariaDB (lead, ec-dwjz, R2; the full list is at the head of `sql.ts`):
   is found) and of the transaction of `Chats.make`, and a failure of it
   writes nothing and fails the launch or the make; these two transactions
   are not writes of `writer`, and put no mark (lead, ec-9qt2rc, W6).
+- A pick's race. The dialect's `pickOf` may fail with `PickRaced` (of
+  `sql.ts`) inside a transaction whose snapshot cannot read a pick that
+  another connection made after it. Then the outermost transaction of the
+  write runs again (`again`): a member of the store with no transaction of
+  the client open around it, the store's `transaction`, a launch (`open`)
+  and `Chats.make`, when the failure is `PickRaced`, bare or under one or
+  more `StoreError`. At most three runs in all (a run can meet the race of
+  another pick than the run before it), with no wait and no clock between
+  them; a third run that fails so ends the write with the member's
+  `StoreError` over `PickRaced`. A write inside an open transaction runs
+  once, and its failure goes up to the outermost. A run that failed
+  committed nothing, and the next begins a new transaction after the
+  other's commit. Each statement and each effect of the body runs again,
+  and `sql.afterCommit` drops the callbacks of a failed run: so a body of
+  the store's `transaction` holds the store's calls and pure values only,
+  and its effects outside the store go after the commit (the comment of
+  `transaction` in `packages/core/src/store.ts`). With the pick there, a
+  write sends the statements of one run. SQLite's dialect never fails with
+  `PickRaced`, so on SQLite each write runs once.
 
 ## The chat's database
 

@@ -243,14 +243,34 @@ export const ofA = async (file: string, a: string) => {
 }
 
 // An answer as JSON, success or failure (the failure's error, as JSON and
-// as text), with A's UUID (another in each file) as a name.
-const answer = (exit: Exit.Exit<unknown, unknown>, a: string) =>
-  JSON.stringify(
-    Exit.isSuccess(exit)
-      ? { ok: exit.value }
-      : { failed: JSON.stringify(Cause.squash(exit.cause), json), text: String(Cause.squash(exit.cause)) },
+// as text), with A's UUID (another in each file) as a name. A failure whose
+// error holds the database's error (a `SqlError`) as its cause is its class
+// only: the error's `_tag` and `op`, and the `_tag` of the `SqlError`'s
+// reason, with no text of the driver (another on each database, and in
+// each file: MariaDB's text of a duplicate key holds the chat's row
+// number). Every other failure is compared whole.
+const answer = (exit: Exit.Exit<unknown, unknown>, a: string) => {
+  if (Exit.isSuccess(exit)) return JSON.stringify({ ok: exit.value }, json).replaceAll(a, "<A's chat>")
+  const error = Cause.squash(exit.cause)
+  const classed = classOf(error)
+  return JSON.stringify(
+    classed === undefined
+      ? { failed: JSON.stringify(error, json), text: String(error) }
+      : { failed: JSON.stringify(classed), text: `${classed._tag} (${classed.op}): ${classed.reason}` },
     json
   ).replaceAll(a, "<A's chat>")
+}
+
+// The class of an error whose cause is a `SqlError`: its `_tag` and `op`,
+// and the `_tag` of the `SqlError`'s reason; none for another error.
+const classOf = (error: unknown): { readonly _tag: string; readonly op: unknown; readonly reason: string } | undefined => {
+  if (typeof error !== "object" || error === null || !("_tag" in error) || !("cause" in error)) return undefined
+  const cause: unknown = error.cause
+  if (typeof cause !== "object" || cause === null || !("_tag" in cause) || cause._tag !== "SqlError" || !("reason" in cause)) return undefined
+  const reason: unknown = cause.reason
+  if (typeof reason !== "object" || reason === null || !("_tag" in reason) || typeof reason._tag !== "string") return undefined
+  return { _tag: String(error._tag), op: "op" in error ? error.op : undefined, reason: reason._tag }
+}
 
 // JSON of an answer: bytes as a list of numbers.
 const json = (_key: string, value: unknown) => (value instanceof Uint8Array ? Array.from(value) : value)
@@ -460,9 +480,21 @@ const build = async (file: string, side: Side) => {
 // The two files: `alone` has only A's rows; `both` has B's, made first (so
 // B's chat, B's picks and B's rows come first in each key), then those of
 // A's second chat, then A's, then those of A's third chat, and then those
-// of B's second chat.
+// of B's second chat. Each registration's building sets them anew: until it
+// has made one, it is `unbuilt`.
 export let alone: { readonly file: string; readonly a: string }
 export let both: { readonly file: string; readonly a: string; readonly a2: string; readonly a3: string; readonly b: string; readonly b2: string }
+
+// A file that this registration's building has not made: each read of a
+// member fails by a line that says so, and reads no other registration's
+// file.
+const unbuilt = <A extends object>(name: string): A =>
+  new Proxy({} as A, {
+    get: (_target, key) => {
+      if (typeof key !== "string") return undefined
+      throw new Error(`the file ${name} is not made: this registration's building failed before it (the case "the file: the building of both files wrote every row it was asked to" names the failure), so its ${key} is not read`)
+    }
+  })
 
 // The launches of B, of A's second chat and of A's third that stay live:
 // the last of each, open again, straight in the file, on the host of A's
@@ -979,7 +1011,12 @@ export const tenantCases = (harness: Harness) => {
   h = harness
 
   // It does not throw: what fails is kept in `failures`, for a named case.
+  // What it builds is this registration's own: it starts with no failure
+  // and no file of a registration before it.
   beforeAll(async () => {
+    failures.length = 0
+    alone = unbuilt("alone")
+    both = unbuilt("both")
     try {
       const one = h.newFile()
       alone = { file: one, a: await build(one, A) }

@@ -39,10 +39,11 @@ const OPTIONS = ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_b
 // a file's checks shows in this list's diff. SQLite's two checks of an id's
 // 16 bytes (`everchat_tenant.id`, `everchat_chat.uuid`) have none, a
 // difference from SQLite: on MariaDB the schema does not hold an id's 16
-// bytes. A value of more than 16 bytes is refused; a shorter one is stored
-// with zero bytes after it, with no error, and a check cannot see it. The
-// length is held by the store's edge, which makes each id from a UUID before
-// a statement (the case on a server "MariaDB pads a short id").
+// bytes. A value of more than 16 bytes is refused in strict mode, which the
+// store's session sets; a shorter one is stored with zero bytes after it,
+// with no error, and a check cannot see it. The length is held by the
+// store's edge, which makes each id from a UUID before a statement (the case
+// on a server "MariaDB pads a short id").
 const CHECKS: Readonly<Record<Table, number>> = {
   everchat_tenant: 0,
   everchat_pick: 0,
@@ -95,6 +96,16 @@ const isReferenceIndex = (table: Table, key: Parsed["keys"][number]) =>
 // `normal` below: the checks of an id's 16 bytes (see `CHECKS`).
 const NO_FILE_CHECK = ["everchat_tenant: (length(id) = 16)", "everchat_chat: (length(uuid) = 16)"]
 
+// Each generated column, by its table and name: SQLite's text of it from
+// `as` on, and the file's from `GENERATED ALWAYS AS` on, each pinned whole,
+// so that a change of either fails. The normal form does not compare them:
+// it reads no `case`, SQLite's form (the page's section 8), and the server
+// shows the file's `case` as `if()`. The two are one meaning: 1 while
+// `ended` is null, else null.
+const GENERATED: Readonly<Record<string, { readonly sqlite: string; readonly file: string }>> = {
+  "everchat_launch.live": { sqlite: "(case when ended is null then 1 end) virtual", file: "(if(`ended` is null,1,NULL)) VIRTUAL" }
+}
+
 // A file's check that the normal form cannot compare, by its name, each with
 // its reason. None today; if more than 8 of the 38 needed it, the rule of the
 // pages would be made narrower instead.
@@ -114,6 +125,14 @@ interface Parsed {
 }
 
 const names = (list: string) => list.split(",").map((one) => one.trim().replace(/^`|`$/g, ""))
+// A key's columns: each name, with ` desc` when the server orders it so. A
+// part of another form (a prefix's length) is given as such, and so differs
+// from each of SQLite's.
+const keyColumns = (list: string) =>
+  list.split(",").map((one) => {
+    const m = /^`(\w+)`( DESC)?$/.exec(one.trim())
+    return m === null ? one.trim() : `${m[1]}${m[2] === undefined ? "" : " desc"}`
+  })
 
 const parse = (text: string): Parsed => {
   const lines = text.split("\n")
@@ -130,7 +149,7 @@ const parse = (text: string): Parsed => {
     let m: RegExpExecArray | null
     if ((m = /^ {2}`(\w+)` (.+)$/.exec(line))) columns.push({ name: m[1]!, definition: m[2]! })
     else if ((m = /^ {2}PRIMARY KEY \((.+)\)$/.exec(line))) primary.push(...names(m[1]!))
-    else if ((m = /^ {2}(UNIQUE )?KEY `(\w+)` \((.+)\)$/.exec(line))) keys.push({ name: m[2]!, unique: m[1] !== undefined, columns: names(m[3]!) })
+    else if ((m = /^ {2}(UNIQUE )?KEY `(\w+)` \((.+)\)$/.exec(line))) keys.push({ name: m[2]!, unique: m[1] !== undefined, columns: keyColumns(m[3]!) })
     else if ((m = /^ {2}CONSTRAINT `(\w+)` FOREIGN KEY \(([^)]+)\) REFERENCES `(\w+)` \(([^)]+)\)( ON DELETE CASCADE)?$/.exec(line))) {
       references.push({ name: m[1]!, columns: names(m[2]!), table: m[3]!, to: names(m[4]!), cascade: m[5] !== undefined })
     } else if ((m = /^ {2}CONSTRAINT `(\w+)` CHECK \((.+)\)$/.exec(line))) checks.push({ name: m[1]!, text: m[2]! })
@@ -149,13 +168,29 @@ const files = Object.fromEntries(
 ) as Record<Table, string>
 const parsed = Object.fromEntries(TABLES.map((table) => [table, parse(files[table])])) as Record<Table, Parsed>
 
-test("the directory holds .skeema and one file <name>.sql for each name of TABLES, and nothing else; skeema's tree holds only it and its .skeema; TABLES is SQLite's tables in their order", () => {
+// The tables that SQLite's schema makes, read from the database made in
+// memory, never from a statement's text (a table may be made in any form of
+// text): each row of `sqlite_schema` of the type `table`, in the order of
+// their making, with its name and its text, but SQLite's own (a name that
+// begins `sqlite_`). The one reader of that list, for the cases that read
+// it.
+const madeTables = (): Array<{ readonly name: string; readonly sql: string }> => {
+  const db = new Database(":memory:")
+  try {
+    for (const statement of schema) db.run(statement)
+    return db.query<{ name: string; sql: string }, []>("select name, sql from sqlite_schema where type = 'table' order by rowid").all()
+      .filter((table) => !table.name.startsWith("sqlite_"))
+  } finally {
+    db.close()
+  }
+}
+
+test("the directory holds .skeema and one file <name>.sql for each name of TABLES, and nothing else; skeema's tree holds only it and its .skeema; TABLES is the tables of SQLite's schema made in memory (sqlite_schema), in the order of their making", () => {
   expect(fs.readdirSync(SCHEMA_DIR).sort()).toEqual([".skeema", ...TABLES.map((table) => table + ".sql")].sort())
   // `schema/mariadb/` is skeema's tree: the server's `.skeema` and the
   // schema's directory. The seed is beside it (`schema/mariadb-admin/`).
   expect(fs.readdirSync(path.dirname(SCHEMA_DIR)).sort()).toEqual([".skeema", "everchat"])
-  const sqlite = schema.flatMap((statement) => /^create table (\w+) \(/.exec(statement)?.[1] ?? [])
-  expect<ReadonlyArray<string>>([...TABLES]).toEqual(sqlite)
+  expect<ReadonlyArray<string>>([...TABLES]).toEqual(madeTables().map((table) => table.name))
   expect(TABLES.length).toBe(19)
 })
 
@@ -347,7 +382,9 @@ const normal = (text: string, dialect: Dialect): string => {
 
 // Each `check (...)` of an SQLite `create table` text, in its order: the
 // text in its parentheses. A quote opens or closes a quoted text (its `''`
-// closes and opens one), in which no word and no parenthesis counts.
+// closes and opens one), in which no word and no parenthesis counts. The
+// text holds no comment, which this reader does not know (the case "SQLite's
+// text of each table holds no comment").
 const checksOf = (statement: string): Array<string> => {
   const out: Array<string> = []
   let quoted = false
@@ -368,6 +405,30 @@ const checksOf = (statement: string): Array<string> => {
   return out
 }
 
+// The text of a generated column of an SQLite `create table` text, from
+// `as` on to the end of the column's definition (a `,` or the table's `)`
+// out of each parenthesis and quoted text), or a text that says it is not
+// found. The text holds no comment, which this reader does not know (an `as`
+// in a comment would be read as the column's): the case "SQLite's text of
+// each table holds no comment".
+const generatedOf = (statement: string, column: string): string => {
+  const m = new RegExp(`[(,]\\s*${column}\\s[^,]*?\\bas\\s*(?=\\()`, "i").exec(statement)
+  if (m === null) return `(no text of the generated column ${column})`
+  const from = m.index + m[0].length
+  let depth = 0
+  let quoted = false
+  let end = from
+  for (; end < statement.length; end++) {
+    const one = statement[end]
+    if (one === "'") quoted = !quoted
+    else if (quoted) continue
+    else if (one === "(") depth++
+    else if (one === ")" && --depth < 0) break
+    else if (one === "," && depth === 0) break
+  }
+  return statement.slice(from, end).trim()
+}
+
 // SQLite's schema, made in memory, read by its pragmas, and its checks from
 // each table's text.
 const sqlite = () => {
@@ -381,20 +442,39 @@ const sqlite = () => {
     keys: Array<string>
     unnamed: Array<string>
     checks: Array<string>
+    generated: Record<string, string>
   }> = {}
   for (const table of TABLES) {
-    const columns = db.query<{ name: string; notnull: number; pk: number; dflt_value: string | null }, []>(`pragma table_xinfo(${table})`).all()
+    const columns = db.query<{ name: string; notnull: number; pk: number; dflt_value: string | null; hidden: number }, []>(`pragma table_xinfo(${table})`).all()
+    // A column's own collation: that of an index of the column alone with
+    // none of its own, made and dropped here.
+    const own = (column: string) => {
+      db.run(`create index everchat_probe on ${table} (${column})`)
+      const coll = db.query<{ coll: string }, []>("pragma index_xinfo(everchat_probe)").all()[0]!.coll
+      db.run("drop index everchat_probe")
+      return coll
+    }
     // Each index but the primary key's (compared as the primary key): its
     // name (SQLite's own key of a `unique` by `UNIQUE_NAMES`), whether it is
-    // unique, its columns in order; a partial index says so, and no file has
-    // one.
+    // unique, its key's columns in order (`pragma index_xinfo`), each with
+    // ` desc` when the index orders it so and with its collation when it is
+    // not the column's own (a file's key has no collation of its own, so
+    // such a column differs from each file's); a partial index says so, and
+    // no file has one. A collation's name has no case (SQLite takes `binary`
+    // and `BINARY` as one, and the pragma gives the name as the text spelled
+    // it): it is compared and written in lower case.
     const unnamed: Array<string> = []
     const keys = db.query<{ name: string; unique: number; origin: string; partial: number }, []>(`pragma index_list(${table})`).all()
       .filter((index) => index.origin !== "pk")
       .map((index) => {
-        const on = db.query<{ seqno: number; name: string | null }, []>(`pragma index_info(${index.name})`).all()
+        const on = db.query<{ seqno: number; name: string | null; desc: number; coll: string; key: number }, []>(`pragma index_xinfo(${index.name})`).all()
+          .filter((column) => column.key === 1)
           .sort((a, b) => a.seqno - b.seqno)
-          .map((column) => column.name ?? "(an expression)")
+          .map((column) => {
+            if (column.name === null) return "(an expression)"
+            const coll = column.coll.toLowerCase() === own(column.name).toLowerCase() ? "" : ` collate ${column.coll.toLowerCase()}`
+            return `${column.name}${column.desc ? " desc" : ""}${coll}`
+          })
           .join(", ")
         let name = index.name
         if (index.origin === "u") {
@@ -423,12 +503,26 @@ const sqlite = () => {
       defaults: columns.map((column) => `${table}.${column.name}: ${column.dflt_value ?? "none"}`),
       keys,
       unnamed,
-      checks: checksOf(text).map((check) => normal(check, "sqlite"))
+      checks: checksOf(text).map((check) => normal(check, "sqlite")),
+      // pragma table_xinfo: `hidden` 2 is a virtual generated column, 3 a
+      // stored one.
+      generated: Object.fromEntries(columns.filter((column) => column.hidden === 2 || column.hidden === 3).map((column) => [`${table}.${column.name}`, generatedOf(text, column.name)]))
     }
   }
   db.close()
   return out
 }
+
+// No reader of SQLite's texts (`checksOf`, `generatedOf`) takes a comment
+// off: such a reader must know every form of a quote, and a wrong one passes
+// in silence. A comment changes nothing that SQLite reads, so none may be
+// there; a `--` or a `/*` in a quoted text fails too. Each table that the
+// database holds is read (`madeTables`), one of `TABLES` or not.
+test("SQLite's text of each table holds no comment (no -- and no /*, in a quoted text too): the readers of its checks and of its generated columns do not know one", () => {
+  // Each table whose text holds a comment's mark, with the mark.
+  const found = madeTables().flatMap((table) => ["--", "/*"].filter((mark) => table.sql.includes(mark)).map((mark) => `${table.name}: ${mark}`))
+  expect(found).toEqual([])
+})
 
 test("each table's columns with not null, its primary key and its references are SQLite's, but for the differences named", () => {
   const lite = sqlite()
@@ -448,6 +542,21 @@ test("each table's columns with not null, its primary key and its references are
     const [table, column] = name.split(".") as [Table, string]
     expect([name, / NOT NULL/.test(parsed[table].columns.find((one) => one.name === column)!.definition), lite[table]!.columns.includes(column)]).toEqual([name, true, true])
   }
+  // Each generated column, of SQLite's or of a file, is one of `GENERATED`,
+  // with SQLite's text and the file's.
+  const fileGenerated = Object.fromEntries(
+    TABLES.flatMap((table) =>
+      parsed[table].columns.flatMap((column) => {
+        const m = /GENERATED ALWAYS AS (.+)$/.exec(column.definition)
+        return m === null ? [] : [[`${table}.${column.name}`, m[1]!] as const]
+      })
+    )
+  )
+  const liteGenerated = Object.assign({}, ...TABLES.map((table) => lite[table]!.generated)) as Record<string, string>
+  const generated = Object.fromEntries(
+    [...new Set([...Object.keys(liteGenerated), ...Object.keys(fileGenerated)])].map((name) => [name, { sqlite: liteGenerated[name] ?? "(none)", file: fileGenerated[name] ?? "(none)" }])
+  )
+  expect(generated).toEqual(GENERATED)
 })
 
 test("each column's default is SQLite's (pragma table_xinfo); the server's DEFAULT NULL of a column that may be null is none", () => {
@@ -653,8 +762,40 @@ const REVIEWED = [
   "a < b in (0,1)"
 ]
 const FIXED = [...new Set([...OPERATORS.flatMap((first) => OPERATORS.map((second) => pairText(first, second))), ...REVIEWED])]
-// The texts that each engine must accept and `normal` read: the finding's.
-const MUST_COMPARE = ["a = b in (0,1)", "a <> b in (0,1)", "a < b in (0,1)", "a = (b in (0,1))"]
+// The texts that each engine must accept and `normal` read: the finding's,
+// and `not a = b`, which a `not` that read only its operand would throw on.
+const MUST_COMPARE = ["a = b in (0,1)", "a <> b in (0,1)", "a < b in (0,1)", "a = (b in (0,1))", "not a = b"]
+
+// The fixed texts that each engine refuses, and those that it accepts and
+// the normal form throws on, in the order of `FIXED`, each list compared
+// whole: a text that the normal form comes to throw on (a fault that fails
+// closed, which no comparison sees) changes a list, as does one that it
+// comes to read.
+const FIXED_REFUSED: Readonly<Record<Dialect, ReadonlyArray<string>>> = {
+  // The left side of an `in` holds no `is` but in parentheses (see `LEVELS`).
+  mariadb: ["a is null in (0,1)", "a is not null in (0,1)"],
+  sqlite: []
+}
+const FIXED_THROWN: Readonly<Record<Dialect, ReadonlyArray<string>>> = {
+  mariadb: [],
+  // SQLite binds <, <=, > and >= tighter than `is` and `in` (`LEVELS`): the
+  // normal form takes none of those signs after an `is null`, an `is not
+  // null` or an `in`.
+  sqlite: [
+    "a is null < b",
+    "a is null <= b",
+    "a is null > b",
+    "a is null >= b",
+    "a is not null < b",
+    "a is not null <= b",
+    "a is not null > b",
+    "a is not null >= b",
+    "a in (0,1) < b",
+    "a in (0,1) <= b",
+    "a in (0,1) > b",
+    "a in (0,1) >= b"
+  ]
+}
 
 // Two lists of values are the same: null only where null, each other value
 // as a text.
@@ -663,19 +804,21 @@ const same = (a: ReadonlyArray<string | null>, b: ReadonlyArray<string | null> |
 
 // One engine's reading of the texts of one dialect, by relation 1: `values`
 // gives a text's values, or undefined when the engine refuses it. Gives
-// each text compared with its normal form and the engine's values of that
-// form (for relation 2), the counts, and each fault of relation 1 (with the
-// seed or "fixed", and the text).
+// each text compared with its normal form, with the seed or "fixed" and the
+// engine's values of that form (for relation 2), the counts, the fixed texts
+// refused and thrown on, and each fault of relation 1 (with the seed or
+// "fixed", and the text).
 interface Reading {
-  readonly compared: Map<string, { readonly normal: string; readonly values: ReadonlyArray<string | null> }>
+  readonly compared: Map<string, { readonly from: string; readonly normal: string; readonly values: ReadonlyArray<string | null> }>
   readonly counts: Record<string, { compared: number; thrown: number; refused: number }>
+  readonly fixed: { readonly refused: Array<string>; readonly thrown: Array<string> }
   readonly faults: Array<string>
 }
 const readAll = async (
   dialect: Dialect,
   values: (text: string) => Promise<ReadonlyArray<string | null> | undefined>
 ): Promise<Reading> => {
-  const reading: Reading = { compared: new Map(), counts: {}, faults: [] }
+  const reading: Reading = { compared: new Map(), counts: {}, fixed: { refused: [], thrown: [] }, faults: [] }
   const sets: Array<[string, ReadonlyArray<string>]> = [["fixed", FIXED], ...SEEDS.map((seed): [string, ReadonlyArray<string>] => [String(seed), randomTexts(seed, dialect)])]
   for (const [from, texts] of sets) {
     const count = (reading.counts[from] = { compared: 0, thrown: 0, refused: 0 })
@@ -683,6 +826,7 @@ const readAll = async (
       const engine = await values(text)
       if (engine === undefined) {
         count.refused++
+        if (from === "fixed") reading.fixed.refused.push(text)
         continue
       }
       let form: string
@@ -690,6 +834,7 @@ const readAll = async (
         form = normal(text, dialect)
       } catch {
         count.thrown++
+        if (from === "fixed") reading.fixed.thrown.push(text)
         continue
       }
       count.compared++
@@ -697,17 +842,19 @@ const readAll = async (
       if (!same(engine, again)) {
         reading.faults.push(`${dialect} ${from}: ${JSON.stringify(text)} gives ${JSON.stringify(engine)}, its normal form ${JSON.stringify(form)} ${again === undefined ? "is refused" : "gives " + JSON.stringify(again)}`)
       }
-      if (again !== undefined) reading.compared.set(text, { normal: form, values: again })
+      if (again !== undefined) reading.compared.set(text, { from, normal: form, values: again })
     }
   }
   return reading
 }
 
-// The checks of `readAll`'s counts: each seed's texts compared, and the
-// texts that must be.
+// The checks of `readAll`'s counts: each seed's texts compared, the texts
+// that must be, and the fixed texts refused and thrown on.
 const expectEnough = (reading: Reading, dialect: Dialect) => {
   for (const seed of SEEDS) expect([dialect, seed, reading.counts[String(seed)]!.compared >= ENOUGH]).toEqual([dialect, seed, true])
   expect([dialect, MUST_COMPARE.filter((text) => !reading.compared.has(text))]).toEqual([dialect, []])
+  expect([dialect, "refused", reading.fixed.refused]).toEqual([dialect, "refused", [...FIXED_REFUSED[dialect]]])
+  expect([dialect, "thrown on", reading.fixed.thrown]).toEqual([dialect, "thrown on", [...FIXED_THROWN[dialect]]])
 }
 
 // SQLite in memory with the rows of `GRID`, and its values of a text.
@@ -863,10 +1010,10 @@ for (const server of PATHS) {
               // Relation 2: each normal form read, in the other engine.
               const faults: Array<string> = []
               for (const [reading, dialect, other] of [[mariaReading, "mariadb", lite.values], [liteReading, "sqlite", maria]] as const) {
-                for (const [text, { normal: form, values }] of reading.compared) {
+                for (const [text, { from, normal: form, values }] of reading.compared) {
                   const there = yield* Effect.promise(async () => other(form))
                   if (!same(values, there)) {
-                    faults.push(`${dialect}: ${JSON.stringify(text)}, normal form ${JSON.stringify(form)}: ${dialect} gives ${JSON.stringify(values)}, the other ${there === undefined ? "refuses it" : "gives " + JSON.stringify(there)}`)
+                    faults.push(`${dialect} ${from}: ${JSON.stringify(text)}, normal form ${JSON.stringify(form)}: ${dialect} gives ${JSON.stringify(values)}, the other ${there === undefined ? "refuses it" : "gives " + JSON.stringify(there)}`)
                   }
                 }
               }

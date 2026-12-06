@@ -714,7 +714,11 @@ export class Store extends Context.Service<Store, Reading & {
   readonly launch: Launch
 
   // Runs `effect` as one transaction. If it fails, nothing that it wrote
-  // stays.
+  // stays. A store may run `effect` more than once, each run in its own
+  // transaction, and all but the last rolled back whole: so `effect` holds
+  // the store's calls and pure values only, and what the caller does
+  // outside the store (a publish, a message to another fiber, a change of
+  // its own state) goes after the transaction.
   transaction<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | StoreError, R>
 
   setPick(pick: Pick): Effect.Effect<void, StoreError>

@@ -1,12 +1,14 @@
 `packages/mariadb/` (`@everchat/mariadb`): the store on MariaDB, for a hosted
 deployment (`docs/design.md`, "The database"). Today it holds the driver's
-client, the list of the schema's tables and the start's check of a schema
-against its files; the schema itself is `schema/mariadb/` at the root ("The
-schema's files"). The root `AGENTS.md` holds the rules for every file.
+client, the store's client over it, the store on MariaDB (its dialect of
+the shared store and the layers of `Chats`), the list of the schema's
+tables and the start's check of a schema against its files; the schema
+itself is `schema/mariadb/` at the root ("The schema's files"). The root
+`AGENTS.md` holds the rules for every file.
 
 ## Files and entries
 
-- `packages/mariadb/` (`@everchat/mariadb`): the store on MariaDB. Its four
+- `packages/mariadb/` (`@everchat/mariadb`): the store on MariaDB. Its six
   entries, no `.`:
 - `./check` (`packages/mariadb/src/check.ts`): `check(texts)`, the start's
   check of the schema that the client's connection uses against each
@@ -24,6 +26,21 @@ schema's files"). The root `AGENTS.md` holds the rules for every file.
   before the driver is called. The layer's build runs the driver's
   `select 1`, so a server that does not answer fails it with the driver's
   `SqlError`, not a defect. The password is in no text of that error.
+- `./session` (`packages/mariadb/src/session.ts`): `session(options)`, the
+  store's client ("The store's client"): the layer of `effect`'s
+  `SqlClient` alone, over `client(options)` with the same `Options`, through
+  which every statement of the store goes. It sets each connection's
+  session, sends bytes as bytes and gives the errors the store's classes.
+  Its constants: `SQL_MODE`, `SESSION` (the text that sets a session) and
+  `CONSTRAINTS` (the errors that are a `ConstraintError`); `errnoOf(error)`
+  reads the server's number of an error under its reason.
+- `./store` (`packages/mariadb/src/mariadb.ts`): the store on MariaDB ("The
+  store on MariaDB"): `MARIADB`, MariaDB's `Dialect` of the shared store
+  (`@everchat/sqlite/sql`); `chatsLayerNoDatabase`, the layer of the tag
+  `Chats` over the `SqlClient` in the context (`chatsOf(sql, MARIADB)`);
+  and `chatsLayer(options)`, the same over the store's client
+  (`session(options)`, with its `Options`). No layer of `Store` or `Reads`
+  for one chat of a file: MariaDB serves only through `Chats`.
 - `./tables` (`packages/mariadb/src/tables.ts`): `TABLES`, the names of the
   19 tables, as a constant list in the order of the `create table`
   statements of SQLite's schema (an order in which each table's references
@@ -39,35 +56,48 @@ schema's files"). The root `AGENTS.md` holds the rules for every file.
   `make(server, name)`, which makes the schema `name` on a server of
   `tests/server.ts` (as its root), runs each table's file in the order of
   `TABLES` with `foreign_key_checks = 1`, then the seed.
+- `packages/mariadb/tests/harness.ts` (no entry): `mariadbHarness()`, the
+  `Harness` of the store's contract on MariaDB, with `open(server)` and
+  `close()` of the server that its new places are on ("The contract on
+  MariaDB"). It makes a schema from `texts()` and `seed()` itself, on its
+  own connection.
 - The tests of one module sit next to it, in `packages/mariadb/src/`; the
   helper's own tests are `packages/mariadb/tests/server.test.ts`. The tests
   of the schema's files are `packages/mariadb/src/tables.test.ts`, and those
-  of the start's check `packages/mariadb/src/check.test.ts`.
+  of the start's check `packages/mariadb/src/check.test.ts`, and those of
+  the store's client `packages/mariadb/src/session.test.ts`, and those of
+  the store `packages/mariadb/src/mariadb.test.ts`. The store's contract
+  runs on MariaDB in `packages/mariadb/src/store.test.ts` (the store's
+  cases and the reads' cases) and `packages/mariadb/src/tenant.test.ts`
+  (the cases of two tenants, and MariaDB's own: the shape and the
+  cascade).
 
 ## What it is not
 
 Each of these is a later bead of the plan of the store on MariaDB
 (ec-dwjz):
 
-- No store yet. The shared store is `@everchat/sqlite`'s entry `./sql`,
-  with MariaDB's dialect. The client sets nothing of the session and holds
-  no SQL.
+- No SQL of the store of its own. The shared store is `@everchat/sqlite`'s
+  entry `./sql`; the package gives it MariaDB's dialect (`./store`). The
+  driver's client (`./client`) sets nothing of the session; the store's
+  client (`./session`) sets it, and holds no SQL of the store and no
+  dialect.
 - No store calls the start's check yet: the store's layer will, at its
   build.
 - No config yet: the caller names the socket, the user and the schema.
-- No lease yet, and no stage rule.
+- No lease yet, and no stage rule: two processes on one chat are not
+  refused yet ("The store on MariaDB").
 - No host and port: a connection over TCP needs TLS, which comes with the
   config. So a socket's path that is not absolute is refused, since the
   driver takes an empty one as TCP to port 3306 with no TLS.
 
 ## Its imports
 
-The package's code imports `effect`, `@effect/sql-mysql2` and, when a later
-bead needs them, `@everchat/core` and the shared store
-(`@everchat/sqlite/sql`), and nothing else: no other file of sqlite (not
-its layers over a file, not its driver), nothing of local, openai,
-codemode, the server, mcp or wakeups, and no module of Bun or of Node.
-`tools/graph.ts` holds it:
+The package's code imports `effect`, `@effect/sql-mysql2`, `@everchat/core`
+and the shared store (`@everchat/sqlite/sql`), and nothing else: no other
+file of sqlite (not its layers over a file, not its driver), nothing of
+local, openai, codemode, the server, mcp or wakeups, and no module of Bun
+or of Node. `tools/graph.ts` holds it:
 
 - The package's files (not its tests) may import no built-in module.
 - They may reach only `packages/core/` and `packages/sqlite/src/sql.ts`,
@@ -171,8 +201,9 @@ set of files at the root of the repository, not in the package:
   SQLite's checks of an id's 16 bytes (`everchat_tenant.id`,
   `everchat_chat.uuid`) have none, a difference from SQLite: on MariaDB the
   schema does not hold an id's 16 bytes. A value of more than 16 bytes is
-  refused; a shorter one is stored with zero bytes after it, with no error,
-  and a check cannot see it. The length is held by the store's edge, which
+  refused in strict mode, which the store's session sets; a shorter one is
+  stored with zero bytes after it, with no error, and a check cannot see
+  it. The length is held by the store's edge, which
   makes each id from a UUID before a statement. No view, no trigger.
 - `schema/mariadb-admin/` holds the administrator's statements that are
   rows or rights, beside `skeema`'s tree (whose `lint` warns of a file of
@@ -212,6 +243,166 @@ names of SQLite's own keys of a `unique`, the server's index of a
 reference, and SQLite's two checks of an id's 16 bytes. A person still
 reads by eye, at a change of the schema, each named difference and the
 page's words on the two texts ("Two DDL texts").
+
+## The store's client
+
+Every statement of the store on MariaDB goes to the server through
+`session(options)` (`src/session.ts`), the layer of `effect`'s `SqlClient`
+alone, made with `SqlClient.make` over the driver's connections (its
+`reserve`, one connection of the pool for each statement outside a
+transaction and one for each transaction) and with the driver's compiler.
+The driver's own tag is not given out, so no statement goes around it, the
+transaction's `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints included. The
+shared store (`@everchat/sqlite/sql`) has one form for both databases; this
+layer holds what MariaDB's driver does otherwise. Its rules:
+
+- **The session (R13).** Each connection that runs a statement of the layer
+  has, before it: `sql_mode` exactly
+  `STRICT_ALL_TABLES,SIMULTANEOUS_ASSIGNMENT,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION`
+  (`SQL_MODE`; the server writes the words in its own order),
+  `sql_quote_show_create = 1`, `time_zone = '+00:00'`, and the isolation
+  REPEATABLE READ. It holds for every connection of a full pool, for one
+  that the pool makes later (after one was lost), and inside a transaction.
+  The layer sends `SESSION` (two `set` statements in one text) at a
+  connection's first use, and keeps the connections that have run it, by
+  mysql2's connection of the pool, held weakly: one round trip more at a
+  connection's first use, none after it. A driver whose connection it
+  cannot read so would cost one more round trip for each statement, with
+  the same session. A statement of the store that changes the session sets
+  it back (the start's check does).
+- **Bytes out (R19).** A parameter that is a `Uint8Array` goes to the server
+  as bytes, at any depth that the store gives one: a value of a statement,
+  of `sql.insert`, of `sql.in`. The driver sends a `Buffer` as a blob and
+  another `Uint8Array` as a text of the connection's character set: a
+  binary column stores it the same, but a value alone in a statement is
+  compared under a collation (`A` equals `a`) and comes back as a text. So
+  the layer gives it a `Buffer` over the same memory. A text, a number and null go as the driver sends them.
+- **Bytes back (R19).** A `Buffer` in a row comes back as a plain
+  `Uint8Array`, a copy of its bytes.
+- **The errors' classes (R23).** The reason of the `SqlError` of errors
+  1451 and 1452 (a refused reference) and 4025 (a failed CHECK) is a
+  `ConstraintError`, as SQLite's are to the store's contract; the driver's
+  cause stays under it, with its `errno` and its text (`errnoOf`). Error
+  1062 (a duplicate key) keeps the driver's `UniqueViolation`, the class
+  that SQLite's driver gives a UNIQUE refusal, so the two stores fail
+  alike, its `errno` readable in the same place. Errors 1213
+  (`DeadlockError`), 1205 (`LockTimeoutError`), 1020 (unknown) and each
+  other keep the driver's class, their `errno` readable in the same place.
+- **The transaction (R18).** A transaction of the layer that fails is rolled
+  back, on its own connection, and the pool's next statement runs: after a
+  deadlock (1213, the server's victim), after a lock's wait past the
+  server's `innodb_lock_wait_timeout` (1205, which ends only the statement
+  on the server), and on 11.8 after 1020 (a plain read, another
+  connection's commit, then a locking read of the same row, under
+  `innodb_snapshot_isolation`). On 10.11 the same steps give the new row
+  and no error. A statement of a nested transaction that the server ends
+  with 1213 ends every level around it, at any depth, with that typed
+  failure: no defect, and no `ROLLBACK TO SAVEPOINT` that meets a savepoint
+  that is gone (1305). The clean-up (`ROLLBACK`, `ROLLBACK TO SAVEPOINT`,
+  `RELEASE SAVEPOINT`) is sent only where the server still holds the
+  transaction, and the layer reads no statement's text to know it: a
+  connection that Effect took for a transaction holds the server's
+  transaction, and `SqlClient.make`'s `isTransaction` gives yes (whatever
+  text began it, `BeginTransaction` too), until an error that ends the
+  whole transaction (1213, 1020) comes on that connection; from then it
+  gives no, until the connection goes back to the pool, and its next taking
+  starts with yes. Nothing after the end: in the same taking, a statement
+  after such an error is not sent, and fails with the error that ended the
+  transaction, so a body that catches a deadlock and goes on writes
+  nothing outside a transaction, the `COMMIT` is not sent, and the
+  transaction fails with that error. What the server does, on 10.11 and
+  11.8: 1213 rolls the whole transaction back, its savepoints too; 1205
+  (with the server's default `innodb_rollback_on_timeout` off) takes back
+  the statement alone, and keeps the transaction and its savepoints, so
+  the clean-up is sent; on 11.8, 1020 rolls the whole transaction back, as
+  1213 does.
+
+It holds no statement of the store, no dialect and no `Chats`, no limit of
+a lock's wait of its own (the server's holds), and no TCP and no TLS.
+
+## The store on MariaDB
+
+`src/mariadb.ts` gives the shared store (`@everchat/sqlite/sql`, its one
+form for both databases: `packages/sqlite/AGENTS.md`, "The one form")
+MariaDB's `Dialect`, `MARIADB`, and the tag `Chats` over it: a hosted
+deployment's chats are made, opened and read on a MariaDB server through
+`Chats`, and only through it. Its rules:
+
+- **`forUpdate`** is ` for update`: the select of the keys that an update
+  then changes locks them.
+- **`pickOf`** gives a pick's id: a select of the id by its four columns;
+  with no row, a plain insert, then the select; when that insert fails
+  with 1062 (read by its `errno`, under the driver's `UniqueViolation`),
+  the pick came in from another connection. With no transaction of the
+  client open, the select runs again as a locking read (` lock in share
+  mode`) and gives its id. Inside a transaction it fails with `PickRaced`
+  (of the shared store) and sends no statement more: the transaction's
+  snapshot is older than the other's commit, so its plain reads find no
+  row of the pick (on 10.11 a read that joins it gives none), and on 11.8
+  each reference to the row (the check of a foreign key at the write's
+  insert or update, a locking read of it) fails with 1020. The write then
+  fails having written nothing (1062 ends only its statement), and the
+  shared store runs its outermost transaction once more, whose snapshot
+  has the pick (`packages/sqlite/AGENTS.md`, "The one form"). Never
+  `insert ignore` (it cuts a text with no error), never `on duplicate key
+  update` (the rights of a hosted deployment's user refuse it).
+- **`putView`** writes a view's row by its key `(chat, name)`: an update by
+  the key; when the key matched no row, an insert; when that insert fails
+  with 1062, the update again. "No row" is the count of the rows that the
+  key matched (the driver's `affectedRows`, under mysql2's default flag
+  `FOUND_ROWS`), not of the rows that changed: a second write of the same
+  values is one update, leaves one row and gives no error.
+- **`version`** fails with a `StoreError` that says that the store on
+  MariaDB has no such number (`Reads.version` is SQLite's `data_version`).
+- **`ownerLive`** is always false: a launch that is not ended is of an
+  owner that lost the chat, and `open` closes it as a crash and takes the
+  chat, with no probe of a pid or a host. The lease makes this true for
+  two processes.
+- **`beforeWrite`**, given a chat, is one statement, the first of each
+  write's transaction: `select id from everchat_chat where id = ? and
+  tenant = ? for update`, the lock of the chat's row by its id and its
+  tenant. With no such row it fails with a `StoreError` (op `lock`: the
+  chat is not there), and the write writes nothing. Given null (the
+  launch's transaction of `open`, and `Chats.make`) it sends no statement:
+  the lease's epoch, by a locking read, comes there with the lease, before
+  the chat's lock.
+- **An id.** The schema does not hold an id's 16 bytes (`binary(16)` pads a
+  short value; "The schema's files"). The store's edge does: `Chats.make`,
+  `Chats.store` and `Chats.reads` take a tenant and a chat as texts and
+  make 16 bytes only of a UUID (`parsed` of the shared store). A tenant
+  that is no UUID fails `make` with its `StoreError`, and `store` and
+  `reads` with `NoChat`, and writes no row.
+
+Why the normal work does not meet 1020 (on 11.8, a locking read of a row
+that changed after the transaction's snapshot): each write of the store
+takes the chat's lock as its first statement, so the writes of one chat
+run one after another; a locking read makes no snapshot, and each write's
+first plain read comes after the lock, when the write before it has
+committed. `pendCall`, `tellApproval` and `fireWake` read with a plain
+select before their locking select: 20 calls of each at once on one chat
+give the answers of the same calls one after the other, with no error of
+the server.
+
+What the first version does not have:
+
+- No lease: two processes on one chat are not refused yet; the second
+  closes the first's launch as a crash and takes the chat.
+- No second run of a transaction after 1020, 1213 or 1205: the write fails
+  with a `StoreError` whose cause holds the server's error, and wrote
+  nothing. A lock's wait is the server's `innodb_lock_wait_timeout`. The
+  one exception is a pick's race (`pickOf`, `PickRaced`): the outermost
+  transaction of the write (a member of the store with no transaction of
+  the client open around it, the store's `transaction`, a launch,
+  `Chats.make`) runs again, each of its statements and each effect of its
+  body, at most three runs in all, with no wait between them: a run can
+  meet the race of another pick than the run before it (a body that
+  brings two new picks). A third run that fails so ends the write with
+  the member's `StoreError` over `PickRaced`. Inside a transaction that is
+  not the store's own, the write runs once and fails with its
+  `StoreError` over `PickRaced`.
+- No limit `store` (SQLite's `Database.Limits`): a call waits as long as
+  the server's own waits.
+- No start's check at the layer's build yet, and no config.
 
 ## The start's check
 
@@ -294,11 +485,104 @@ driver's `SqlError`, passed on.
   option is not compared, by design: rows move it. It reads no seed: the
   rows are `KINDS`.
 
+## The contract on MariaDB
+
+The store's contract (`packages/sqlite/AGENTS.md`, "The contract's
+suites") runs on the store on MariaDB from the same text as on SQLite:
+`src/store.test.ts` runs `storeCases1`, `storeCases2` and `readsCases`, in
+that order, and `src/tenant.test.ts` runs `tenantCases`, each with the
+harness of `tests/harness.ts`, on each server that `EVERCHAT_MARIADB`
+names: one server for each version for a file, started in a `describe`'s
+`beforeAll` and stopped in its `afterAll`, the versions one after the
+other.
+
+- **The harness.** A place is a schema's name, random, of the test (`t_`
+  and 16 hexadecimal digits). `newFile()` only gives the name; the schema
+  is made at the place's first use by another member: each table's file in
+  the order of `TABLES`, then the seed. `withStore(place, effect, opts)`:
+  the place's one tenant and one chat, made by its first launch as SQLite's
+  local layers make them (`Chats.make` with a fixed tenant and
+  `opts.pick`), then `Chats.store` with `opts.launch`, in one scope;
+  `withChats` gives `Chats` over the place; `withReads` gives `Chats.reads`
+  of the place's one chat. `alive` is not read: the store on MariaDB has
+  no probe of a pid. `rows` and `write` are plain SQL in the place as the
+  server's root, a blob back as a `Uint8Array` and a DECIMAL (a `sum`) as a
+  number; `copy(from)` is a new schema from the files with every row of
+  `from`, ids too, each table's rows in the order of `TABLES` with the
+  check of references on. `has.version` is false.
+- **The cost.** No client process for each call. For each server the
+  harness keeps one connection of the driver as root, with the store's
+  session (`SESSION`), for `rows`, `write`, `copy` and the making of a
+  schema, its calls one after another; each `withStore`, `withChats` and
+  `withReads` builds a store's layer (its pool) for the place, closed when
+  the call ends.
+- **The server's storage.** Once for each server, after its start and
+  before its first schema, the harness sets dynamic global variables that
+  change only where and when the server writes to the disk, never what a
+  statement answers or refuses (no `sql_mode`, isolation, lock's wait,
+  character set, collation or check of keys): `STORAGE` of
+  `tests/harness.ts`. Each gained a measured time on both versions (two
+  rounds at a load average of about 30): `innodb_file_per_table = 0` (the
+  tables in the system tablespace, so a `create table` makes no `.ibd`
+  file of its own; each table still writes its `.frm`, and the schema its
+  `db.opt`: a schema in 306 and 157 ms in place of 513 and 277 ms on 10.11, a copy in
+  312 and 204 ms in place of 744 and 255 ms; 11.8 alike), and
+  `innodb_flush_log_at_trx_commit = 0` (the log flushed about once a
+  second, not at each commit: an append of the store in 1.2 to 2.5 ms in
+  place of 3.2 to 4.2 ms, on both). `sync_frm = 0` gained nothing, and is
+  not set. With both, `src/store.test.ts` took 85 s on 10.11 and 68 s on
+  11.8 (the suites' comparison of a wake-up's states, which makes a schema
+  for each of its 100 seeds, 63 s and 52 s), and `src/tenant.test.ts` 64 s
+  and 67 s.
+- **Two versions, one harness.** The suites keep their harness in a
+  module's variable (`store1.ts`'s helpers read the one that `storeCases1`
+  set; `tenant.ts` keeps its databases in `alone` and `both`), so a test
+  file gives them one `Harness` for every server. Each call goes to the
+  server of its place; `newFile()` names a place on the server that the
+  running `describe`'s `beforeAll` opened (`open`), and its `afterAll`
+  closes that connection (`close`) before the server stops. Each version's
+  `describe` registers the suites once, and its name holds the version.
+- **Every case runs.** No case of a suite is skipped, cut or made weaker
+  for MariaDB, but the one that `h.has.version` skips (the reads'
+  `version`). The names that `bun test` runs for each file on one version
+  are the names of the suites on SQLite (the JUnit report of
+  `packages/sqlite/src/store.test.ts` and `tenant.test.ts`, less the cases
+  that stay SQLite's), and in `src/tenant.test.ts` MariaDB's own two: the
+  shape (`information_schema` of a fresh schema gives the suite's `shape`)
+  and the cascade (the root's delete of tenant A, on the database of two
+  tenants, leaves no row of A's chats, keeps every row of B and the shared
+  lists).
+- **The suites, for both databases.** A suite's SQL names a word that
+  MariaDB reserves by a qualified name (`w.call`, with the table's alias:
+  `call` is reserved), as the shared store's statements do. A failure that
+  a suite compares between two databases, when its cause is the database's
+  error (a `SqlError`), holds its class only (the error's `_tag` and `op`,
+  and the reason's `_tag`) and no text of the driver: MariaDB's text of a
+  duplicate key holds the key's values, the chat's row number among them.
+- **What is not proved here.** The user of every connection is the
+  server's root: the rights of a hosted deployment's user (its DELETE and
+  UPDATE, `docs/schema.html`, section 1) are the next batch's. No lease:
+  two processes on one chat are not refused, so the suites' live launches
+  of other chats prove only that a store does not touch them.
+
 ## Its check
 
 The scoped check of the package (the root `AGENTS.md`, "Checks"):
 `just scoped packages/mariadb/src/check.test.ts
-packages/mariadb/src/client.test.ts packages/mariadb/src/tables.test.ts
-packages/mariadb/tests/server.test.ts`, where the cases on a server skip.
+packages/mariadb/src/client.test.ts packages/mariadb/src/compare.test.ts
+packages/mariadb/src/mariadb.test.ts packages/mariadb/src/session.test.ts
+packages/mariadb/src/store.test.ts packages/mariadb/src/tables.test.ts
+packages/mariadb/src/tenant.test.ts packages/mariadb/tests/server.test.ts`,
+where the cases on a server skip. `src/compare.test.ts` is the comparison
+of the two stores.
+The cases of the store (`src/mariadb.test.ts`) are all on a server: one of
+each version for the file, a schema of the files for each case; the case
+of the lock's wait sets `innodb_lock_wait_timeout = 1` globally before
+its layer is built, and sets it back after it. The cases of the store's client
+(`src/session.test.ts`) are all on a server: one of each version for the
+file, with `innodb_lock_wait_timeout = 1` set globally before a layer is
+built. The cases of the contract (`src/store.test.ts`,
+`src/tenant.test.ts`) are all on a server: one of each version for the
+file ("The contract on MariaDB").
 `just check` checks the types of its program. `just test-mariadb` runs them
 all on the two servers.

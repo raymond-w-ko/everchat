@@ -6,6 +6,8 @@
   "exports": {
     "./check": "./src/check.ts",
     "./client": "./src/client.ts",
+    "./session": "./src/session.ts",
+    "./store": "./src/mariadb.ts",
     "./tables": "./src/tables.ts",
     "./testing": "./tests/server.ts"
   },

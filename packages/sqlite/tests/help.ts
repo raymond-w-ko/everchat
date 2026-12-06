@@ -1,8 +1,8 @@
 // Shared parts of the tests of the store, and of the packages that need a
 // real store in their tests: a new home, a launch, a run of an effect with
-// the store or with the tag of a deployment, and reads and writes straight
-// to the file. `harness` gives them to the contract's suites
-// (`./contract/`), as SQLite's harness.
+// the store, with the tag of a deployment or with the reads, and reads and
+// writes straight to the file. `harness` gives them to the contract's
+// suites (`./contract/`), as SQLite's harness.
 
 import { Database as Sqlite } from "bun:sqlite"
 import { afterAll } from "bun:test"
@@ -11,8 +11,8 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import * as Database from "../src/database.ts"
-import { chatsLayer, ProcessAlive, storeLayer } from "../src/sqlite.ts"
-import { type Chats, type Options, Store } from "@everchat/core/store"
+import { chatsLayer, ProcessAlive, readsLayer, storeLayer } from "../src/sqlite.ts"
+import { type Chats, type Options, type Reads, Store } from "@everchat/core/store"
 import { type Harness, options } from "./contract/harness.ts"
 
 // Of no database: the harness's file has them, and they are given on here.
@@ -110,6 +110,10 @@ export const withChats = <A, E>(
   return Effect.runPromise(alive === undefined ? run : Effect.provideService(run, ProcessAlive, alive))
 }
 
+// Runs `effect` with the store's reads over `file`, as a second process
+// does: no launch, also while a store has the file.
+export const withReads = <A, E>(file: string, effect: Effect.Effect<A, E, Reads>) => Effect.runPromise(effect.pipe(Effect.provide(readsLayer(file))))
+
 // Reads rows straight from the file, with no store. Use it only when no
 // store has the file open.
 export const rows = <A = Record<string, unknown>>(file: string, query: string): Array<A> => {
@@ -148,6 +152,7 @@ export const harness: Harness = {
   newFile,
   withStore,
   withChats,
+  withReads,
   rows: async (place, query) => rows(place, query),
   write: async (place, statement, params) => write(place, statement, params),
   copy: async (from) => copy(from),

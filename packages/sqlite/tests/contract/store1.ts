@@ -97,7 +97,7 @@ const approvalRow = async (file: string, n: number) =>
 
 // A wake-up's row as the file has it.
 const wakeRow = async (file: string, n: number) =>
-  (await h.rows(file, `select chat, n, text, cron, at, zone, first, turn, call, due, slot, pending, missed, fired, last_turn, settled, failed, stopped, why, stop_call, created, updated from everchat_wake where chat = 1 and n = ${n}`))[0]
+  (await h.rows(file, `select chat, n, text, cron, at, zone, first, turn, w.call, due, slot, pending, missed, fired, last_turn, settled, failed, stopped, why, stop_call, created, updated from everchat_wake w where chat = 1 and n = ${n}`))[0]
 
 const wakeCount = async (file: string) => (await h.rows<{ n: number }>(file, "select count(*) as n from everchat_wake"))[0]!.n
 
@@ -612,7 +612,7 @@ export const storeCases1 = (harness: Harness) => {
       { n: 5, status: "running" },
       { n: 6, status: "pending" }
     ])
-    expect(await h.rows(file, "select n, call, fn, input from everchat_approval where chat = 1 order by n")).toEqual([
+    expect(await h.rows(file, "select n, a.call, fn, input from everchat_approval a where chat = 1 order by n")).toEqual([
       { n: 1, call: 2, fn: "send", input: "{\"to\":\"x\",\"text\":\"hi\"}" },
       { n: 2, call: 6, fn: "send", input: "{\"to\":\"z\"}" }
     ])
@@ -632,7 +632,7 @@ export const storeCases1 = (harness: Harness) => {
     }))
     expect(got.turns).toEqual([1, 2])
     expect([got.approval.turn, got.approval.call]).toEqual([2, got.send])
-    expect(await h.rows(file, "select turn, call from everchat_approval where chat = 1")).toEqual([{ turn: 2, call: got.send }])
+    expect(await h.rows(file, "select turn, a.call from everchat_approval a where chat = 1")).toEqual([{ turn: 2, call: got.send }])
   })
 
   test("pendCall: a call that is not running, a program, a call that waits already and a call that is not there are refused with StoreError, and nothing is written", async () => {
