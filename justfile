@@ -92,15 +92,16 @@ mariadb_118 := "/nix/store/dzxs9nkr6zyqi580gbcivncpz2n7bixl-mariadb-server-11.8.
 # be fetched, it fails with a line that says which: the full check never
 # passes with the servers left out. packages/mariadb/tests/server.ts starts
 # each server on a socket in the test's temporary directory, and stops it.
-# The run's scratch (tools/scratch.sh, which says the whole rule) is a new
+# The run's scratch (tools/scratch.sh, which says the whole rule) is the
+# run's temporary directory, so it holds all that the run writes: a new
 # directory in /dev/shm, a memory file system, when the machine has it
-# writable, and is then the run's temporary directory: the servers' data
-# directories there cost no write to a disk. Else it is under $TMPDIR (or
-# /tmp), which stays the temporary directory, so a socket's path is no
-# longer than with no scratch. It holds the installed data directory of
-# each version (EVERCHAT_MARIADB_TEMPLATES), which each start copies in
-# place of an install of its own. It is removed at the run's end; a run
-# that a SIGKILL left behind is removed by the next run's start. At most
+# writable (the servers' data there costs no write to a disk), else under
+# $TMPDIR (or /tmp), with a socket's path no longer than with no scratch.
+# It holds the installed data directory of each version too
+# (EVERCHAT_MARIADB_TEMPLATES), which each start copies in place of an
+# install of its own. It is removed at the run's end. A run that a SIGKILL
+# left behind is removed by a later run's start, once no process of it is
+# left. At most
 # two test files run at one time (`--parallel=2`, each in a worker process
 # of its own, each file isolated as with `--isolate`); a file starts one
 # server at a time, or more (tests/server.test.ts starts up to three at

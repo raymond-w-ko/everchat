@@ -613,7 +613,7 @@ for (const server of PATHS) {
         process.kill(line, "SIGCONT")
         const ended = await gone(line, 30_000)
         const left = await allGone(root, 30_000)
-        const dirs = fs.readdirSync(root).filter((name) => name.startsWith("mariadb-"))
+        const dirs = fs.readdirSync(root).filter((name) => name.startsWith("m-"))
         const ran = dirs.filter((name) => fs.existsSync(path.join(root, name, "mariadbd.pid")))
         expect(held).toBe("T")
         expect({ ended, left, dirs: dirs.length, ran }).toEqual({ ended: true, left: [], dirs: 1, ran: [] })

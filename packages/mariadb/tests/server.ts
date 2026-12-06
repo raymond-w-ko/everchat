@@ -114,9 +114,12 @@ export const serverPaths = (env: Record<string, string | undefined> = process.en
   (env[VARIABLE] ?? "").split(/\s+/).filter((one) => one !== "")
 
 // The name of the directory that `start` makes for a server under `under`
-// is this, with six characters after it (`fs.mkdtempSync`).
-const PREFIX = "mariadb-"
-const SOCKET = "s.sock"
+// is this, with six characters after it (`fs.mkdtempSync`), and the
+// socket's name in it. Both are short, for the bytes of a socket's path:
+// the run's scratch on a disk (tools/scratch.sh) adds the 11 bytes that
+// they save, from `mariadb-` and `s.sock`.
+const PREFIX = "m-"
+const SOCKET = "s"
 
 // The socket's path that `start` would give under `under`, with the six
 // characters as `X`.

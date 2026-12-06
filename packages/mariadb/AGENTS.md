@@ -182,12 +182,16 @@ at one time end with one. Unset, each start installs. The cases of
 but for its cases of the copy.
 
 `just test-mariadb` (and `just alone` for a file of the package) runs with
-`TMPDIR` in a new directory on `/dev/shm`, a file system in memory, when
-the machine has it writable, else in `$TMPDIR` (or `/tmp`); it removes that
-directory at its end. The templates are in it. Its pages count against the
-memory cap of a test run, which is why the stop removes the data. Two test
-files run at one time (`bun test --parallel=2`), each isolated, so two
-servers at most.
+`TMPDIR` in a new directory, the run's scratch (`tools/scratch.sh`): on
+`/dev/shm`, a file system in memory, when the machine has it writable,
+else under `$TMPDIR` (or `/tmp`). It removes that directory at its end,
+and a later run removes one that a SIGKILL left, once no process of its
+run is left. The templates are in it. Its pages count against the memory
+cap of a test run, which is why the stop removes the data. On a disk, the
+scratch's name adds 11 bytes to a socket's path, and the server's names
+(`m-XXXXXX`, the socket `s`) save them. Two test files run at one time
+(`bun test --parallel=2`), each isolated; a file starts one server at a
+time, or more (`tests/server.test.ts` starts up to three at once).
 
 A test of the package that needs a server imports the helper from
 `../tests/server.ts`, runs its cases for each path of `EVERCHAT_MARIADB`,
