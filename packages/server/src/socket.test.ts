@@ -1487,13 +1487,24 @@ test("over a connection, the size of a frame: with Bun's `maxPayloadLength` at `
 })
 
 // Measure 10: the WebSocket's idle limit (lead, ec-hmsqu). Bun's idle limit
-// of a socket has a floor of about 8 s: an `idleTimeout` of 1, 4 or 8 each
-// closed an idle socket at 8.0 s (Bun 1.4.4). Three sockets after `ready`,
+// of a socket is at most about 8 s: an `idleTimeout` of 1, 4 or 8 each
+// closed an idle socket at 8.0 s (Bun 1.4.4), in a process with no other
+// socket. Three sockets after `ready`,
 // each on a server with `idleTimeout: 8`, none of which sends a frame:
 // (A) the host's pings on (every second), Bun's `sendPings` off; (B) no
 // pings at all, the control; (C) Bun's pings only, which Bun's client
 // answers. When B closes, A and C are open. The measure starts when the file
 // is loaded, so its wait runs beside the other cases; its case reads it.
+//
+// Bun closes an idle socket at a sweep of one timer of the process, every
+// 4 s, which runs while a socket of the process lives: at the second sweep
+// after the socket's last read. So the close comes 8 s after that read only
+// when the read is just after a sweep, and 4 to 8 s after it otherwise
+// (ec-3, Bun 1.4.5: 8.0, 7.0, 6.0 and 5.0 s, with the reads 0, 1, 2 and 3 s
+// after the timer's start; a run with files side by side had 6.5 s). The
+// measure first waits for the idle close of a socket of its own, `sweep`,
+// on B's server, which is a sweep; the three sockets read their `auth`
+// right after it.
 const measureIdle = async () => {
   const servers = [
     await serveHost({ ping: 1_000 }, { idleTimeout: 8, sendPings: false }),
@@ -1501,6 +1512,10 @@ const measureIdle = async () => {
     await serveHost({ ping: 60_000 }, { idleTimeout: 8, sendPings: true })
   ] as const
   try {
+    const sweep = connect(servers[1].port, servers[1].a1)
+    await sweep.opened
+    sweep.ws.send(JSON.stringify({ type: "auth", token: servers[1].token, after: 0 }))
+    await within(() => sweep.state.closed !== undefined, 15_000)
     const sockets = servers.map((served) => connect(served.port, served.a1))
     await Promise.all(sockets.map((socket) => socket.opened))
     sockets.forEach((socket, k) => socket.ws.send(JSON.stringify({ type: "auth", token: servers[k]!.token, after: 0 })))
@@ -1509,6 +1524,7 @@ const measureIdle = async () => {
     const [a, b, c] = sockets as [ReturnType<typeof connect>, ReturnType<typeof connect>, ReturnType<typeof connect>]
     const closed = await within(() => b.state.closed !== undefined, 15_000)
     const result = {
+      sweepCode: sweep.state.closed?.code,
       ready: sockets.map((socket) => socket.types()[0]),
       controlClosed: closed,
       controlCode: b.state.closed?.code,
@@ -1530,6 +1546,7 @@ test("over a connection, the idle limit: at the close of the socket with no ping
   const measured = await idle
   if ("error" in measured) throw measured.error
   const { result } = measured
+  expect(result.sweepCode).toBe(1006)
   expect(result.ready).toEqual(["ready", "ready", "ready"])
   expect(result.controlClosed).toBe(true)
   expect(result.controlCode).toBe(1006)
@@ -1539,4 +1556,4 @@ test("over a connection, the idle limit: at the close of the socket with no ping
   expect(result.bunPingsOpen).toBe(true)
   expect(result.bunPingsFrames).toBe(1)
   console.log(`the idle limit: the control closed with ${result.controlCode} after ${result.controlMs} ms; the host's pings: ${result.hostPings}, open; Bun's pings only: open`)
-}, 20_000)
+}, 30_000)
