@@ -484,9 +484,17 @@ const next = (sql: SqlClient.SqlClient, chat: number, table: Numbered) =>
     (row) => row.next
   )
 
-// The id of the chat's next message.
+// The id of the chat's next message. The last id is read, and 1 added
+// here: the last is at most 2^53 - 1 (`numberFault`), but the next may be
+// 2^53, which MariaDB's driver gives as a text (ec-11.6), and which a
+// commit's check (`eventFault`) must see as a number to refuse.
+const LastMessage = Schema.Struct({ last: Schema.NullOr(Schema.Int) })
 const nextMessage = (sql: SqlClient.SqlClient, chat: number) =>
-  Effect.map(Effect.flatMap(sql<{ next: number }>`select coalesce(max(i), -1) + 1 as next from everchat_msg where chat = ${chat}`, only), (row) => row.next)
+  sql`select max(i) as last from everchat_msg where chat = ${chat}`.pipe(
+    Effect.flatMap(only),
+    Effect.flatMap(Schema.decodeUnknownEffect(LastMessage)),
+    Effect.map((row) => (row.last === null ? 0 : row.last + 1))
+  )
 
 // A turn with its pick and its head. `rest` goes on with ` and ...` or
 // ` order by ...`; the chat is the first parameter.
