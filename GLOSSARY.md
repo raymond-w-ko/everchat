@@ -212,7 +212,7 @@ instead.
 
 | Term | Part of speech | Meaning |
 | --- | --- | --- |
-| tenant | noun | A separate company that uses a hosted deployment, possibly a competitor of another tenant. It has many chats. Table `tenant`; its key is the tenant's UUIDv4, 16 bytes from outside (`BINARY(16)` on MariaDB, a `blob` on SQLite). In a process, only code keeps tenants apart. In the database, a reference from a row of one chat to a row of another is refused, and so is a move of a row to another chat or of a chat to another tenant. |
+| tenant | noun | A separate company that uses a hosted deployment, possibly a competitor of another tenant. It has many chats. Table `tenant`; its key is the tenant's UUIDv4, 16 bytes from outside (`VARBINARY(16)` with a check of 16 bytes on MariaDB, a `blob` of 16 bytes on SQLite). In a process, only code keeps tenants apart. In the database, a reference from a row of one chat to a row of another is refused. The store moves no row to another chat and no chat to another tenant, and on MariaDB the grants refuse such an update. |
 | hosted chat | noun | A chat of a tenant. It shares a process with the chats of other tenants. It has no `shell`, no file functions, and no hooks. |
 | deployment | noun | One run of EverChat for many tenants: its config, its database user, its schema, and one active process. A tenant that needs full isolation gets a deployment of its own. |
 | backend | noun | The service of a hosted deployment, outside EverChat, that knows the persons. It makes the chats, has the secret of the deployment, and makes access tokens for browsers. |
