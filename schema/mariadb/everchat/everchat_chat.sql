@@ -1,7 +1,7 @@
 CREATE TABLE `everchat_chat` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
-  `tenant` binary(16) NOT NULL,
-  `uuid` binary(16) NOT NULL,
+  `tenant` varbinary(16) NOT NULL,
+  `uuid` varbinary(16) NOT NULL,
   `pick` bigint(20) NOT NULL,
   `goal` mediumtext DEFAULT NULL,
   `draft` mediumtext DEFAULT NULL,
@@ -16,5 +16,7 @@ CREATE TABLE `everchat_chat` (
   KEY `everchat_chat_pick_fk` (`pick`),
   CONSTRAINT `everchat_chat_pick_fk` FOREIGN KEY (`pick`) REFERENCES `everchat_pick` (`id`),
   CONSTRAINT `everchat_chat_tenant_fk` FOREIGN KEY (`tenant`) REFERENCES `everchat_tenant` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `everchat_chat_ck1` CHECK (`wakeups` in (0,1))
+  CONSTRAINT `everchat_chat_ck1` CHECK (octet_length(`tenant`) = 16),
+  CONSTRAINT `everchat_chat_ck2` CHECK (octet_length(`uuid`) = 16),
+  CONSTRAINT `everchat_chat_ck3` CHECK (`wakeups` in (0,1))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin ROW_FORMAT=DYNAMIC;

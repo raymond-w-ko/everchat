@@ -16,8 +16,13 @@
 //   same schema (1142, and `show tables` does not list it), and a table
 //   made, altered or dropped.
 //
+// With no server: each table's update right in the file names the columns
+// that change of the table's description (`@everchat/core/tables`), and
+// no other table has one: the description makes the file's column lists.
+//
 // With the variable not there (the unit tier, the scoped check), the cases
-// skip, and their name says so; set with no path in it, one case fails.
+// on a server skip, and their name says so; set with no path in it, one
+// case fails.
 
 import { describe, expect, test } from "bun:test"
 import { Effect, Exit, Layer, Redacted } from "effect"
@@ -25,7 +30,8 @@ import { SqlClient, SqlError } from "effect/sql"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { make, texts } from "../tests/schema.ts"
+import { changing, TABLES as DESCRIPTION } from "@everchat/core/tables"
+import { grants, make, texts } from "../tests/schema.ts"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
 import { check } from "./check.ts"
 import { client } from "./client.ts"
@@ -55,6 +61,16 @@ const UPDATES: Readonly<Record<string, ReadonlyArray<string>>> = {
 
 // The one table with delete.
 const DELETES = ["everchat_log"]
+
+test("the file's update rights are the description's: each table with columns that change has update on them (in any order: a grant's list has none), and no other table has update", () => {
+  const rights = Object.fromEntries(
+    [...grants().matchAll(/^grant ([^\n]*) on (everchat_\w+) to everchat;$/gm)].map((m) => [m[2]!, /update \(([^)]*)\)/.exec(m[1]!)?.[1]?.split(", ").sort() ?? []])
+  )
+  expect(Object.keys(rights)).toEqual(DESCRIPTION.map((table) => table.name))
+  expect(rights).toEqual(Object.fromEntries(DESCRIPTION.map((table) => [table.name, [...changing(table.name)].sort()])))
+  // The literal list of this file's cases is the description's too.
+  expect(Object.fromEntries(Object.entries(rights).filter(([, columns]) => columns.length > 0))).toEqual(Object.fromEntries(Object.entries(UPDATES).map(([name, columns]) => [name, [...columns].sort()])))
+})
 
 // The server's number of a statement's failure, or "ok".
 const outcome = (exit: Exit.Exit<unknown, unknown>): number | string => {

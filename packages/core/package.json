@@ -22,6 +22,7 @@
     "./rules": "./src/rules.ts",
     "./sandbox": "./src/sandbox.ts",
     "./store": "./src/store.ts",
+    "./tables": "./src/tables.ts",
     "./turn": "./src/turn.ts",
     "./wake": "./src/wake.ts"
   },

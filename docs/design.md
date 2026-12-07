@@ -148,7 +148,7 @@ Where the research recommends something else, this document holds:
   schema gets the table prefix, and each table states its own character set. Evidence:
   `docs/research/mariadb.md`, "A. Where the table prefix lives in the code" (A1) and
   "Names in one schema".
-- **Keys: `tenant.id` is the tenant's UUIDv4 as `BINARY(16)`; a chat has an integer id
+- **Keys: `tenant.id` is the tenant's UUIDv4 as `VARBINARY(16)`, checked as 16 bytes (ec-11); a chat has an integer id
   inside and a UUID outside; the other tables have keys `(chat, n)`. Deletes cascade from
   tenant to chat to rows. No erasure in the first version.** [Q9, Q16] Reason: the
   tenant's UUID comes from outside, and other systems refer to it; the integer costs 8

@@ -36,13 +36,5 @@ CREATE TABLE `everchat_wake` (
   CONSTRAINT `everchat_wake_ck2` CHECK (`fired` >= 0),
   CONSTRAINT `everchat_wake_ck3` CHECK (`settled` in (0,1)),
   CONSTRAINT `everchat_wake_ck4` CHECK (`failed` >= 0),
-  CONSTRAINT `everchat_wake_ck5` CHECK (`why` in ('fired','unwake','person','failed')),
-  CONSTRAINT `everchat_wake_ck6` CHECK (`cron` is null <> (`at` is null)),
-  CONSTRAINT `everchat_wake_ck7` CHECK (`at` is null or `first` = `at`),
-  CONSTRAINT `everchat_wake_ck8` CHECK (`turn` is null = (`call` is null)),
-  CONSTRAINT `everchat_wake_ck9` CHECK (`stopped` is null = (`why` is null)),
-  CONSTRAINT `everchat_wake_ck10` CHECK (`stop_call` is null or `why` is not null and `why` = 'unwake'),
-  CONSTRAINT `everchat_wake_ck11` CHECK (`stopped` is null or `due` is null and `pending` is null),
-  CONSTRAINT `everchat_wake_ck12` CHECK (`pending` is null or `slot` is null or `pending` > `slot`),
-  CONSTRAINT `everchat_wake_ck13` CHECK (`last_turn` is not null or `settled` = 1)
+  CONSTRAINT `everchat_wake_ck5` CHECK (`why` in ('fired','unwake','person','failed'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin ROW_FORMAT=DYNAMIC;

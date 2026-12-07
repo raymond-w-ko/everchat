@@ -24,17 +24,30 @@ import {
 } from "./store.ts"
 
 // Why a make is refused before the transaction: a text of 1 to
-// `WAKE_TEXT_MAX` characters (as the store keeps it, well formed), and its
-// times and ids whole numbers; or null.
-export const makeFault = (wake: NewWake, text: string): string | null =>
-  text.length < 1 || text.length > WAKE_TEXT_MAX
+// `WAKE_TEXT_MAX` characters (as the store keeps it, well formed); a
+// routine (`cron`) or a reminder (`at`), not both and not neither; a
+// reminder's first slot is its time; the turn and the call that made it,
+// both or neither; and its times and ids whole numbers. Or null. The rules
+// of the make's row, which no check of the database holds (docs/schema.html,
+// everchat_wake).
+export const makeFault = (wake: NewWake, text: string): string | null => {
+  const cron = wake.cron ?? null
+  const at = wake.at ?? null
+  return text.length < 1 || text.length > WAKE_TEXT_MAX
     ? `a wake-up's text is a text of 1 to ${WAKE_TEXT_MAX} characters, not ${text.length}`
     : firstFault([
       numberFault("a wake-up's first", wake.first, "whole"),
       numberFault("a wake-up's at", wake.at, "whole"),
       numberFault("a wake-up's turn", wake.turn, "whole"),
       numberFault("a wake-up's call", wake.call, "whole")
-    ])
+    ]) ?? ((cron === null) === (at === null)
+      ? "a wake-up is a routine (cron) or a reminder (at), not both and not neither"
+      : at !== null && wake.first !== at
+      ? `a reminder's first slot is its time ${at}, not ${wake.first}`
+      : ((wake.turn ?? null) === null) !== ((wake.call ?? null) === null)
+      ? "a wake-up names the turn and the call that made it, or neither"
+      : null)
+}
 
 // Whether a chat with `active` active rows is full for a make of the limit
 // `limit` (`makeWake`): at the limit or past it, so a limit of 0 is always

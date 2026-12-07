@@ -103,7 +103,10 @@ The rest:
 - `docs/`: the design documents.
 - `schema/mariadb/`: the schema of the store on MariaDB as `.sql` files, one
   for each table, in `skeema`'s layout, which an administrator applies; no
-  code. `schema/mariadb-admin/`: the administrator's statements of rows and
+  code. The recipe `just schema` writes the tables' files (and the SQLite
+  block of `docs/schema.html`) from the one description of the tables,
+  `@everchat/core/tables`; do not edit them by hand. `just check` fails
+  when one differs from the description, as with a lock file. `schema/mariadb-admin/`: the administrator's statements of rows and
   rights beside it (the seed of `everchat_kind`, the grants to the user
   `everchat`). No `.sql` file is under
   `packages/` (`packages/mariadb/AGENTS.md`, "The schema's files").
@@ -113,6 +116,8 @@ The rest:
   (the root `package.json` names all eleven); `just check` checks the types of
   all but `golden.ts` (`tools/tsconfig.json`). `tools/graph.ts` is a step of
   `just check` (see "Be modular"), and `tools/graph.test.ts` its tests.
+  `tools/schema.ts` is the recipe `just schema`, and with `--check` a step
+  of `just check`; `tools/schema.test.ts` is its tests.
   `tools/golden.ts` makes `packages/local/tests/golden.json` from the old
   code. `tools/probe.ts` sends real requests to a vendor (see "Model access
   through the author's inference gateway"). `tools/sample.ts` makes a chat

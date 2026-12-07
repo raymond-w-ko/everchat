@@ -2,10 +2,19 @@
 // SQL. A store calls these rules inside its transition
 // (`@everchat/sqlite/sql`), so what holds here holds on every store; the
 // contract's suites keep one case of each member on each database, for
-// the wiring. Each rule has its fixed cases; the approvals have the
-// property too: from each state, each rule gives a row that keeps the
-// table's checks and changes its status only in the table's order
-// (docs/schema.html, everchat_approval), or refuses.
+// the wiring. Each rule has its fixed cases; and the property: from each
+// state, each rule gives a row that keeps the row's rules, or refuses.
+// The database holds none of these rules (docs/schema.html, section 1):
+// - a turn and a call: `running` exactly while `ended` is null; a call's
+//   program has the vendor's id and its function's call none
+//   (`newCallFault`); a turn's ceiling, both or neither (`ceilingFault`);
+// - an approval: `pending` exactly while not answered, `ended` exactly for
+//   `done`, `failed` and `cut`, no who for `expired`, the status in the
+//   table's order, the answer and the message kept once set;
+// - each row: a rule changes only the columns that change of the table's
+//   description (`@everchat/core/tables`), so it keeps its chat, its key,
+//   and what its insert wrote (the call of an approval, a turn's ceiling);
+// - an event: its last page at its first or after (`eventFault`).
 
 import * as assert from "node:assert/strict"
 import { test } from "node:test"
@@ -17,10 +26,12 @@ import {
   endApproval,
   endCall,
   endTurn,
+  eventFault,
   expire,
   INT32_MAX,
   INT32_MIN,
   newApproval,
+  newCallFault,
   numberFault,
   pendCall,
   resumeFault,
@@ -33,6 +44,7 @@ import {
   waitFault
 } from "./rules.ts"
 import { ANSWER_MAX, type Approval, ApprovalStatus, WAIT, WHO_MAX } from "./store.ts"
+import { table, type TableName } from "./tables.ts"
 
 const T0 = 1_800_000_000_000
 
@@ -40,6 +52,20 @@ const T0 = 1_800_000_000_000
 const changed = <Row>(ruled: Ruled<Row>): Row => {
   if (ruled._tag === "refused") assert.fail(`the rule refused: ${ruled.why}`)
   return ruled.row
+}
+
+// The fields of a row of `name` whose column changes on no update (the
+// description's columns that do not change, but the chat, which a row of
+// the store does not hold; the key `n` is the field `id`), and those of
+// `before` and `after` among them that differ.
+const kept = (name: TableName): ReadonlyArray<string> =>
+  table(name).columns
+    .filter((c) => !c.changes && c.name !== "chat")
+    .map((c) => (c.name === "n" ? "id" : c.name.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())))
+const movedFields = (name: TableName, before: object, after: object): Array<string> => {
+  const was = before as Record<string, unknown>
+  const now = after as Record<string, unknown>
+  return kept(name).filter((field) => field in was && !Object.is(was[field], now[field]))
 }
 
 // Numbers
@@ -103,6 +129,21 @@ test("endTurn: a running turn ends with its status, now and its why; an ended tu
   }
 })
 
+test("the property: from each status, each end of a turn gives a row that runs exactly while it has no end, and changes no column written once, or refuses", () => {
+  let moved = 0
+  for (const status of ["running", "done", "stopped", "failed"] as const) {
+    const before = { id: 4, status, ended: status === "running" ? null : T0 - 1, why: null }
+    for (const end of ["done", "stopped", "failed"] as const) {
+      const ruled = endTurn(before, end, "why", T0)
+      if (ruled._tag === "refused") continue
+      moved += 1
+      assert.equal(ruled.row.status === "running", ruled.row.ended === null)
+      assert.deepEqual(movedFields("everchat_turn", before, ruled.row), [])
+    }
+  }
+  assert.equal(moved, 3)
+})
+
 // Calls
 // -----
 
@@ -155,6 +196,54 @@ test("pendCall: a function's running call ends pending, with the program's text 
     created: T0,
     updated: T0
   })
+})
+
+test("newCallFault: a program with the vendor's id and a function's call with none pass; a program with none and a function's call with one are refused; a turn or a parent that is not whole is refused", () => {
+  assert.equal(newCallFault({ turn: 1, vendorId: "call_a" }), null)
+  assert.equal(newCallFault({ turn: 1, parent: null, vendorId: "call_a" }), null)
+  assert.equal(newCallFault({ turn: 1, parent: 2 }), null)
+  assert.equal(newCallFault({ turn: 1, parent: 2, vendorId: null }), null)
+  assert.equal(newCallFault({ turn: 1 }), "a program has the vendor's id of its call")
+  assert.equal(newCallFault({ turn: 1, parent: null, vendorId: null }), "a program has the vendor's id of its call")
+  assert.equal(newCallFault({ turn: 1, parent: 2, vendorId: "call_b" }), "a function's call has no vendor's id")
+  assert.equal(newCallFault({ turn: 1.5, vendorId: "call_a" }), "a call's turn is a whole number, not 1.5")
+  assert.equal(newCallFault({ turn: 1, parent: 2 ** 53 }), "a call's parent is a whole number, not 9007199254740992")
+})
+
+test("the property: from each status, a program's or a function's, each rule of a call gives a row that runs exactly while it has no end, keeps its parent and vendor's id, and changes no column written once, or refuses", () => {
+  let moved = 0
+  for (const status of ["running", "done", "failed", "denied", "cut", "pending"] as const) {
+    for (const shape of [{ parent: 3, vendorId: null }, { parent: null, vendorId: "call_a" }]) {
+      const before: CallRow = { ...CALL, ...shape, status, ended: status === "running" ? null : T0 - 1 }
+      const tries = [
+        endCall(before, { status: "done", output: "ok" }, 2, T0),
+        endCall(before, { status: "cut", output: "cut", shown: 1 }, 3, T0),
+        setPgid(before, 4242),
+        pendCall(before, "pending(1)", 10, T0)
+      ]
+      for (const ruled of tries) {
+        if (ruled._tag === "refused") continue
+        moved += 1
+        assert.equal(ruled.row.status === "running", ruled.row.ended === null)
+        assert.equal(ruled.row.parent === null, ruled.row.vendorId !== null)
+        assert.deepEqual(movedFields("everchat_call", before, ruled.row), [])
+      }
+    }
+  }
+  // Each end and each process group of a running call, the program's
+  // and the function's; the wait of the function's alone.
+  assert.equal(moved, 7)
+})
+
+// Events
+// ------
+
+test("eventFault: a message's last page at its first or after passes, one before it is refused; an event of a turn or a call passes", () => {
+  assert.equal(eventFault({ type: "accepted", msg: 3, msgLast: 3 }), null)
+  assert.equal(eventFault({ type: "accepted", msg: 3, msgLast: 5 }), null)
+  assert.equal(eventFault({ type: "message", msg: 4, msgLast: 3 }), "an event's last message 3 is before its first 4")
+  assert.equal(eventFault({ type: "start", turn: 1 }), null)
+  assert.equal(eventFault({ type: "call", turn: 1, call: 2 }), null)
 })
 
 // Approvals
@@ -248,9 +337,7 @@ const approvalFaults = (before: Approval, after: Approval): Array<string> => {
   if (after.status !== before.status && !ORDER[before.status].includes(after.status)) broken.push("the status in its order")
   if (before.answered !== null && (after.who !== before.who || after.answer !== before.answer || after.answered !== before.answered)) broken.push("an answer is kept")
   if (before.msg !== null && after.msg !== before.msg) broken.push("msg is kept")
-  if (after.id !== before.id || after.turn !== before.turn || after.call !== before.call || after.fn !== before.fn || after.input !== before.input || after.created !== before.created) {
-    broken.push("the call is kept")
-  }
+  if (movedFields("everchat_approval", before, after).length > 0) broken.push("the call is kept, and each column written once")
   return broken
 }
 
@@ -283,6 +370,13 @@ test("the property: from each state, told or not, each rule of an approval gives
 
 // The chat
 // --------
+
+test("the columns written once, which no rule changes, by the description: a turn's ceiling, a call's program and its input, an approval's call", () => {
+  assert.deepEqual(kept("everchat_turn"), ["id", "agent", "pick", "head", "firstMsg", "launch", "created", "steps", "tokens"])
+  assert.deepEqual(kept("everchat_call"), ["id", "turn", "parent", "vendorId", "fn", "input", "launch", "created"])
+  assert.deepEqual(kept("everchat_approval"), ["id", "turn", "call", "fn", "input", "created"])
+  assert.deepEqual(kept("everchat_chat"), ["id", "tenant", "uuid", "created"])
+})
 
 test("switchWakeups: a change of the switch sets it and updated; the value that it has is refused, and updated stays", () => {
   const chat = { wakeups: true, updated: T0 }

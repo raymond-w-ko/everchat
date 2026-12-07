@@ -1,17 +1,15 @@
-// Tests of the schema's files (`schema/mariadb/`) and of their list
-// (tables.ts). With no server: the directory holds one file for each name of
-// `TABLES`, and `TABLES` is SQLite's list of tables in its order; each file
-// is one `CREATE TABLE` in the server's form, with the names of its
-// references and checks in the schema's form; its columns are the page's
-// (`docs/schema.html`, the column tables), with the page's MariaDB types;
-// its columns with `not null` and their defaults, its keys and indexes, its
-// references are SQLite's (`@everchat/sqlite/schema`, made in memory), and
-// its checks SQLite's as pinned in pairs (`CHECK_TEXTS`), but for the
-// differences named below. On each server that `EVERCHAT_MARIADB` names (`just test-mariadb`):
-// the schema made from the files (`../tests/schema.ts`) has exactly the 19
-// tables, each shown as its file; the seed gives `KINDS` and can run again;
-// the references cascade; a short id is padded (what the store's edge must
-// hold).
+// Tests of the store's tables on MariaDB (tables.ts), made from the one
+// description (`@everchat/core/tables`). With no server: the directory
+// holds one file for each name of `TABLES`, and each file is what
+// `createTable` makes of its table, byte for byte (the files are a lock
+// file: `just schema` writes them, and `just check` fails when they
+// differ); the map of the description's types to each engine's; the
+// seed's rows and the helper's text (`../tests/schema.ts`). On each server
+// that `EVERCHAT_MARIADB` names (`just test-mariadb`), the proof of the
+// form: the schema made from the files has exactly the 19 tables, and the
+// server's `show create table` of each is its file, byte for byte; the
+// seed gives `KINDS` and can run again; the references cascade; an id of
+// another length than 16 bytes is refused.
 // With the variable not there (the unit tier, the scoped check), the cases
 // on a server skip, and their name says so; set with no path in it, one
 // case fails.
@@ -19,536 +17,118 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { SqlClient } from "effect/sql"
+import { SqlClient, type SqlError } from "effect/sql"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { KINDS } from "@everchat/core/store"
-import { schema } from "@everchat/sqlite/schema"
+import { TABLES as DESCRIPTION, type Type } from "@everchat/core/tables"
+import { schema, TYPES as SQLITE_TYPES } from "@everchat/sqlite/schema"
 import { grants, make, SCHEMA_DIR, seed, texts } from "../tests/schema.ts"
 import { type Server, serverPaths, start, VARIABLE, WAIT_MAX } from "../tests/server.ts"
 import { client } from "./client.ts"
-import { type Table, TABLES } from "./tables.ts"
-
-const PAGE = path.join(import.meta.dir, "../../../docs/schema.html")
-
-// The options of each table (R12), its file's last line.
-const OPTIONS = ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin ROW_FORMAT=DYNAMIC;"
-
-// The number of checks of each table, in the order of `TABLES`: a change of
-// a file's checks shows in this list's diff. SQLite's two checks of an id's
-// 16 bytes (`everchat_tenant.id`, `everchat_chat.uuid`) have none, a
-// difference from SQLite: on MariaDB the schema does not hold an id's 16
-// bytes. A value of more than 16 bytes is refused in strict mode, which the
-// store's session sets; a shorter one is stored with zero bytes after it,
-// with no error, and a check cannot see it. The length is held by the
-// store's edge, which makes each id from a UUID before a statement (the case
-// on a server "MariaDB pads a short id").
-const CHECKS: Readonly<Record<Table, number>> = {
-  everchat_tenant: 0,
-  everchat_pick: 0,
-  everchat_kind: 0,
-  everchat_chat: 1,
-  everchat_launch: 0,
-  everchat_head: 0,
-  everchat_turn: 5,
-  everchat_turn_item: 1,
-  everchat_call: 3,
-  everchat_msg: 1,
-  everchat_image: 1,
-  everchat_msg_image: 0,
-  everchat_node: 2,
-  everchat_view: 2,
-  everchat_usage: 1,
-  everchat_log: 1,
-  everchat_event: 3,
-  everchat_approval: 4,
-  everchat_wake: 13
-}
-
-// Where the files and SQLite's schema must differ, each with its reason:
-// the columns that are `NOT NULL` in a file and not in SQLite. An `integer
-// primary key` is SQLite's rowid, which its pragma gives as nullable, though
-// it is never null; a key's column is `NOT NULL` on MariaDB.
-const NOT_NULL_IN_FILE_ONLY = ["everchat_pick.id", "everchat_kind.id", "everchat_chat.id"]
-
-// The keys that SQLite makes of a table's `unique` (its own index, named
-// `sqlite_autoindex_<table>_<n>`, since its DDL gives no name), by the table
-// and the key's columns in order: the name that the file gives the key.
-const UNIQUE_NAMES: Readonly<Record<string, string>> = {
-  "everchat_pick (vendor, model, effort, speed)": "everchat_pick_choice",
-  "everchat_kind (name)": "everchat_kind_name",
-  "everchat_chat (uuid)": "everchat_chat_uuid",
-  "everchat_head (chat, hash)": "everchat_head_hash",
-  "everchat_image (chat, name)": "everchat_image_name",
-  "everchat_approval (chat, call)": "everchat_approval_call"
-}
-
-// The index that the server writes for a reference: InnoDB needs an index
-// that starts with a reference's columns, and SQLite does not. A file's plain
-// key named as one of its table's references, on that reference's columns,
-// is such an index, and SQLite has none of it; a file has one exactly for
-// each reference whose columns no other key (the primary key too) starts with.
-const isReferenceIndex = (table: Table, key: Parsed["keys"][number]) =>
-  !key.unique && parsed[table].references.some((ref) => ref.name === key.name && ref.columns.join() === key.columns.join())
-
-// SQLite's checks that have no check in a file, as SQLite's text writes
-// them: the checks of an id's 16 bytes (see `CHECKS`).
-const NO_FILE_CHECK = ["everchat_tenant: length(id) = 16", "everchat_chat: length(uuid) = 16"]
-
-// Each generated column, by its table and name: SQLite's text of it from
-// `as` on, and the file's from `GENERATED ALWAYS AS` on, each pinned whole,
-// so that a change of either fails, as the checks are (`CHECK_TEXTS`):
-// SQLite's form is a `case` (the page's section 8), and the server shows
-// the file's `case` as `if()`. The two are one meaning: 1 while `ended` is
-// null, else null.
-const GENERATED: Readonly<Record<string, { readonly sqlite: string; readonly file: string }>> = {
-  "everchat_launch.live": { sqlite: "(case when ended is null then 1 end) virtual", file: "(if(`ended` is null,1,NULL)) VIRTUAL" }
-}
-
-// One table's file, read line by line in the server's form. A line of
-// another form is in `unknown`.
-interface Parsed {
-  readonly name: string
-  readonly columns: ReadonlyArray<{ readonly name: string; readonly definition: string }>
-  readonly primary: ReadonlyArray<string>
-  readonly keys: ReadonlyArray<{ readonly name: string; readonly unique: boolean; readonly columns: ReadonlyArray<string> }>
-  readonly references: ReadonlyArray<{ readonly name: string; readonly columns: ReadonlyArray<string>; readonly table: string; readonly to: ReadonlyArray<string>; readonly cascade: boolean }>
-  readonly checks: ReadonlyArray<{ readonly name: string; readonly text: string }>
-  readonly last: string
-  readonly unknown: ReadonlyArray<string>
-}
-
-const names = (list: string) => list.split(",").map((one) => one.trim().replace(/^`|`$/g, ""))
-// A key's columns: each name, with ` desc` when the server orders it so. A
-// part of another form (a prefix's length) is given as such, and so differs
-// from each of SQLite's.
-const keyColumns = (list: string) =>
-  list.split(",").map((one) => {
-    const m = /^`(\w+)`( DESC)?$/.exec(one.trim())
-    return m === null ? one.trim() : `${m[1]}${m[2] === undefined ? "" : " desc"}`
-  })
-
-const parse = (text: string): Parsed => {
-  const lines = text.split("\n")
-  const head = /^CREATE TABLE `(\w+)` \($/.exec(lines[0] ?? "")
-  const body = lines.slice(1, -2)
-  const columns: Array<Parsed["columns"][number]> = []
-  const primary: Array<string> = []
-  const keys: Array<Parsed["keys"][number]> = []
-  const references: Array<Parsed["references"][number]> = []
-  const checks: Array<Parsed["checks"][number]> = []
-  const unknown: Array<string> = []
-  for (const raw of body) {
-    const line = raw.replace(/,$/, "")
-    let m: RegExpExecArray | null
-    if ((m = /^ {2}`(\w+)` (.+)$/.exec(line))) columns.push({ name: m[1]!, definition: m[2]! })
-    else if ((m = /^ {2}PRIMARY KEY \((.+)\)$/.exec(line))) primary.push(...names(m[1]!))
-    else if ((m = /^ {2}(UNIQUE )?KEY `(\w+)` \((.+)\)$/.exec(line))) keys.push({ name: m[2]!, unique: m[1] !== undefined, columns: keyColumns(m[3]!) })
-    else if ((m = /^ {2}CONSTRAINT `(\w+)` FOREIGN KEY \(([^)]+)\) REFERENCES `(\w+)` \(([^)]+)\)( ON DELETE CASCADE)?$/.exec(line))) {
-      references.push({ name: m[1]!, columns: names(m[2]!), table: m[3]!, to: names(m[4]!), cascade: m[5] !== undefined })
-    } else if ((m = /^ {2}CONSTRAINT `(\w+)` CHECK \((.+)\)$/.exec(line))) checks.push({ name: m[1]!, text: m[2]! })
-    else unknown.push(raw)
-  }
-  return { name: head?.[1] ?? "(no CREATE TABLE line)", columns, primary, keys, references, checks, last: lines.at(-2) ?? "", unknown }
-}
-
-// Each table's file, read here so that a missing one fails a case (its text
-// is then empty), not the load of this file.
-const files = Object.fromEntries(
-  TABLES.map((table) => {
-    const file = path.join(SCHEMA_DIR, table + ".sql")
-    return [table, fs.existsSync(file) ? fs.readFileSync(file, "utf8") : ""]
-  })
-) as Record<Table, string>
-const parsed = Object.fromEntries(TABLES.map((table) => [table, parse(files[table])])) as Record<Table, Parsed>
+import { errnoOf, session } from "./session.ts"
+import { createTable, files, OPTIONS, TABLES, TYPES } from "./tables.ts"
 
 // The tables that SQLite's schema makes, read from the database made in
-// memory, never from a statement's text (a table may be made in any form of
-// text): each row of `sqlite_schema` of the type `table`, in the order of
-// their making, with its name and its text, but SQLite's own (a name that
-// begins `sqlite_`). The one reader of that list, for the cases that read
-// it.
-const madeTables = (): Array<{ readonly name: string; readonly sql: string }> => {
+// memory: each row of `sqlite_schema` of the type `table`, in the order of
+// their making, but SQLite's own.
+const madeTables = (): Array<string> => {
   const db = new Database(":memory:")
   try {
     for (const statement of schema) db.run(statement)
-    return db.query<{ name: string; sql: string }, []>("select name, sql from sqlite_schema where type = 'table' order by rowid").all()
-      .filter((table) => !table.name.startsWith("sqlite_"))
+    return db.query<{ name: string }, []>("select name from sqlite_schema where type = 'table' order by rowid").all()
+      .map((table) => table.name)
+      .filter((name) => !name.startsWith("sqlite_"))
   } finally {
     db.close()
   }
 }
 
-test("the directory holds .skeema and one file <name>.sql for each name of TABLES, and nothing else; skeema's tree holds only it and its .skeema; TABLES is the tables of SQLite's schema made in memory (sqlite_schema), in the order of their making", () => {
+test("the directory holds .skeema and one file <name>.sql for each name of TABLES, and nothing else; skeema's tree holds only it and its .skeema; TABLES is the description's, and the tables of SQLite's schema made in memory, in their order", () => {
   expect(fs.readdirSync(SCHEMA_DIR).sort()).toEqual([".skeema", ...TABLES.map((table) => table + ".sql")].sort())
   // `schema/mariadb/` is skeema's tree: the server's `.skeema` and the
-  // schema's directory. The seed is beside it (`schema/mariadb-admin/`).
+  // schema's directory. The seed and the grants are beside it
+  // (`schema/mariadb-admin/`).
   expect(fs.readdirSync(path.dirname(SCHEMA_DIR)).sort()).toEqual([".skeema", "everchat"])
-  expect<ReadonlyArray<string>>([...TABLES]).toEqual(madeTables().map((table) => table.name))
+  expect<ReadonlyArray<string>>(TABLES).toEqual(DESCRIPTION.map((table) => table.name))
+  expect<ReadonlyArray<string>>(TABLES).toEqual(madeTables())
   expect(TABLES.length).toBe(19)
 })
 
-test("each file is one CREATE TABLE of its own name, ends with ; and one newline, holds no comment and no second statement, and its names of references and checks have the schema's form", () => {
-  for (const table of TABLES) {
-    const text = files[table]
-    const one = parsed[table]
-    expect([table, one.name]).toEqual([table, table])
-    expect([table, text.endsWith(");\n") || text.endsWith("ROW_FORMAT=DYNAMIC;\n"), text.indexOf(";") === text.length - 2]).toEqual([table, true, true])
-    expect([table, text.match(/CREATE TABLE/g)?.length]).toEqual([table, 1])
-    expect([table, /--|\/\*|#/.test(text)]).toEqual([table, false])
-    expect([table, one.last]).toEqual([table, OPTIONS])
-    expect([table, one.unknown]).toEqual([table, []])
-    // Each reference `<table>_<column>_fk`, its column the last of its own;
-    // each check `<table>_ck<n>`, n from 1 in order; none of the server's.
-    expect([table, one.references.map((ref) => ref.name).sort()]).toEqual([table, one.references.map((ref) => `${table}_${ref.columns.at(-1)}_fk`).sort()])
-    expect([table, one.checks.map((check) => check.name)]).toEqual([table, one.checks.map((_, i) => `${table}_ck${i + 1}`)])
-    expect([table, /CONSTRAINT_\d|_ibfk_/.test(text)]).toEqual([table, false])
+test("each file is what the description makes of its table, byte for byte: one CREATE TABLE of its name, the options, ; and one newline (just schema writes them)", () => {
+  const given = texts()
+  const made = files()
+  for (const table of DESCRIPTION) {
+    expect([table.name, given[table.name]]).toEqual([table.name, createTable(table)])
+    expect([table.name, made[table.name]]).toEqual([table.name, createTable(table)])
+    expect(createTable(table).startsWith("CREATE TABLE `" + table.name + "` (\n")).toBe(true)
+    expect(createTable(table).endsWith("\n" + OPTIONS + ";\n")).toBe(true)
   }
 })
 
-test("each table's number of checks is the list's", () => {
-  expect(Object.fromEntries(TABLES.map((table) => [table, parsed[table].checks.length]))).toEqual(CHECKS)
+test("the map of the description's types: each type's MariaDB text and SQLite's", () => {
+  const types: ReadonlyArray<Type> = [
+    { type: "uuid" },
+    { type: "flag" },
+    { type: "int8" },
+    { type: "int32" },
+    { type: "int64" },
+    { type: "varchar", length: 64, ascii: false },
+    { type: "varchar", length: 128, ascii: true },
+    { type: "char", length: 64 },
+    { type: "text" },
+    { type: "mediumtext" },
+    { type: "longtext" },
+    { type: "mediumblob" }
+  ]
+  expect(types.map((type) => [TYPES[type.type](type), SQLITE_TYPES[type.type]])).toEqual([
+    ["varbinary(16)", "blob"],
+    ["tinyint(4)", "integer"],
+    ["tinyint(4)", "integer"],
+    ["int(11)", "integer"],
+    ["bigint(20)", "integer"],
+    ["varchar(64)", "text"],
+    ["varchar(128) CHARACTER SET ascii COLLATE ascii_bin", "text"],
+    ["char(64)", "text"],
+    ["text", "text"],
+    ["mediumtext", "text"],
+    ["longtext", "text"],
+    ["mediumblob", "blob"]
+  ])
+  // Each type of the map is one of the description.
+  expect(Object.keys(TYPES).sort()).toEqual([...new Set(types.map((type) => type.type))].sort())
+  expect(Object.keys(SQLITE_TYPES).sort()).toEqual(Object.keys(TYPES).sort())
 })
 
-// The page's column tables (sections 4 to 7): each table's columns in
-// order, each with its MariaDB type. A row of two or more columns gives each
-// one its type, or, when the cell holds as many types as the row's columns,
-// each its own (`steps, tokens`: `int, bigint`).
-const pageColumns = (): Record<string, Array<{ readonly name: string; readonly type: string }>> => {
-  const text = fs.readFileSync(PAGE, "utf8")
-  const plain = (cell: string) =>
-    cell.replace(/<[^>]+>/g, "").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&").trim()
-  const out: Record<string, Array<{ name: string; type: string }>> = {}
-  for (const m of text.matchAll(/<h3><code>(everchat_\w+)<\/code><\/h3>([\s\S]*?)<\/table>/g)) {
-    const rows: Array<{ name: string; type: string }> = []
-    for (const row of m[2]!.matchAll(/<tr><td>(.*?)<\/td><td>(.*?)<\/td><td>(.*?)<\/td>/g)) {
-      const columns = plain(row[1]!).split(", ")
-      const type = plain(row[3]!)
-      const types = type.split(", ")
-      columns.forEach((column, i) => rows.push({ name: column, type: columns.length > 1 && types.length === columns.length ? types[i]! : type }))
-    }
-    out[m[1]!] = rows
-  }
-  return out
-}
-
-// A file's column's default, in the server's form: a number, a quoted text
-// or `NULL`. `defaultOf` gives it, as SQLite's `dflt_value` writes it, or
-// null for none: the server's `DEFAULT NULL` of a column that may be null is
-// no default. A `DEFAULT` of another form is given as such, and so fails the
-// comparison with SQLite.
-const DEFAULT = / DEFAULT (NULL|-?\d+|'(?:[^']|'')*')(?= |$)/
-const defaultOf = (definition: string): string | null => {
-  if (!definition.includes(" DEFAULT ")) return null
-  const m = DEFAULT.exec(definition)
-  if (m === null) return `(a DEFAULT of another form: ${definition})`
-  return m[1] === "NULL" && !/ NOT NULL/.test(definition) ? null : m[1]!
-}
-
-// A file's column as the page writes its type: lowercase, no quotes, the
-// width that the server adds to an integer gone, no `NOT NULL` and no
-// default (the page's column tables give none: each default is compared
-// with SQLite's, by `defaultOf`, in its own case); `GENERATED ALWAYS AS` is
-// `as`; no space after a comma.
-const typeOf = (definition: string) =>
-  definition
-    .replace(/ NOT NULL/, "")
-    .replace(DEFAULT, "")
-    .replace(/^(tinyint|smallint|mediumint|int|bigint)\(\d+\)/, "$1")
-    .replace("GENERATED ALWAYS AS", "as")
-    .replaceAll("`", "")
-    .toLowerCase()
-    .replace(/,\s+/g, ",")
-const pageType = (type: string) => type.toLowerCase().replace(/,\s+/g, ",")
-
-test("each table's columns are the page's, in order, each with the page's MariaDB type", () => {
-  const page = pageColumns()
-  for (const table of TABLES) {
-    const want = (page[table] ?? []).map((column) => `${table}.${column.name}: ${pageType(column.type)}`)
-    const have = parsed[table].columns.map((column) => `${table}.${column.name}: ${typeOf(column.definition)}`)
-    expect(have).toEqual(want)
-  }
-  expect(Object.keys(page).sort()).toEqual([...TABLES].sort())
-})
-
-// Each `check (...)` of an SQLite `create table` text, in its order: the
-// text in its parentheses. A quote opens or closes a quoted text (its `''`
-// closes and opens one), in which no word and no parenthesis counts. The
-// text holds no comment, which this reader does not know (the case "SQLite's
-// text of each table holds no comment").
-const checksOf = (statement: string): Array<string> => {
-  const out: Array<string> = []
-  let quoted = false
-  for (let at = 0; at < statement.length; at++) {
-    if (statement[at] === "'") quoted = !quoted
-    const m = quoted ? null : /^check\s*\(/i.exec(statement.slice(at))
-    if (m === null || /\w/.test(statement[at - 1] ?? "")) continue
-    let depth = 0
-    let end = at + m[0].length - 1
-    for (; end < statement.length; end++) {
-      if (statement[end] === "'") quoted = !quoted
-      else if (!quoted && statement[end] === "(") depth++
-      else if (!quoted && statement[end] === ")" && --depth === 0) break
-    }
-    out.push(statement.slice(at + m[0].length, end))
-    at = end
-  }
-  return out
-}
-
-// The text of a generated column of an SQLite `create table` text, from
-// `as` on to the end of the column's definition (a `,` or the table's `)`
-// out of each parenthesis and quoted text), or a text that says it is not
-// found. The text holds no comment, which this reader does not know (an `as`
-// in a comment would be read as the column's): the case "SQLite's text of
-// each table holds no comment".
-const generatedOf = (statement: string, column: string): string => {
-  const m = new RegExp(`[(,]\\s*${column}\\s[^,]*?\\bas\\s*(?=\\()`, "i").exec(statement)
-  if (m === null) return `(no text of the generated column ${column})`
-  const from = m.index + m[0].length
-  let depth = 0
-  let quoted = false
-  let end = from
-  for (; end < statement.length; end++) {
-    const one = statement[end]
-    if (one === "'") quoted = !quoted
-    else if (quoted) continue
-    else if (one === "(") depth++
-    else if (one === ")" && --depth < 0) break
-    else if (one === "," && depth === 0) break
-  }
-  return statement.slice(from, end).trim()
-}
-
-// SQLite's schema, made in memory, read by its pragmas, and its checks from
-// each table's text.
-const sqlite = () => {
-  const db = new Database(":memory:")
-  for (const statement of schema) db.run(statement)
-  const out: Record<string, {
-    columns: Array<string>
-    primary: Array<string>
-    references: Array<string>
-    defaults: Array<string>
-    keys: Array<string>
-    unnamed: Array<string>
-    checks: Array<string>
-    generated: Record<string, string>
-  }> = {}
-  for (const table of TABLES) {
-    const columns = db.query<{ name: string; notnull: number; pk: number; dflt_value: string | null; hidden: number }, []>(`pragma table_xinfo(${table})`).all()
-    // A column's own collation: that of an index of the column alone with
-    // none of its own, made and dropped here.
-    const own = (column: string) => {
-      db.run(`create index everchat_probe on ${table} (${column})`)
-      const coll = db.query<{ coll: string }, []>("pragma index_xinfo(everchat_probe)").all()[0]!.coll
-      db.run("drop index everchat_probe")
-      return coll
-    }
-    // Each index but the primary key's (compared as the primary key): its
-    // name (SQLite's own key of a `unique` by `UNIQUE_NAMES`), whether it is
-    // unique, its key's columns in order (`pragma index_xinfo`), each with
-    // ` desc` when the index orders it so and with its collation when it is
-    // not the column's own (a file's key has no collation of its own, so
-    // such a column differs from each file's); a partial index says so, and
-    // no file has one. A collation's name has no case (SQLite takes `binary`
-    // and `BINARY` as one, and the pragma gives the name as the text spelled
-    // it): it is compared and written in lower case.
-    const unnamed: Array<string> = []
-    const keys = db.query<{ name: string; unique: number; origin: string; partial: number }, []>(`pragma index_list(${table})`).all()
-      .filter((index) => index.origin !== "pk")
-      .map((index) => {
-        const on = db.query<{ seqno: number; name: string | null; desc: number; coll: string; key: number }, []>(`pragma index_xinfo(${index.name})`).all()
-          .filter((column) => column.key === 1)
-          .sort((a, b) => a.seqno - b.seqno)
-          .map((column) => {
-            if (column.name === null) return "(an expression)"
-            const coll = column.coll.toLowerCase() === own(column.name).toLowerCase() ? "" : ` collate ${column.coll.toLowerCase()}`
-            return `${column.name}${column.desc ? " desc" : ""}${coll}`
-          })
-          .join(", ")
-        let name = index.name
-        if (index.origin === "u") {
-          unnamed.push(`${table} (${on})`)
-          name = UNIQUE_NAMES[`${table} (${on})`] ?? `(SQLite's own ${index.name}, not in UNIQUE_NAMES)`
-        }
-        return `${index.unique ? "unique key" : "key"} ${name} (${on})${index.partial ? " where (a partial index)" : ""}`
-      })
-      .sort()
-    const text = db.query<{ sql: string }, []>(`select sql from sqlite_schema where type = 'table' and name = '${table}'`).get()!.sql
-    const references = db.query<{ id: number; seq: number; table: string; from: string; to: string; on_update: string; on_delete: string }, []>(`pragma foreign_key_list(${table})`).all()
-    const grouped = new Map<number, typeof references>()
-    for (const one of references) grouped.set(one.id, [...(grouped.get(one.id) ?? []), one])
-    out[table] = {
-      columns: columns.map((column) => `${column.name}${column.notnull ? " not null" : ""}`),
-      primary: columns.filter((column) => column.pk > 0).sort((a, b) => a.pk - b.pk).map((column) => column.name),
-      references: [...grouped.values()].map((parts) => {
-        const sorted = parts.sort((a, b) => a.seq - b.seq)
-        // A file's reference has no rule or `ON DELETE CASCADE` (another
-        // line is in `unknown`): SQLite's other rules are written out, so
-        // that they differ.
-        const { on_delete, on_update } = sorted[0]!
-        const rule = (on_delete === "CASCADE" ? " cascade" : on_delete === "NO ACTION" ? "" : ` on delete ${on_delete}`) + (on_update === "NO ACTION" ? "" : ` on update ${on_update}`)
-        return `(${sorted.map((one) => one.from).join(", ")}) -> ${sorted[0]!.table} (${sorted.map((one) => one.to).join(", ")})${rule}`
-      }).sort(),
-      defaults: columns.map((column) => `${table}.${column.name}: ${column.dflt_value ?? "none"}`),
-      keys,
-      unnamed,
-      checks: checksOf(text),
-      // pragma table_xinfo: `hidden` 2 is a virtual generated column, 3 a
-      // stored one.
-      generated: Object.fromEntries(columns.filter((column) => column.hidden === 2 || column.hidden === 3).map((column) => [`${table}.${column.name}`, generatedOf(text, column.name)]))
-    }
-  }
-  db.close()
-  return out
-}
-
-// No reader of SQLite's texts (`checksOf`, `generatedOf`) takes a comment
-// off: such a reader must know every form of a quote, and a wrong one passes
-// in silence. A comment changes nothing that SQLite reads, so none may be
-// there; a `--` or a `/*` in a quoted text fails too. Each table that the
-// database holds is read (`madeTables`), one of `TABLES` or not.
-test("SQLite's text of each table holds no comment (no -- and no /*, in a quoted text too): the readers of its checks and of its generated columns do not know one", () => {
-  // Each table whose text holds a comment's mark, with the mark.
-  const found = madeTables().flatMap((table) => ["--", "/*"].filter((mark) => table.sql.includes(mark)).map((mark) => `${table.name}: ${mark}`))
-  expect(found).toEqual([])
-})
-
-test("each table's columns with not null, its primary key and its references are SQLite's, but for the differences named", () => {
-  const lite = sqlite()
-  for (const table of TABLES) {
-    const one = parsed[table]
-    const columns = one.columns.map((column) => {
-      const notNull = / NOT NULL/.test(column.definition) && !NOT_NULL_IN_FILE_ONLY.includes(`${table}.${column.name}`)
-      return `${column.name}${notNull ? " not null" : ""}`
-    })
-    expect([table, columns]).toEqual([table, lite[table]!.columns])
-    expect([table, one.primary]).toEqual([table, lite[table]!.primary])
-    const references = one.references.map((ref) => `(${ref.columns.join(", ")}) -> ${ref.table} (${ref.to.join(", ")})${ref.cascade ? " cascade" : ""}`).sort()
-    expect([table, references]).toEqual([table, lite[table]!.references])
-  }
-  // Each named difference is one: the file says NOT NULL, SQLite does not.
-  for (const name of NOT_NULL_IN_FILE_ONLY) {
-    const [table, column] = name.split(".") as [Table, string]
-    expect([name, / NOT NULL/.test(parsed[table].columns.find((one) => one.name === column)!.definition), lite[table]!.columns.includes(column)]).toEqual([name, true, true])
-  }
-  // Each generated column, of SQLite's or of a file, is one of `GENERATED`,
-  // with SQLite's text and the file's.
-  const fileGenerated = Object.fromEntries(
-    TABLES.flatMap((table) =>
-      parsed[table].columns.flatMap((column) => {
-        const m = /GENERATED ALWAYS AS (.+)$/.exec(column.definition)
-        return m === null ? [] : [[`${table}.${column.name}`, m[1]!] as const]
-      })
-    )
+test("the form of one table, whole: its keys sorted as the server sorts them, the index of a reference that no key starts with, the references by name, the checks of an id's 16 bytes and of a flag", () => {
+  expect(createTable(DESCRIPTION.find((table) => table.name === "everchat_chat")!)).toBe(
+    [
+      "CREATE TABLE `everchat_chat` (",
+      "  `id` bigint(20) NOT NULL AUTO_INCREMENT,",
+      "  `tenant` varbinary(16) NOT NULL,",
+      "  `uuid` varbinary(16) NOT NULL,",
+      "  `pick` bigint(20) NOT NULL,",
+      "  `goal` mediumtext DEFAULT NULL,",
+      "  `draft` mediumtext DEFAULT NULL,",
+      "  `taken` bigint(20) NOT NULL DEFAULT -1,",
+      "  `seq` bigint(20) NOT NULL DEFAULT 0,",
+      "  `wakeups` tinyint(4) NOT NULL DEFAULT 1,",
+      "  `created` bigint(20) NOT NULL,",
+      "  `updated` bigint(20) NOT NULL,",
+      "  PRIMARY KEY (`id`),",
+      "  UNIQUE KEY `everchat_chat_uuid` (`uuid`),",
+      "  KEY `everchat_chat_tenant` (`tenant`),",
+      "  KEY `everchat_chat_pick_fk` (`pick`),",
+      "  CONSTRAINT `everchat_chat_pick_fk` FOREIGN KEY (`pick`) REFERENCES `everchat_pick` (`id`),",
+      "  CONSTRAINT `everchat_chat_tenant_fk` FOREIGN KEY (`tenant`) REFERENCES `everchat_tenant` (`id`) ON DELETE CASCADE,",
+      "  CONSTRAINT `everchat_chat_ck1` CHECK (octet_length(`tenant`) = 16),",
+      "  CONSTRAINT `everchat_chat_ck2` CHECK (octet_length(`uuid`) = 16),",
+      "  CONSTRAINT `everchat_chat_ck3` CHECK (`wakeups` in (0,1))",
+      ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin ROW_FORMAT=DYNAMIC;",
+      ""
+    ].join("\n")
   )
-  const liteGenerated = Object.assign({}, ...TABLES.map((table) => lite[table]!.generated)) as Record<string, string>
-  const generated = Object.fromEntries(
-    [...new Set([...Object.keys(liteGenerated), ...Object.keys(fileGenerated)])].map((name) => [name, { sqlite: liteGenerated[name] ?? "(none)", file: fileGenerated[name] ?? "(none)" }])
-  )
-  expect(generated).toEqual(GENERATED)
-})
-
-test("each column's default is SQLite's (pragma table_xinfo); the server's DEFAULT NULL of a column that may be null is none", () => {
-  const lite = sqlite()
-  for (const table of TABLES) {
-    const defaults = parsed[table].columns.map((column) => `${table}.${column.name}: ${defaultOf(column.definition) ?? "none"}`)
-    expect(defaults).toEqual(lite[table]!.defaults)
-  }
-})
-
-test("each table's unique keys and plain indexes are SQLite's, by name and columns in order, but for the differences named: the server's index of a reference, the names of SQLite's own keys", () => {
-  const lite = sqlite()
-  for (const table of TABLES) {
-    const one = parsed[table]
-    const keys = one.keys
-      .filter((key) => !isReferenceIndex(table, key))
-      .map((key) => `${key.unique ? "unique key" : "key"} ${key.name} (${key.columns.join(", ")})`)
-      .sort()
-    expect([table, keys]).toEqual([table, lite[table]!.keys])
-    // The server's indexes of references: one for each reference whose
-    // columns no other key starts with, and no other.
-    const starts = (columns: ReadonlyArray<string>, key: ReadonlyArray<string>) => columns.every((column, i) => key[i] === column)
-    const others = [one.primary, ...one.keys.filter((key) => !isReferenceIndex(table, key)).map((key) => key.columns)]
-    const needed = one.references.filter((ref) => !others.some((key) => starts(ref.columns, key))).map((ref) => ref.name).sort()
-    expect([table, one.keys.filter((key) => isReferenceIndex(table, key)).map((key) => key.name).sort()]).toEqual([table, needed])
-  }
-  // Each name of UNIQUE_NAMES is of one key of SQLite's own making.
-  expect(TABLES.flatMap((table) => lite[table]!.unnamed).sort()).toEqual(Object.keys(UNIQUE_NAMES).sort())
-})
-
-// Each check of a file, by its name, pinned beside SQLite's check of the
-// same place (the n-th of the table's checks, but for `NO_FILE_CHECK`): the
-// text in SQLite's `check (...)`, and the text that the server shows, each
-// whole. The two are one meaning, read by eye when a pair is written; a
-// change of either side fails the case "each table's checks", which shows
-// the two texts. (Until ec-7.1 a normal form of the two dialects, a reader of
-// each one's precedence with tests on random texts against both engines,
-// compared them; the pins replace it: 38 short texts, each reviewed with
-// its change, need no parser, and the contract's cases prove what each
-// check refuses on both stores.)
-const CHECK_TEXTS: Readonly<Record<string, readonly [sqlite: string, file: string]>> = {
-  everchat_chat_ck1: ["wakeups in (0, 1)", "`wakeups` in (0,1)"],
-  everchat_turn_ck1: ["status in ('running', 'done', 'stopped', 'failed')", "`status` in ('running','done','stopped','failed')"],
-  everchat_turn_ck2: ["steps > 0", "`steps` > 0"],
-  everchat_turn_ck3: ["tokens > 0", "`tokens` > 0"],
-  everchat_turn_ck4: ["(status = 'running') = (ended is null)", "`status` = 'running' = (`ended` is null)"],
-  everchat_turn_ck5: ["(steps is null) = (tokens is null)", "`steps` is null = (`tokens` is null)"],
-  everchat_turn_item_ck1: ["kind in ('user', 'turn', 'back')", "`kind` in ('user','turn','back')"],
-  everchat_call_ck1: ["status in ('running', 'done', 'failed', 'denied', 'cut', 'pending')", "`status` in ('running','done','failed','denied','cut','pending')"],
-  everchat_call_ck2: ["(parent is null) = (vendor_id is not null)", "`parent` is null = (`vendor_id` is not null)"],
-  everchat_call_ck3: ["(status = 'running') = (ended is null)", "`status` = 'running' = (`ended` is null)"],
-  everchat_msg_ck1: ["more in (0, 1)", "`more` in (0,1)"],
-  everchat_image_ck1: ["source in ('person', 'tool')", "`source` in ('person','tool')"],
-  everchat_node_ck1: ["l >= 0", "`l` >= 0"],
-  everchat_node_ck2: ["i >= 0", "`i` >= 0"],
-  everchat_view_ck1: ["name in ('chat', 'seen')", "`name` in ('chat','seen')"],
-  everchat_view_ck2: ["batch in (0, 1)", "`batch` in (0,1)"],
-  everchat_usage_ck1: ["served in ('turn', 'compaction', 'goal')", "`served` in ('turn','compaction','goal')"],
-  everchat_log_ck1: ["level in ('debug', 'info', 'warn', 'error')", "`level` in ('debug','info','warn','error')"],
-  everchat_event_ck1: ["type in ('accepted', 'start', 'call', 'message', 'end')", "`type` in ('accepted','start','call','message','end')"],
-  everchat_event_ck2: ["(msg is null) = (msg_last is null)", "`msg` is null = (`msg_last` is null)"],
-  everchat_event_ck3: ["msg_last >= msg", "`msg_last` >= `msg`"],
-  everchat_approval_ck1: ["status in ('pending', 'yes', 'no', 'expired', 'running', 'done', 'failed', 'cut')", "`status` in ('pending','yes','no','expired','running','done','failed','cut')"],
-  everchat_approval_ck2: ["(status = 'pending') = (answered is null)", "`status` = 'pending' = (`answered` is null)"],
-  everchat_approval_ck3: ["(status in ('done', 'failed', 'cut')) = (ended is not null)", "`status` in ('done','failed','cut') = (`ended` is not null)"],
-  everchat_approval_ck4: ["status <> 'expired' or who is null", "`status` <> 'expired' or `who` is null"],
-  everchat_wake_ck1: ["missed >= 0", "`missed` >= 0"],
-  everchat_wake_ck2: ["fired >= 0", "`fired` >= 0"],
-  everchat_wake_ck3: ["settled in (0, 1)", "`settled` in (0,1)"],
-  everchat_wake_ck4: ["failed >= 0", "`failed` >= 0"],
-  everchat_wake_ck5: ["why in ('fired', 'unwake', 'person', 'failed')", "`why` in ('fired','unwake','person','failed')"],
-  everchat_wake_ck6: ["(cron is null) <> (at is null)", "`cron` is null <> (`at` is null)"],
-  everchat_wake_ck7: ["at is null or first = at", "`at` is null or `first` = `at`"],
-  everchat_wake_ck8: ["(turn is null) = (call is null)", "`turn` is null = (`call` is null)"],
-  everchat_wake_ck9: ["(stopped is null) = (why is null)", "`stopped` is null = (`why` is null)"],
-  everchat_wake_ck10: ["stop_call is null or (why is not null and why = 'unwake')", "`stop_call` is null or `why` is not null and `why` = 'unwake'"],
-  everchat_wake_ck11: ["stopped is null or (due is null and pending is null)", "`stopped` is null or `due` is null and `pending` is null"],
-  everchat_wake_ck12: ["pending is null or slot is null or pending > slot", "`pending` is null or `slot` is null or `pending` > `slot`"],
-  everchat_wake_ck13: ["last_turn is not null or settled = 1", "`last_turn` is not null or `settled` = 1"]
-}
-
-test("each table's checks are SQLite's, in its order (section 8's, which the names <table>_ck<n> follow), each pinned with SQLite's text in CHECK_TEXTS, but for the differences named", () => {
-  const lite = sqlite()
-  const named: Array<string> = []
-  const have: Array<string> = []
-  const want: Array<string> = []
-  for (const table of TABLES) {
-    const kept = lite[table]!.checks.filter((check) => {
-      const none = NO_FILE_CHECK.includes(`${table}: ${check}`)
-      if (none) named.push(`${table}: ${check}`)
-      return !none
-    })
-    // Each of the file's checks, with SQLite's of its place.
-    parsed[table].checks.forEach((check, i) => have.push(`${check.name}: ${JSON.stringify([kept[i] ?? "(no check of SQLite there)", check.text])}`))
-    kept.slice(parsed[table].checks.length).forEach((check) => have.push(`${table}: ${JSON.stringify([check, "(no check of the file there)"])}`))
-  }
-  for (const [name, pair] of Object.entries(CHECK_TEXTS)) want.push(`${name}: ${JSON.stringify(pair)}`)
-  expect(have).toEqual(want)
-  // Each named difference is one: an SQLite check that is there.
-  expect(named.sort()).toEqual([...NO_FILE_CHECK].sort())
 })
 
 test("the seed names each id and name of KINDS, once", () => {
@@ -709,31 +289,50 @@ for (const server of PATHS) {
       })
     }, SLOW)
 
-    // Not a wanted behaviour: what the store's edge must hold (see `CHECKS`).
-    test("MariaDB pads a short id, which the store's edge must hold: in strict mode, a tenant's id and a chat's uuid of 1 and of 2 bytes are each stored as 16 bytes with zero bytes after, a select by the 2 bytes finds no row, and 17 bytes are refused", async () => {
+    // The ids (`uuid` of the description, `varbinary(16)` with a check of
+    // its 16 bytes): a short one is refused by the check (4025), not padded
+    // with zero bytes as `binary(16)` would; a long one by its type in
+    // strict mode (1406). As root's text of a statement, and through the
+    // store's client (`session`, which sends a `Uint8Array` as bytes).
+    test("an id of 0, 1 or 15 bytes is refused by its check (4025) and one of 17 by its type (1406): a tenant's id, a chat's tenant and a chat's uuid, as SQL's text and through the store's client; 16 bytes pass", async () => {
       await onServer(server, async (one) => {
         await make(one, "acme_dev")
-        expect((await rows(one, "acme_dev", "select @@session.sql_mode"))[0]![0]!.split(",")).toContain("STRICT_TRANS_TABLES")
         const tenant = "00112233445566778899aabbccddeeff"
-        const seventeen = tenant + "00"
-        await one.query(
-          [
-            "use acme_dev",
-            "insert into everchat_tenant (id, created) values (x'01', 1), (x'0102', 1), (x'" + tenant + "', 1)",
-            "insert into everchat_pick (vendor, model, effort, speed, created) values ('v', 'm', 'e', 's', 1)",
-            "insert into everchat_chat (tenant, uuid, pick, created, updated) values (x'" + tenant + "', x'01', 1, 1, 1), (x'" + tenant + "', x'0102', 1, 1, 1)"
-          ].join("; ")
+        await one.query(`use acme_dev; insert into everchat_tenant (id, created) values (x'${tenant}', 1); insert into everchat_pick (vendor, model, effort, speed, created) values ('v', 'm', 'e', 's', 1)`)
+        const bad = ["", "01", "ab".repeat(15), "cd".repeat(17)]
+        const code = (hex: string) => (hex.length === 34 ? 1406 : 4025)
+        const statements = (hex: string) => [
+          `insert into everchat_tenant (id, created) values (x'${hex}', 1)`,
+          `insert into everchat_chat (tenant, uuid, pick, created, updated) values (x'${hex}', x'${"ee".repeat(16)}', 1, 1, 1)`,
+          `insert into everchat_chat (tenant, uuid, pick, created, updated) values (x'${tenant}', x'${hex}', 1, 1, 1)`
+        ]
+        const said: Array<string> = []
+        for (const hex of bad) {
+          for (const statement of statements(hex)) {
+            said.push(await one.query(`use acme_dev; ${statement}`).then(() => "ok", (cause: Error) => /\bERROR (\d+) /.exec(cause.message)?.[1] ?? cause.message))
+          }
+        }
+        expect(said).toEqual(bad.flatMap((hex) => [String(code(hex)), String(code(hex)), String(code(hex))]))
+        const through = await Effect.runPromise(
+          Effect.gen(function*() {
+            const sql = yield* SqlClient.SqlClient
+            const errno = (statement: Effect.Effect<unknown, SqlError.SqlError>) =>
+              Effect.match(statement, { onFailure: (error) => errnoOf(error) ?? "no errno", onSuccess: () => "ok" })
+            const out: Array<number | string> = []
+            const known = Uint8Array.from(Buffer.from(tenant, "hex"))
+            for (const hex of bad) {
+              const id = Uint8Array.from(Buffer.from(hex, "hex"))
+              out.push(yield* errno(sql`insert into everchat_tenant (id, created) values (${id}, 1)`))
+              out.push(yield* errno(sql`insert into everchat_chat (tenant, uuid, pick, created, updated) values (${id}, ${new Uint8Array(16).fill(0xee)}, 1, 1, 1)`))
+              out.push(yield* errno(sql`insert into everchat_chat (tenant, uuid, pick, created, updated) values (${known}, ${id}, 1, 1, 1)`))
+            }
+            out.push(yield* errno(sql`insert into everchat_chat (tenant, uuid, pick, created, updated) values (${known}, ${new Uint8Array(16).fill(0xee)}, 1, 1, 1)`))
+            return out
+          }).pipe(Effect.provide(session({ socket: one.socket, user: "root", schema: "acme_dev" })))
         )
-        const padded = ["01" + "00".repeat(15), "16"]
-        const padded2 = ["0102" + "00".repeat(14), "16"]
-        expect(await rows(one, "acme_dev", `select hex(id), length(id) from everchat_tenant where id <> x'${tenant}' order by id`)).toEqual([padded, padded2])
-        expect(await rows(one, "acme_dev", "select hex(uuid), length(uuid) from everchat_chat order by uuid")).toEqual([padded, padded2])
-        expect(await rows(one, "acme_dev", "select (select count(*) from everchat_tenant where id = x'0102'), (select count(*) from everchat_chat where uuid = x'0102')")).toEqual([["0", "0"]])
-        // The server's code of a value too long (1406, under strict mode),
-        // not its English text.
-        await expect(one.query(`use acme_dev; insert into everchat_tenant (id, created) values (x'${seventeen}', 1)`)).rejects.toThrow(/\bERROR 1406 /)
-        await expect(one.query(`use acme_dev; insert into everchat_chat (tenant, uuid, pick, created, updated) values (x'${tenant}', x'${seventeen}', 1, 1, 1)`)).rejects.toThrow(/\bERROR 1406 /)
-        expect(await rows(one, "acme_dev", "select (select count(*) from everchat_tenant), (select count(*) from everchat_chat)")).toEqual([["3", "2"]])
+        expect(through).toEqual([...bad.flatMap((hex) => [code(hex), code(hex), code(hex)]), "ok"])
+        expect(await rows(one, "acme_dev", "select hex(id), length(id) from everchat_tenant")).toEqual([[tenant.toUpperCase(), "16"]])
+        expect(await rows(one, "acme_dev", "select hex(uuid), length(uuid) from everchat_chat")).toEqual([["EE".repeat(16), "16"]])
       })
     }, SLOW)
   })

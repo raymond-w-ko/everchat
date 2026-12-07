@@ -74,11 +74,18 @@ the rules for every file.
   over the `SqlClient` and the `Guard` in the context, with no check, for
   the tests and the comparison. No layer of `Store` or `Reads` for one chat
   of a file: MariaDB serves only through `Chats`.
-- `./tables` (`packages/mariadb/src/tables.ts`): `TABLES`, the names of the
-  19 tables, as a constant list in the order of the `create table`
-  statements of SQLite's schema (an order in which each table's references
-  are there before it), and their type `Table`. It holds no text of a file
-  and imports no file of `schema/`: a caller gives the texts as a value.
+- `./tables` (`packages/mariadb/src/tables.ts`): the maker of the
+  schema's files from the one description of the tables
+  (`@everchat/core/tables`, "The schema's files"). `TABLES`, the names of
+  the 19 tables, in the description's order (an order in which each
+  table's references are there before it), and their type `Table`;
+  `TYPES`, each type of the description as MariaDB writes it; `OPTIONS`,
+  the line of each table's options; `showCreate(table)`, the server's
+  `show create table` text of a table; `createTable(table)`, a file's
+  text; and `files()`, each file's text by its table's name. It imports no
+  file of `schema/`: the recipe `just schema` writes them
+  (`tools/schema.ts`), and a caller of the start's check gives the texts
+  as a value.
 - `./testing` (`packages/mariadb/tests/server.ts`): the tests' help, as
   sqlite's `./testing` is: `start`, which starts a private MariaDB server
   for a test ("The servers of the checks"), with options of `mariadbd`
@@ -261,8 +268,15 @@ rule and the closed list of the processes that it starts.
 
 ## The schema's files
 
-The schema of the store on MariaDB at the mark 9 (`docs/schema.html`) is a
-set of files at the root of the repository, not in the package:
+The schema of the store on MariaDB at the mark 10 (`docs/schema.html`) is
+a set of files at the root of the repository, not in the package. The
+files of the tables are made: one description of the tables in TypeScript
+(`packages/core/src/tables.ts`, the entry `@everchat/core/tables`) makes
+both schemas, SQLite's at run time and these files by the recipe
+`just schema` (`tools/schema.ts`). The description is in the core because
+both stores read it, and `tools/graph.ts` lets this package reach only
+`packages/core/` and `packages/sqlite/src/sql.ts`, and the core may import
+no store; it is data, with no import.
 
 - `schema/mariadb/` is `skeema`'s tree, and holds only what `skeema` reads.
   `schema/mariadb/.skeema` names the server by the variables of the
@@ -279,23 +293,30 @@ set of files at the root of the repository, not in the package:
   `bigint auto_increment`) and `lint-reserved-word=ignore` (the column
   `call`, which a statement always quotes). No file names a host, a port, a
   user, a schema or a password.
-- `schema/mariadb/everchat/everchat_<table>.sql`, one for each table: its
-  bytes are the server's `show create table` text of the table in a fresh
+- `schema/mariadb/everchat/everchat_<table>.sql`, one for each table,
+  written by `just schema` (`createTable` of `src/tables.ts`): its bytes
+  are the server's `show create table` text of the table in a fresh
   schema, then `;` and one newline, and nothing else (no comment, no `use`,
   no second statement): the form that `skeema format` writes. The text is
   the same on 10.11 and on 11.8, since each table states its collation:
   `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin
-  ROW_FORMAT=DYNAMIC`. Each reference is named
-  `everchat_<table>_<column>_fk`, with the index that the server adds for
-  it written out; each check `everchat_<table>_ck<n>`, n from 1 in the
-  order of the table's checks in the page's section 8 that have one here.
-  SQLite's checks of an id's 16 bytes (`everchat_tenant.id`,
-  `everchat_chat.uuid`) have none, a difference from SQLite: on MariaDB the
-  schema does not hold an id's 16 bytes. A value of more than 16 bytes is
-  refused in strict mode, which the store's session sets; a shorter one is
-  stored with zero bytes after it, with no error, and a check cannot see
-  it. The length is held by the store's edge, which
-  makes each id from a UUID before a statement. No view, no trigger.
+  ROW_FORMAT=DYNAMIC`. The server's form, which the maker follows: an
+  integer's width (`bigint(20)`, `int(11)`, `tinyint(4)`); the keys in the
+  order PRIMARY, the unique keys with no column that may be null, those
+  with one, the plain indexes, then the index that the server adds for
+  each reference that no other key's first columns cover, named as the
+  reference; the references in the order of their names; then the checks.
+  Each reference is named `everchat_<table>_<column>_fk` (its last
+  column); each check `everchat_<table>_ck<n>`, n from 1 in the order of
+  the table's columns, as SQLite's checks of section 8. An id
+  (`everchat_tenant.id`, `everchat_chat.tenant`, `everchat_chat.uuid`) is
+  `varbinary(16)` with the check `octet_length(<id>) = 16`, as SQLite's
+  `length(<id>) = 16`: a value of more than 16 bytes is refused in strict
+  mode (1406), which the store's session sets, and a shorter one by the
+  check (4025). `binary(16)`, the type of the mark 9 and before, padded a
+  short one with zero bytes, and the start's check refuses it ("The
+  start's check"). No view, no trigger, and no check across columns: those
+  rules are the core's (`docs/schema.html`, section 1).
 - `schema/mariadb-admin/` holds the administrator's statements that are
   rows or rights, beside `skeema`'s tree (whose `lint` warns of a file of
   rows): `grants.sql`, the rights of the store's user ("The rights"), and
@@ -313,31 +334,20 @@ package is a fault of `just check`, and no file of a package names one by
 an import.
 A test reads the files by their path from the root (`tests/schema.ts`).
 
-**A change of the schema** (`packages/sqlite/src/schema.ts`,
-`docs/schema.html`) **changes the files of `schema/mariadb/` in the same
-batch**. The comparisons of `src/tables.test.ts` (with the page's column
-tables, and with SQLite's schema made in memory) fail until it does for a
-change of:
-
-- the tables, their names and their order;
-- the columns, in order, with their MariaDB types (the page's column
-  tables), `not null` and their defaults;
-- the primary keys;
-- the unique keys and the plain indexes, by name and columns in order;
-- the references, with their columns and their rules (`on delete`,
-  `on update`);
-- the checks' expressions, in their order: each check of a file is pinned
-  whole beside SQLite's check of its place (`CHECK_TEXTS`), so a change of
-  either side fails until the pair is written again, which a person checks
-  by eye (one meaning);
-- the generated column's expression, pinned in the same way.
-
-The differences that the comparisons name (in `src/tables.test.ts`, each
-with its reason) are not compared: the `not null` of a rowid's column, the
-names of SQLite's own keys of a `unique`, the server's index of a
-reference, and SQLite's two checks of an id's 16 bytes. A person still
-reads by eye, at a change of the schema, each named difference and the
-page's words on the two texts ("Two DDL texts").
+**A change of the schema is a change of the description**
+(`packages/core/src/tables.ts`), then `just schema`, which writes the
+files of `schema/mariadb/everchat/` and the block of the page's section 8,
+in the same commit. `just check` fails while a file differs from what the
+description makes, as with a lock file (`bun tools/schema.ts --check`: a
+file that differs, is missing, or names no table of the description). The
+tests of the maker (`src/tables.test.ts`): with no server, each file is
+`createTable` of its table, the names are the description's and SQLite's,
+each type's text in both stores is a literal, and one whole file
+(`everchat_chat`) is a literal; on each server of the depth, a schema made
+from the files gives, for each table, a `show create table` text equal
+byte for byte to its file (the proof of the form on 10.11 and 11.8), and
+an id of 0, 1, 15 or 17 bytes is refused. The tests of the recipe and its
+check are `tools/schema.test.ts`.
 
 ## The store's client
 
@@ -487,8 +497,9 @@ deployment's chats are made, opened and read on a MariaDB server through
   launch's transaction of `open`, and `Chats.make`) it sends no statement:
   the lease's epoch, by a locking read, comes there with the lease, before
   the chat's lock.
-- **An id.** The schema does not hold an id's 16 bytes (`binary(16)` pads a
-  short value; "The schema's files"). The store's edge does: `Chats.make`,
+- **An id.** The schema holds an id's 16 bytes (`varbinary(16)` with a
+  check of its length; "The schema's files"). The store's edge holds it
+  first: `Chats.make`,
   `Chats.store` and `Chats.reads` take a tenant and a chat as texts and
   make 16 bytes only of a UUID (`parsed` of the shared store). A tenant
   that is no UUID fails `make` with its `StoreError`, and `store` and
@@ -730,7 +741,11 @@ driver's `SqlError`, passed on.
   `TABLES`; a row of `everchat_kind` that is missing, has another name or
   is one more than `KINDS` (`@everchat/core/store`), with the id and the
   two names. Two texts that differ only in a line's indent or comma are one
-  difference of the whole text.
+  difference of the whole text. So a schema of the mark 9 and before, whose
+  ids are `binary(16)`, is refused with one difference for each of the
+  three ids (`everchat_tenant.id`, `everchat_chat.tenant`,
+  `everchat_chat.uuid`), and one for each check that it lacks or has more
+  (`src/check.test.ts`, "the ids made binary(16)").
 - **All at once.** The error holds every difference: the binary log's
   first, then in the order of `TABLES`, then the tables of the prefix,
   then the rows of the kinds, then the caller's texts; its message has one line for each. It holds lines of

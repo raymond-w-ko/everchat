@@ -4,7 +4,8 @@
 // MariaDB: from the repository's files (`schema/mariadb/`, the package's
 // `AGENTS.md`, "The schema's files"), read by their path from the root, as
 // the tests of `local` reach `tools/mcpexample.ts`. No module of the package
-// reads them: `../src/tables.ts` holds only their names.
+// reads them: `../src/tables.ts` makes their texts from the description,
+// and `tables.test.ts` proves that the files are those texts.
 //
 // - `texts()`: the text of each table's file, by the table's name, in the
 //   order of `TABLES`.

@@ -110,6 +110,7 @@ import {
 } from "@everchat/core/store"
 import * as Rules from "@everchat/core/rules"
 import { type CallRow as CallState, type ChatSwitch, firstFault, numberFault, refused, type Ruled, type TurnState } from "@everchat/core/rules"
+import { changing, type TableName } from "@everchat/core/tables"
 import * as Wakes from "@everchat/core/wake"
 
 // Rows, as SQLite gives them
@@ -997,16 +998,23 @@ const usageFault = (usage: NewUsage) =>
 
 // A table whose rows change by a rule of the core (`transition`): its
 // read of one row by its key, as the rule takes it, and the fields that a
-// rule may change, each with its column. A field that is not here is
-// written once, by the row's insert: a rule that changes one is a defect.
+// rule may change, each with its column: the columns that change of the
+// table's description (`@everchat/core/tables`, `fields`). A field that is
+// not there is written once, by the row's insert: a rule that changes one
+// is a defect. So no rule moves a row to another chat or changes its key.
 interface Changing<Row> {
-  readonly table: string
+  readonly table: TableName
   // The key: `chat`, a row of the chat by its number (`chat`, `n`);
   // `tenant`, the chat's own row by its tenant and its id.
   readonly key: "chat" | "tenant"
   readonly read: (sql: SqlClient.SqlClient, bound: Bound, n: number) => Effect.Effect<Row | undefined, SqlError.SqlError | Schema.SchemaError>
-  readonly columns: ReadonlyArray<readonly [keyof Row & string, string]>
+  readonly columns: ReadonlyArray<readonly [string, string]>
 }
+
+// The columns of `table` that change, each with its field in a row of the
+// store (`last_turn` is `lastTurn`).
+const fields = (table: TableName): ReadonlyArray<readonly [string, string]> =>
+  changing(table).map((name) => [name.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()), name] as const)
 
 // A turn's row as its end changes it.
 const TurnStateRow = Schema.Struct({
@@ -1025,7 +1033,7 @@ const TURNS: Changing<TurnState> = {
   key: "chat",
   read: (sql, { chat }, n) =>
     Effect.map(Effect.flatMap(sql.unsafe("select n as id, status, ended, why from everchat_turn where chat = ? and n = ?", [chat, n]), decodeTurnStates), (rows) => rows[0]),
-  columns: [["status", "status"], ["ended", "ended"], ["why", "why"]]
+  columns: fields("everchat_turn")
 }
 
 const CALLS: Changing<CallState> = {
@@ -1042,43 +1050,21 @@ const CALLS: Changing<CallState> = {
       ),
       (rows) => rows[0]
     ),
-  columns: [["status", "status"], ["output", "output"], ["size", "size"], ["shown", "shown"], ["pgid", "pgid"], ["ended", "ended"]]
+  columns: fields("everchat_call")
 }
 
 const APPROVALS: Changing<Approval> = {
   table: "everchat_approval",
   key: "chat",
   read: (sql, { chat }, n) => Effect.map(approvalRows(sql, chat, " and a.n = ?", [n]), (rows) => rows[0]),
-  columns: [
-    ["status", "status"],
-    ["who", "who"],
-    ["answer", "answer"],
-    ["answered", "answered"],
-    ["output", "output"],
-    ["ended", "ended"],
-    ["msg", "msg"],
-    ["updated", "updated"]
-  ]
+  columns: fields("everchat_approval")
 }
 
 const WAKES: Changing<Wake> = {
   table: "everchat_wake",
   key: "chat",
   read: (sql, { chat }, n) => Effect.map(wakeRows(sql, chat, " and n = ?", [n]), (rows) => rows[0]),
-  columns: [
-    ["due", "due"],
-    ["slot", "slot"],
-    ["pending", "pending"],
-    ["missed", "missed"],
-    ["fired", "fired"],
-    ["lastTurn", "last_turn"],
-    ["settled", "settled"],
-    ["failed", "failed"],
-    ["stopped", "stopped"],
-    ["why", "why"],
-    ["stopCall", "stop_call"],
-    ["updated", "updated"]
-  ]
+  columns: fields("everchat_wake")
 }
 
 const ChatSwitchRow = Schema.Struct({ wakeups: Schema.Literals([0, 1]), updated: Schema.Int })
@@ -1093,7 +1079,7 @@ const CHATS: Changing<ChatSwitch> = {
       Effect.flatMap(sql`select wakeups, updated from everchat_chat where tenant = ${tenant} and id = ${id}`, decodeSwitches),
       (rows) => (rows[0] === undefined ? undefined : { wakeups: rows[0].wakeups === 1, updated: rows[0].updated })
     ),
-  columns: [["wakeups", "wakeups"], ["updated", "updated"]]
+  columns: fields("everchat_chat")
 }
 
 // What a transition did: no row of that key (`none`); the rule refused,
@@ -1545,8 +1531,7 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
       return n
     })
 
-  const callFault = (call: { readonly turn: number; readonly parent?: number | null | undefined }) =>
-    firstFault([numberFault("a call's turn", call.turn, "whole"), numberFault("a call's parent", call.parent, "whole")])
+  const callFault = Rules.newCallFault
 
   const startCall = Effect.fn("Store.startCall")(function*(call: NewCall) {
     yield* checked(callFault(call))
@@ -1783,6 +1768,8 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   // reports (docs/schema.html, sections 4 and 7).
   const eventStep = (event: NewEvent) =>
     Effect.gen(function*() {
+      const fault = Rules.eventFault(event)
+      if (fault !== null) return yield* Effect.die(new Error(fault))
       const row = yield* only(yield* sql<{ seq: number }>`select seq from everchat_chat where tenant = ${tenant} and id = ${chat}`)
       const n = row.seq + 1
       const created = yield* now

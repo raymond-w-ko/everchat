@@ -23,8 +23,5 @@ CREATE TABLE `everchat_approval` (
   CONSTRAINT `everchat_approval_chat_fk` FOREIGN KEY (`chat`) REFERENCES `everchat_chat` (`id`) ON DELETE CASCADE,
   CONSTRAINT `everchat_approval_msg_fk` FOREIGN KEY (`chat`, `msg`) REFERENCES `everchat_msg` (`chat`, `i`) ON DELETE CASCADE,
   CONSTRAINT `everchat_approval_turn_fk` FOREIGN KEY (`chat`, `turn`) REFERENCES `everchat_turn` (`chat`, `n`) ON DELETE CASCADE,
-  CONSTRAINT `everchat_approval_ck1` CHECK (`status` in ('pending','yes','no','expired','running','done','failed','cut')),
-  CONSTRAINT `everchat_approval_ck2` CHECK (`status` = 'pending' = (`answered` is null)),
-  CONSTRAINT `everchat_approval_ck3` CHECK (`status` in ('done','failed','cut') = (`ended` is not null)),
-  CONSTRAINT `everchat_approval_ck4` CHECK (`status` <> 'expired' or `who` is null)
+  CONSTRAINT `everchat_approval_ck1` CHECK (`status` in ('pending','yes','no','expired','running','done','failed','cut'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin ROW_FORMAT=DYNAMIC;

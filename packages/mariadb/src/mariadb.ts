@@ -67,10 +67,11 @@
 //   statement yet. The lease's epoch, read by a locking read, comes here
 //   with the lease (a later batch), before the chat's lock.
 //
-// An id: the schema does not hold an id's 16 bytes (`binary(16)` pads a
-// short value with zero bytes). The store's edge does: `Chats` takes a
-// tenant and a chat as texts and makes 16 bytes only of a UUID (`parsed`,
-// in the shared store).
+// An id: the schema holds an id's 16 bytes (`varbinary(16)` with a check
+// of its length, which refuses a short one; `binary(16)` would pad it with
+// zero bytes, and the start's check refuses that type). The store's edge
+// holds it first: `Chats` takes a tenant and a chat as texts and makes 16
+// bytes only of a UUID (`parsed`, in the shared store).
 
 import { Clock, Context, Effect, FileSystem, Layer, Schema } from "effect"
 import { SqlClient, SqlError } from "effect/sql"

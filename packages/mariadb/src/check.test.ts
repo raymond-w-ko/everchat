@@ -83,6 +83,16 @@ test("a column's type: a line of both with another text, named, with its line in
   ])
 })
 
+test("the ids as binary(16), the schema before varbinary(16): one difference for each of the three columns, named, with both texts", () => {
+  const tenant = compare("everchat_tenant", FILES.everchat_tenant, swap(shown("everchat_tenant"), "`id` varbinary(16)", "`id` binary(16)"))
+  const chat = compare("everchat_chat", FILES.everchat_chat, swap(swap(shown("everchat_chat"), "`tenant` varbinary(16)", "`tenant` binary(16)"), "`uuid` varbinary(16)", "`uuid` binary(16)"))
+  expect([...tenant, ...chat]).toEqual([
+    { _tag: "Line", table: "everchat_tenant", change: "other", line: "column", name: "id", at: 2, file: "`id` varbinary(16) NOT NULL", server: "`id` binary(16) NOT NULL" },
+    { _tag: "Line", table: "everchat_chat", change: "other", line: "column", name: "tenant", at: 3, file: "`tenant` varbinary(16) NOT NULL", server: "`tenant` binary(16) NOT NULL" },
+    { _tag: "Line", table: "everchat_chat", change: "other", line: "column", name: "uuid", at: 4, file: "`uuid` varbinary(16) NOT NULL", server: "`uuid` binary(16) NOT NULL" }
+  ])
+})
+
 test("a column missing: a line of the file that the server lacks", () => {
   const why = lineOf("everchat_turn", "`why`")
   const server = swap(shown("everchat_turn"), "  `why` mediumtext DEFAULT NULL,\n", "")
@@ -157,11 +167,11 @@ test("a check's text changed: the check of both with another text", () => {
 })
 
 test("a check missing: the file's check that the server lacks, also the last line before the options", () => {
-  const ck = lineOf("everchat_turn", "CONSTRAINT `everchat_turn_ck5`")
+  const ck = lineOf("everchat_turn", "CONSTRAINT `everchat_turn_ck3`")
   // The line before it loses its comma, which is no difference.
-  const server = swap(shown("everchat_turn"), ",\n  CONSTRAINT `everchat_turn_ck5` CHECK (`steps` is null = (`tokens` is null))\n", "\n")
+  const server = swap(shown("everchat_turn"), ",\n  CONSTRAINT `everchat_turn_ck3` CHECK (`tokens` > 0)\n", "\n")
   expect(compare("everchat_turn", FILES.everchat_turn, server)).toEqual([
-    { _tag: "Line", table: "everchat_turn", change: "lacks", line: "check", name: "everchat_turn_ck5", at: ck.at, file: ck.text, server: null }
+    { _tag: "Line", table: "everchat_turn", change: "lacks", line: "check", name: "everchat_turn_ck3", at: ck.at, file: ck.text, server: null }
   ])
 })
 
@@ -467,8 +477,18 @@ const CHANGES: ReadonlyArray<{ readonly name: string; readonly sql: string; read
   {
     // The last check: a check made again goes to the end of the list.
     name: "a check's expression changed",
-    sql: "alter table everchat_turn drop constraint everchat_turn_ck5, add constraint everchat_turn_ck5 check (`steps` is null = (`tokens` is not null))",
-    want: [["everchat_turn", "other", "check", "everchat_turn_ck5"]]
+    sql: "alter table everchat_turn drop constraint everchat_turn_ck3, add constraint everchat_turn_ck3 check (`tokens` > 1)",
+    want: [["everchat_turn", "other", "check", "everchat_turn_ck3"]]
+  },
+  {
+    // The schema of the mark 9 and before: `binary(16)` pads a short id
+    // with zero bytes. The start refuses it, and names the three columns.
+    // MariaDB refuses a change of a column's type in a reference (1833),
+    // also with `foreign_key_checks = 0`: the reference goes, and comes
+    // back with its name, so it is no difference.
+    name: "the ids made binary(16)",
+    sql: "alter table everchat_chat drop foreign key everchat_chat_tenant_fk; alter table everchat_tenant modify `id` binary(16) NOT NULL; alter table everchat_chat modify `tenant` binary(16) NOT NULL, modify `uuid` binary(16) NOT NULL, add constraint everchat_chat_tenant_fk foreign key (`tenant`) references everchat_tenant (`id`) on delete cascade",
+    want: [["everchat_tenant", "other", "column", "id"], ["everchat_chat", "other", "column", "tenant"], ["everchat_chat", "other", "column", "uuid"]]
   },
   {
     // A table with no column of text: a table's collation that is not its

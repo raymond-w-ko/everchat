@@ -97,7 +97,10 @@ const withConnection = <A, E>(file: string, effect: Effect.Effect<A, E, Store | 
 const refused = (sql: SqlClient.SqlClient, statement: string, params: ReadonlyArray<unknown> = []) =>
   Effect.map(Effect.result(sql.unsafe(statement, params)), (result) => (result._tag === "Success" ? "passed" : String(result.failure.reason.cause)))
 
-test("through the store's own connection, a REPLACE of a message, a node and an event is refused, and so are a delete, a REPLACE and a move of the chat's row", async () => {
+// A move of the chat's row to a tenant that is there is no rule of the
+// file (it is the code's: no update of the store names the chat's tenant,
+// `database.test.ts`); to one that is not there, the reference refuses it.
+test("through the store's own connection, a REPLACE of a message, a node and an event is refused, and so are a delete and a REPLACE of the chat's row, and a move of it to a tenant that is not there", async () => {
   const file = newFile()
   const errors = await withConnection(file, Effect.gen(function*() {
     const store = yield* Store
@@ -122,13 +125,13 @@ test("through the store's own connection, a REPLACE of a message, a node and an 
       count: yield* store.count
     }
   }))
-  expect(errors.message).toContain("everchat_msg is append only")
-  expect(errors.message2).toContain("everchat_msg is append only")
-  expect(errors.node).toContain("everchat_node is written once")
-  expect(errors.event).toContain("everchat_event is append only")
+  expect(errors.message).toContain("everchat_msg is deleted only with its chat")
+  expect(errors.message2).toContain("everchat_msg is deleted only with its chat")
+  expect(errors.node).toContain("everchat_node is deleted only with its chat")
+  expect(errors.event).toContain("everchat_event is deleted only with its chat")
   expect(errors.deleted).toContain("everchat_chat is deleted only with its tenant")
   expect(errors.replaced).toContain("everchat_chat is deleted only with its tenant")
-  expect(errors.moved).toContain("everchat_chat keeps its id, its tenant and its uuid")
+  expect(errors.moved).toContain("FOREIGN KEY constraint failed")
   expect([errors.count, errors.chat.pick]).toEqual([1, PICK])
   expect(rows(file, "select i, text from everchat_msg")).toEqual([{ i: 0, text: "kept" }])
   expect(rows(file, "select text from everchat_node")).toEqual([{ text: "user: kept" }])

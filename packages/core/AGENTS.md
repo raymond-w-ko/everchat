@@ -11,6 +11,17 @@ The root `AGENTS.md` holds the rules for every file.
   declares, for the core's own type check only, what it may use beyond
   `ESNext`. Its entries: `.` (the turn loop) and one for each module that
   another package imports.
+- `packages/core/src/tables.ts` (the entry `./tables`): the one
+  description of the tables, from which SQLite's schema
+  (`@everchat/sqlite/schema`) and MariaDB's files (`@everchat/mariadb/tables`,
+  `just schema`) are made: each table's purpose, columns (a small set of
+  types, `not null`, a default, a simple check, whether it `changes`), key,
+  references, unique keys, indexes and deletes. It is data, with no
+  import, in the core because both stores read it. The columns that
+  `changes` names are the only ones that a rule may change (the shared
+  store's `transition`) and, on MariaDB, that the store's user may update
+  (`schema/mariadb-admin/grants.sql`; `grants.test.ts` of `mariadb` holds
+  the two lists equal).
 - A test goes with the code that it tests, so
   four tests named after a module of the core are in other packages:
   `sandbox.test.ts` in `codemode` (the engine of `thread.ts`),
@@ -156,8 +167,13 @@ wake-ups) changes by a rule of the core, never by SQL:
   caller's `output`: a call that may not wait never calls it. `makeWake`
   asks `full` of its count of active rows.
 - The checks of an input (`...Fault`: `ceilingFault`, `answerFault`,
-  `makeFault`, `pendFault`, `readFault`, `stopFault`) say why a store
-  refuses an input before its transaction. `numberFault` is the one check
+  `makeFault`, `newCallFault`, `eventFault`, `pendFault`, `readFault`,
+  `stopFault`) say why a store refuses an input before its transaction.
+  The rules across a row's columns are here only, not in the database's
+  checks or triggers (since the mark 10): `makeFault` holds a wake-up's
+  shape (a routine or a reminder, a reminder's first slot, its turn and
+  call), `newCallFault` a call's vendor's id, and `eventFault` an event's
+  messages in order. `numberFault` is the one check
   of a number that a store writes: a whole number up to 2^53, and one of
   32 bits for a column of 32 bits (a node's level, a turn's `steps`, a
   call's `pgid`, a wake-up's counts of fires and failures, which `fire`
@@ -165,7 +181,8 @@ wake-ups) changes by a rule of the core, never by SQL:
   `StoreError`.
 - The tests of the rules run in memory, once, with no store
   (`rules.test.ts`, `wake.test.ts`): fixed cases of each rule, the
-  property that each row a rule gives keeps the table's checks, and the
+  property that each row a rule gives keeps the table's rules across its
+  columns and changes only the columns that change (the description), and the
   comparison of the wake-ups' rules with a model of the page's states over
   seeded sequences. The contract's suites keep a case of each member on
   each database, for the wiring.

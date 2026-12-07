@@ -17,7 +17,5 @@ CREATE TABLE `everchat_event` (
   CONSTRAINT `everchat_event_msg_fk` FOREIGN KEY (`chat`, `msg`) REFERENCES `everchat_msg` (`chat`, `i`) ON DELETE CASCADE,
   CONSTRAINT `everchat_event_msg_last_fk` FOREIGN KEY (`chat`, `msg_last`) REFERENCES `everchat_msg` (`chat`, `i`) ON DELETE CASCADE,
   CONSTRAINT `everchat_event_turn_fk` FOREIGN KEY (`chat`, `turn`) REFERENCES `everchat_turn` (`chat`, `n`) ON DELETE CASCADE,
-  CONSTRAINT `everchat_event_ck1` CHECK (`type` in ('accepted','start','call','message','end')),
-  CONSTRAINT `everchat_event_ck2` CHECK (`msg` is null = (`msg_last` is null)),
-  CONSTRAINT `everchat_event_ck3` CHECK (`msg_last` >= `msg`)
+  CONSTRAINT `everchat_event_ck1` CHECK (`type` in ('accepted','start','call','message','end'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin ROW_FORMAT=DYNAMIC;

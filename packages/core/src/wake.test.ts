@@ -24,6 +24,7 @@ import { test } from "node:test"
 import { seeded } from "@everchat/sqlite/contract/harness"
 import type { Ruled } from "./rules.ts"
 import { type NewWake, type Wake, WAKE_FAILURES, WAKE_MISSED_MAX, WAKE_TEXT_MAX, type WakeEnd } from "./store.ts"
+import { table } from "./tables.ts"
 import { fire, full, makeFault, newWake, pend, pendFault, readFault, settle, stop, stopFault } from "./wake.ts"
 
 const T0 = 1_800_000_000_000
@@ -42,9 +43,9 @@ const changed = (ruled: Ruled<Wake>): Wake => {
   return ruled.row
 }
 
-// The table's checks (docs/schema.html, everchat_wake; the CHECKs of
-// schema/mariadb/everchat/everchat_wake.sql), on a row: the names of those
-// that it breaks.
+// The row's rules (docs/schema.html, everchat_wake), on a row: the names of
+// those that it breaks. The database holds the checks of one column (the
+// counts, the list of whys); the rest are the rules' alone.
 const faults = (wake: Wake): Array<string> => {
   const broken: Array<string> = []
   if (wake.missed < 0 || wake.fired < 0 || wake.failed < 0) broken.push("counts 0 or more")
@@ -61,9 +62,13 @@ const faults = (wake: Wake): Array<string> => {
   return broken
 }
 
-// What the make wrote, which no rule changes (the trigger
-// everchat_wake_no_new_make), with the row's id and its time of making.
-const made = (wake: Wake) => [wake.id, wake.text, wake.cron, wake.at, wake.zone, wake.first, wake.turn, wake.call, wake.created]
+// What the make wrote, which no rule changes, with the row's id and its
+// time of making: the fields whose column changes on no update (the
+// description, `@everchat/core/tables`), but the chat.
+const MADE = table("everchat_wake").columns
+  .filter((c) => !c.changes && c.name !== "chat")
+  .map((c) => (c.name === "n" ? "id" : c.name)) as ReadonlyArray<keyof Wake>
+const made = (wake: Wake) => MADE.map((field) => wake[field])
 
 // Fixed cases
 // -----------
@@ -108,6 +113,20 @@ test("makeFault: a text of 0 or 2,001 characters is refused, 1 and 2,000 pass; a
   assert.equal(makeFault({ ...ROUTINE, turn: 1.5, call: 1 }, "x"), "a wake-up's turn is a whole number, not 1.5")
   assert.equal(makeFault({ ...ROUTINE, turn: 1, call: Number.NaN }, "x"), "a wake-up's call is a whole number, not NaN")
   assert.equal(makeFault({ ...ROUTINE, first: Number.MAX_SAFE_INTEGER }, "x"), null)
+})
+
+test("makeFault: a routine and a reminder pass; both, neither, a reminder whose first slot is not its time, a turn with no call and a call with no turn are refused; each make that passes gives a row that keeps the row's rules", () => {
+  assert.deepEqual(MADE, ["id", "text", "cron", "at", "zone", "first", "turn", "call", "created"])
+  const passes: ReadonlyArray<NewWake> = [ROUTINE, REMINDER, { ...ROUTINE, turn: 3, call: 4 }, { ...REMINDER, turn: null, call: null }]
+  for (const one of passes) {
+    assert.equal(makeFault(one, one.text), null)
+    assert.deepEqual(faults(newWake(one, 1, T0)), [])
+  }
+  assert.equal(makeFault({ ...ROUTINE, at: T0 }, "x"), "a wake-up is a routine (cron) or a reminder (at), not both and not neither")
+  assert.equal(makeFault({ ...ROUTINE, cron: null }, "x"), "a wake-up is a routine (cron) or a reminder (at), not both and not neither")
+  assert.equal(makeFault({ ...REMINDER, first: T0 }, "x"), `a reminder's first slot is its time ${T0 + 600_000}, not ${T0}`)
+  assert.equal(makeFault({ ...ROUTINE, turn: 3 }, "x"), "a wake-up names the turn and the call that made it, or neither")
+  assert.equal(makeFault({ ...ROUTINE, call: 4 }, "x"), "a wake-up names the turn and the call that made it, or neither")
 })
 
 test("pendFault and readFault: a slot that is null, a fraction or past 2^53, a count that is null, below 0 or a fraction, and a next slot past 2^53 are refused; a null next slot passes", () => {

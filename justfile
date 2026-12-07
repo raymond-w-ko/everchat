@@ -69,7 +69,10 @@ test *args:
 # client of functions from outside, and for wakeups, the wake-ups by time;
 # the tools, but tools/golden.ts, with the Bun types (tools/tsconfig.json).
 # Then the boundaries of the packages, which the types do not see: their
-# imports and their manifests (tools/graph.ts).
+# imports and their manifests (tools/graph.ts). Then that the schema's files
+# (schema/mariadb/everchat/ and the block of SQLite's statements in
+# docs/schema.html) are what the one description of the tables makes, as a
+# lock file: `just schema` writes them (tools/schema.ts).
 # Last, that no file of the tree holds a word of the owner's list, which lives
 # outside the repository; with no list on this machine it checks nothing
 # (tools/words.ts).
@@ -91,7 +94,16 @@ check:
     bunx tsc --noEmit -p packages/host
     bunx tsc --noEmit -p tools
     bun tools/graph.ts
+    bun tools/schema.ts --check
     bun tools/words.ts
+
+# Write the schema's files from the one description of the tables
+# (packages/core/src/tables.ts): the MariaDB files of skeema,
+# schema/mariadb/everchat/<table>.sql, in the server's `show create table`
+# form, and the block of SQLite's statements in docs/schema.html, section 8.
+# `just check` fails until they are written and committed (tools/schema.ts).
+schema:
+    bun tools/schema.ts
 
 # Turn on the commit hook (tools/hooks/commit-msg) in this clone: no commit
 # message holds a word of the owner's list. Git does not carry the setting to

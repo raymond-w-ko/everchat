@@ -23,7 +23,5 @@ CREATE TABLE `everchat_turn` (
   CONSTRAINT `everchat_turn_pick_fk` FOREIGN KEY (`pick`) REFERENCES `everchat_pick` (`id`),
   CONSTRAINT `everchat_turn_ck1` CHECK (`status` in ('running','done','stopped','failed')),
   CONSTRAINT `everchat_turn_ck2` CHECK (`steps` > 0),
-  CONSTRAINT `everchat_turn_ck3` CHECK (`tokens` > 0),
-  CONSTRAINT `everchat_turn_ck4` CHECK (`status` = 'running' = (`ended` is null)),
-  CONSTRAINT `everchat_turn_ck5` CHECK (`steps` is null = (`tokens` is null))
+  CONSTRAINT `everchat_turn_ck3` CHECK (`tokens` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin ROW_FORMAT=DYNAMIC;

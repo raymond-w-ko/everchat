@@ -9,8 +9,9 @@ The root `AGENTS.md` holds the rules for every file.
   SQLite and MariaDB share), `./database` (`packages/sqlite/src/database.ts`,
   it opens the file, makes the schema on an empty one, and refuses a file
   of another version), `./schema` (`packages/sqlite/src/schema.ts`, the
-  schema whole: the tables in one list of statements, and its mark; no
-  changes of the tables), `./testing` (`packages/sqlite/tests/help.ts`,
+  schema whole: the tables in one list of statements, made at run time
+  from the one description of the tables, `@everchat/core/tables`, and its
+  mark, 10; no changes of the tables), `./testing` (`packages/sqlite/tests/help.ts`,
   what the tests that need a real store share, and `harness`, SQLite's
   harness of the contract's suites), `./contract/harness`
   (`packages/sqlite/tests/contract/harness.ts`, the type `Harness`, `PICK`,
@@ -202,9 +203,11 @@ one event are data (`Change`, `Logged`, `Then`, `NoteWrite`,
   and updates by the key only the columns that changed,
   as bound values. A table's description (`Changing`: `TURNS`, `CALLS`,
   `APPROVALS`, `WAKES`, `CHATS`) names its read and the columns that a
-  rule may change; a rule that changes another column is a defect. Only
-  the changed columns are written, because SQLite's triggers of a column
-  fire when the column is in the `set` at all. A change of many rows of a
+  rule may change, the description's `changes` (`@everchat/core/tables`);
+  a rule that changes another column is a defect, and the transition dies.
+  So a key's column, a row's chat and a column written once (a turn's
+  ceiling, an approval's call, a wake-up's make) never change: no trigger
+  holds it since the mark 10, and on MariaDB the user's rights do too. A change of many rows of a
   chat (`transitionAll`: `expireApprovals`, `cutApprovals`) takes the rows
   that its one select read, reads the clock once after it, and writes the
   rows with the same changed columns and values in one update by their
@@ -236,12 +239,15 @@ database" in the root `AGENTS.md`). This gives two things:
   chats [Q47].
 
 The schema: `docs/schema.html`, and "All state in the chat's database" in
-the root `AGENTS.md`. A change of the schema (`src/schema.ts`, `docs/schema.html`)
-changes MariaDB's files of `schema/mariadb/` in the same batch. The
-comparisons of `packages/mariadb/src/tables.test.ts` fail until it does for
-a change of the tables; the columns with their MariaDB types (the page's),
-`not null` and defaults; the primary keys; the unique keys and the indexes;
-the references with their rules; the checks' expressions but the named
-ones; the generated column's expression as the page writes it. The
-differences that the test names, and the page's words, a person reads by
-eye (`packages/mariadb/AGENTS.md`, "The schema's files").
+the root `AGENTS.md`. A change of the schema is a change of the one description
+(`packages/core/src/tables.ts`), then `just schema`, which writes MariaDB's
+files of `schema/mariadb/everchat/` and the block of the page's section 8
+in the same commit; `just check` fails while one differs
+(`packages/mariadb/AGENTS.md`, "The schema's files"). `src/schema.ts` makes
+its statements: each table `strict`, with its columns' checks (an id's 16
+bytes, a flag's 0 or 1, a list of words, a least value), its keys, its
+references, its indexes, and append only as made triggers
+(`<table>_no_update` for a table with no column that changes,
+`<table>_no_delete` for one whose rows are never deleted, or go only with
+their parent). A change of the statements is a new mark
+(`database.test.ts` pins the counts and the names).

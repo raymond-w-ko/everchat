@@ -23,7 +23,5 @@ CREATE TABLE `everchat_call` (
   CONSTRAINT `everchat_call_launch_fk` FOREIGN KEY (`chat`, `launch`) REFERENCES `everchat_launch` (`chat`, `n`) ON DELETE CASCADE,
   CONSTRAINT `everchat_call_parent_fk` FOREIGN KEY (`chat`, `parent`) REFERENCES `everchat_call` (`chat`, `n`) ON DELETE CASCADE,
   CONSTRAINT `everchat_call_turn_fk` FOREIGN KEY (`chat`, `turn`) REFERENCES `everchat_turn` (`chat`, `n`) ON DELETE CASCADE,
-  CONSTRAINT `everchat_call_ck1` CHECK (`status` in ('running','done','failed','denied','cut','pending')),
-  CONSTRAINT `everchat_call_ck2` CHECK (`parent` is null = (`vendor_id` is not null)),
-  CONSTRAINT `everchat_call_ck3` CHECK (`status` = 'running' = (`ended` is null))
+  CONSTRAINT `everchat_call_ck1` CHECK (`status` in ('running','done','failed','denied','cut','pending'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin ROW_FORMAT=DYNAMIC;

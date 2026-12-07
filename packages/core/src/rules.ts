@@ -24,6 +24,7 @@ import {
   type ApprovalEnd,
   type Call,
   type CallEnd,
+  type NewEvent,
   TOLD,
   type Turn,
   WAIT,
@@ -99,6 +100,18 @@ export const endTurn = <R extends TurnState>(turn: R, status: "done" | "stopped"
 export interface CallRow extends Call {
   readonly pgid: number | null
 }
+
+// Why a new call is refused before its transaction: a program (no parent)
+// has the vendor's id of its call, and a function's call (a parent) has
+// none; its turn and its parent are whole numbers. Or null. The rule of the
+// call's row, which no check of the database holds (docs/schema.html,
+// everchat_call).
+export const newCallFault = (call: { readonly turn: number; readonly parent?: number | null | undefined; readonly vendorId?: string | null | undefined }): string | null =>
+  ((call.parent ?? null) === null) === ((call.vendorId ?? null) === null)
+    ? call.parent === null || call.parent === undefined
+      ? "a program has the vendor's id of its call"
+      : "a function's call has no vendor's id"
+    : firstFault([numberFault("a call's turn", call.turn, "whole"), numberFault("a call's parent", call.parent, "whole")])
 
 // The end of a call that runs: its status, its output with its size in
 // bytes (`size`, from the store) and what its reader got (`shown`, else the
@@ -207,6 +220,17 @@ export const tellApproval = (approval: Approval, msg: number, now: number): Rule
     : approval.msg !== null
     ? refused(`the approval ${approval.id} was told already, at message ${approval.msg}`)
     : changed({ ...approval, msg, updated: now })
+
+// Events
+// ------
+
+// Why an event's row is refused: the last page of the message that it
+// reports is its first or after it. Or null. The store makes each event
+// itself, so a refusal is the store's defect (`eventStep` of
+// `@everchat/sqlite/sql`); the type `NewEvent` holds the rest of the row's
+// rule (the first page and the last are both there, or neither).
+export const eventFault = (event: NewEvent): string | null =>
+  "msg" in event && event.msgLast < event.msg ? `an event's last message ${event.msgLast} is before its first ${event.msg}` : null
 
 // The chat
 // --------
