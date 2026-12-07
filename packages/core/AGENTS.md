@@ -166,6 +166,14 @@ wake-ups) changes by a rule of the core, never by SQL:
   `endApproval`). `pendCall` asks `waitFault` before it calls the
   caller's `output`: a call that may not wait never calls it. `makeWake`
   asks `full` of its count of active rows.
+- Each input of a member that writes is decoded first, at the store's
+  edge, before its transaction, with the Schemas of `inputs.ts` (the
+  entry `./inputs`, `decodeInput`): a field missing or of another type, a
+  word outside its list (a turn's, a call's, an approval's or a
+  wake-up's end, a turn's item's kind), a number that is not finite. A
+  caller that casts past the types gets the same typed `StoreError` on
+  every store, and nothing is written (ec-11.6). A bare id is decoded as
+  a whole number up to 2^53 (`Id`). The checks below run next.
 - The checks of an input (`...Fault`: `ceilingFault`, `answerFault`,
   `makeFault`, `newCallFault`, `eventFault`, `pendFault`, `readFault`,
   `stopFault`) say why a store refuses an input before its transaction.

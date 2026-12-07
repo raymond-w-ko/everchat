@@ -15,6 +15,7 @@
     "./follow": "./src/follow.ts",
     "./functions": "./src/functions.ts",
     "./head": "./src/head.ts",
+    "./inputs": "./src/inputs.ts",
     "./limit": "./src/limit.ts",
     "./memory": "./src/memory.ts",
     "./pace": "./src/pace.ts",

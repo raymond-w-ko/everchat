@@ -653,14 +653,24 @@ log of diagnostics (1142), a `replace`, an insert of a kind, a read and an
 update of a table of the product in the same schema (and `show tables`
 does not list it), and a table made, altered, dropped or truncated. With
 no server, it ties the file to the description (`@everchat/core/tables`):
-each update right names the columns that change (`changing`), and the one
-delete right, the log's, is the one table that the store's SQL deletes
-from (the shared store and `src/mariadb.ts`, read by the scan
-`@everchat/sqlite/testing/scan`), which the description's `deletes`
-allows. That field says what the database lets pass, a cascade's deletes
-too, and drives SQLite's triggers; the right is narrower, and is not made
-from it. The scan finds no write of MariaDB's dialect that breaks the rule
-(no REPLACE, no ignore, no column that does not change).
+each update right names the columns that change (`changing`). That
+field and `deletes` say what the database lets pass, a cascade's deletes
+too, and drive SQLite's triggers; the rights are narrower, and are not
+made from them.
+
+`src/writes.test.ts` pins the store's writes. It lists each write
+statement of the store's SQL (`@everchat/sqlite/sql`, `@everchat/sqlite/bun`
+and `src/mariadb.ts`) as its literal text, with its table and the columns
+that it writes, and fails when a write is added, removed or changed. No
+SQL is parsed: a statement is a write when a line of it holds a verb of
+one (`insert`, `update`, `delete`, `replace`, `truncate`, `merge`,
+`upsert`). Each pin is checked against the description and the grants: an
+update or an upsert writes only columns that change, each named in its
+text, where the user may update; an insert goes where the user may
+insert; a delete only from a table whose rows are deleted, where the user
+may delete, and the one delete right, the log's, is the one table that
+the pins delete from. A new write is a change of the list, which a
+reviewer reads as code.
 
 ## The hosted entry, end to end
 

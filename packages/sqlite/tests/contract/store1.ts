@@ -27,7 +27,7 @@ import {
   type Wake,
   WHO_MAX
 } from "@everchat/core/store"
-import { change, type Harness, options, PICK } from "./harness.ts"
+import { change, type Harness, options, PICK, seeded } from "./harness.ts"
 import { addUsage, append, endTurn, putNodes, putView, startTurn, tellApproval } from "./writes.ts"
 
 // The harness of the store under test: `storeCases1` sets it, before it
@@ -671,8 +671,9 @@ export const storeCases1 = (harness: Harness) => {
       [true, "startCall", "Error: a program has the vendor's id of its call"],
       [true, "startCall", "Error: a program has the vendor's id of its call"],
       [true, "startCall", "Error: a function's call has no vendor's id"],
-      [true, "startProgram", "Error: a program has the vendor's id of its call"],
-      [true, "startProgram", "Error: a program has the vendor's id of its call"]
+      // Past the type, the decoder of the input refuses it first.
+      [true, "startProgram", "Error: program.vendorId: Missing key"],
+      [true, "startProgram", "Error: program.vendorId: Expected string"]
     ])
     // No call, and no event but the turn's start.
     expect(got.counts.map((row) => [Number(row.calls), Number(row.events)])).toEqual([[0, 1]])
@@ -1554,14 +1555,131 @@ export const storeCases1 = (harness: Harness) => {
       const after = yield* Effect.promise(() => counts())
       return { begun, accepted, after, next: (yield* store.beginTurn({ head: "{}", steps: 20, tokens: 100 }, 0)).turn }
     }))
-    const why = (ceiling: (typeof tries)[number]) =>
-      `Error: a turn's ceiling is both steps and tokens, each a whole number over 0, or neither, not ${ceiling.steps ?? null} steps and ${ceiling.tokens ?? null} tokens`
+    // A number that is not finite is refused by the decoder of the input
+    // (`@everchat/core/inputs`), which names the field; the rest by the
+    // ceiling's check.
+    const finite = (ceiling: (typeof tries)[number]) => [ceiling.steps, ceiling.tokens].every((one) => one === undefined || one === null || Number.isFinite(one))
+    const why = (ceiling: (typeof tries)[number], at: string) =>
+      finite(ceiling)
+        ? `Error: a turn's ceiling is both steps and tokens, each a whole number over 0, or neither, not ${ceiling.steps ?? null} steps and ${ceiling.tokens ?? null} tokens`
+        : `Error: ${at}.${Number.isFinite(ceiling.steps) ? "tokens" : "steps"}: Expected a finite number`
     expect(got.begun.map((error) => [error instanceof StoreError, error.op])).toEqual(tries.map(() => [true, "beginTurn"]))
-    expect(got.begun.map((error) => String(error.cause))).toEqual(tries.map(why))
-    // In a commit, the step's member: the turn's start.
-    expect(got.accepted.map((error) => [error instanceof StoreError, error.op])).toEqual(tries.map(() => [true, "startTurn"]))
-    expect(got.accepted.map((error) => String(error.cause))).toEqual(tries.map(why))
+    expect(got.begun.map((error) => String(error.cause))).toEqual(tries.map((ceiling) => why(ceiling, "start")))
+    // In a commit, the step's member: the turn's start; the decoder's
+    // refusal is the commit's.
+    expect(got.accepted.map((error) => [error instanceof StoreError, error.op])).toEqual(tries.map((ceiling) => [true, finite(ceiling) ? "startTurn" : "commit"]))
+    expect(got.accepted.map((error) => String(error.cause))).toEqual(tries.map((ceiling) => why(ceiling, "change.event.turn")))
     expect(got.after).toEqual(before)
     expect([got.next.id, got.next.steps, got.next.tokens]).toEqual([1, 20, 100])
+  })
+
+  // Inputs past the types
+  // ---------------------
+  // A caller that casts past TypeScript (an `as`, a value from JSON) gets
+  // the decoder's refusal (`@everchat/core/inputs`) at the store's edge,
+  // before the transaction, on every store (ec-11.5, ec-11.6).
+
+  test("inputs past the types are refused with StoreError and write nothing: a turn's end of running, a call's end of running, a running approval's end of no, a program whose vendor's id is NaN (ec-11.5)", async () => {
+    const file = h.newFile()
+    const got = await h.withStore(file, Effect.gen(function*() {
+      const store = yield* Store
+      const ids = yield* calls(store)
+      const approval = yield* store.pendCall(ids.send, (n) => `waits ${n}`)
+      yield* store.answerApproval(approval, { yes: true, who: "ann" })
+      yield* store.startApproval(approval)
+      const errors = [
+        yield* Effect.flip(store.commit(change({ messages: [{ kind: "asst", text: "x", turn: ids.turn }], event: { _tag: "logged", then: [{ _tag: "endTurn", turn: ids.turn, status: "running" as never, why: null }] } }))),
+        yield* Effect.flip(store.endCall(ids.read, { status: "running" as never, output: "x" })),
+        yield* Effect.flip(store.endApproval(approval, { status: "no" as never, output: "x" })),
+        yield* Effect.flip(store.startProgram({ turn: ids.turn, vendorId: Number.NaN as never, fn: "run", input: "x" }))
+      ]
+      return { errors, approval: yield* store.approval(approval), turn: yield* store.turn(ids.turn), read: yield* store.call(ids.read), calls: (yield* store.calls(ids.turn)).length, count: yield* store.count }
+    }))
+    expect(got.errors.map((error) => [error instanceof StoreError, error.op, String(error.cause)])).toEqual([
+      [true, "commit", "Error: change.event.then.0.status: Expected \"done\" | \"stopped\" | \"failed\""],
+      [true, "endCall", "Error: end.status: Expected \"done\" | \"failed\" | \"denied\" | \"cut\""],
+      [true, "endApproval", "Error: end.status: Expected \"done\" | \"failed\" | \"cut\""],
+      [true, "startProgram", "Error: program.vendorId: Expected string"]
+    ])
+    expect(Option.map(got.approval, (one) => one.status)).toEqual(Option.some("running"))
+    expect(Option.map(got.turn, (one) => [one.status, one.ended])).toEqual(Option.some(["running", null]))
+    expect(Option.map(got.read, (one) => [one.status, one.ended])).toEqual(Option.some(["running", null]))
+    expect([got.calls, got.count]).toEqual([6, 0])
+  })
+
+  test("the property: seeded sequences of the members that write, with inputs past the types (a word outside its list, NaN, Infinity, a fraction, a text for a number, null, none), leave no row that the checks of mark 9 refused", async () => {
+    const file = h.newFile()
+    const WORDS = ["running", "pending", "done", "stopped", "failed", "denied", "cut", "no", "yes", "expired", "kept", "unwake", "person", "", null, 3]
+    const NUMBERS = [1, 2, 3, 4, 7, 0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, "2", null, undefined]
+    const TEXTS = ["x", "", Number.NaN, 5, null, undefined]
+    const got = await h.withStore(file, Effect.gen(function*() {
+      const store = yield* Store
+      const ids = yield* calls(store)
+      const approval = yield* store.pendCall(ids.send, (n) => `waits ${n}`)
+      yield* store.makeWake({ text: "stand up", cron: "0 9 * * *", zone: "UTC", first: 1_800_000_000_000 }, 20)
+      let refused = 0
+      let wrote = 0
+      for (const seed of [1, 2, 3, 4]) {
+        const random = seeded(seed)
+        // Most values are of the type (an id of a row that is there, a
+        // text), so that a step reaches its row's rule; the rest are not.
+        const n = () => (random.next() < 0.6 ? random.pick([1, 2, 3, 4, 5, 6]) : random.pick(NUMBERS)) as never
+        const word = () => random.pick(WORDS) as never
+        const text = () => (random.next() < 0.6 ? "x" : random.pick(TEXTS)) as never
+        const steps: ReadonlyArray<() => Effect.Effect<unknown, unknown>> = [
+          () => store.endCall(n(), { status: word(), output: text(), shown: n() }),
+          () => store.commit(change({ event: { _tag: "logged", then: [{ _tag: "endTurn", turn: n(), status: word(), why: text() }] } })),
+          () => store.commit(change({ messages: [{ kind: "asst", text: "x" }], event: { _tag: "logged", then: [{ _tag: "endCall", call: n(), end: { status: word(), output: text() } }] } })),
+          () => store.endApproval(n(), { status: word(), output: text() }),
+          () => store.answerApproval(n(), { yes: random.pick([true, false, "yes", null]) as never, who: text(), text: text() }),
+          () => store.startApproval(n()),
+          () => store.pendCall(n(), (k) => `waits ${k}`),
+          () => store.startCall({ turn: n(), parent: n(), vendorId: text(), fn: text(), input: text() }),
+          () => store.startProgram({ turn: n(), vendorId: text(), fn: "run", input: text() }),
+          () => store.setCallPgid(n(), n()),
+          () => store.makeWake({ text: text(), cron: text(), at: n(), zone: "UTC", first: n(), turn: n(), call: n() }, 20),
+          () => store.pendWake(n(), { pending: n(), missed: n(), due: n() }),
+          () => store.settleWake(n(), n(), word()),
+          () => store.stopWake(n(), word(), n()),
+          () => store.beginTurn({ head: text(), steps: n(), tokens: n() }, n())
+        ]
+        for (let k = 0; k < 60; k++) {
+          const exit = yield* Effect.exit(random.pick(steps)())
+          if (Exit.isSuccess(exit)) wrote += 1
+          else refused += 1
+        }
+      }
+      return { refused, wrote, approval }
+    }))
+    // Both kinds of step came: refusals, and writes that passed.
+    expect(got.refused).toBeGreaterThan(40)
+    expect(got.wrote).toBeGreaterThan(0)
+    // The rows that mark 9's checks refused (docs/schema.html, the
+    // checks of turn, call, approval, wake-up and event), written out.
+    const broken = await h.rows<{ t: string; n: number }>(file, [
+      "select 'turn' as t, n from everchat_turn where not ((status = 'running') = (ended is null)) or not ((steps is null) = (tokens is null))",
+      "select 'call' as t, n from everchat_call where not ((parent is null) = (vendor_id is not null)) or not ((status = 'running') = (ended is null))",
+      "select 'approval' as t, n from everchat_approval where not ((status = 'pending') = (answered is null)) or not ((status in ('done', 'failed', 'cut')) = (ended is not null)) or not (status <> 'expired' or who is null)",
+      "select 'wake' as t, n from everchat_wake where not ((cron is null) <> (at is null)) or not (at is null or `first` = at) or not ((turn is null) = (`call` is null))" +
+      " or not ((stopped is null) = (why is null)) or not (stop_call is null or (why is not null and why = 'unwake')) or not (stopped is null or (due is null and pending is null))" +
+      " or not (pending is null or slot is null or pending > slot) or not (last_turn is not null or settled = 1)",
+      "select 'event' as t, n from everchat_event where not ((msg is null) = (msg_last is null)) or msg_last < msg"
+    ].join(" union all "))
+    expect(broken).toEqual([])
+  })
+
+  test("commit: an accepted message whose id would pass 2^53 - 1 (after a message of id 9007199254740991, which mark 9 took) is refused by the event's check, and the whole commit rolls back: no page, no event (ec-11.5)", async () => {
+    const file = h.newFile()
+    await h.withStore(file, Effect.void)
+    await h.write(file, "insert into everchat_msg (chat, i, kind, text, size, more, launch, created) values (1, 9007199254740991, 1, 'last', 4, 0, 1, 1)")
+    const got = await h.withStore(file, Effect.gen(function*() {
+      const store = yield* Store
+      const exit = yield* Effect.exit(store.commit(change({ messages: [{ kind: "user", text: "one more" }], event: { _tag: "accepted", turn: null } })))
+      return { cause: Exit.isFailure(exit) ? String(Cause.squash(exit.cause)) : "committed", seq: (yield* store.chat).seq }
+    }))
+    expect(got.cause).toBe("Error: an event's first message is a whole number, not 9007199254740992")
+    expect(got.seq).toBe(0)
+    expect((await h.rows<{ n: number }>(file, "select count(*) as n from everchat_msg")).map((row) => Number(row.n))).toEqual([1])
+    expect((await h.rows<{ n: number }>(file, "select count(*) as n from everchat_event")).map((row) => Number(row.n))).toEqual([0])
   })
 }
