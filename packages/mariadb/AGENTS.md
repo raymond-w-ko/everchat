@@ -651,7 +651,16 @@ with the server's number: an update of each table that refuses one (1142),
 of a column that does not change (1143), a delete of each table but the
 log of diagnostics (1142), a `replace`, an insert of a kind, a read and an
 update of a table of the product in the same schema (and `show tables`
-does not list it), and a table made, altered, dropped or truncated.
+does not list it), and a table made, altered, dropped or truncated. With
+no server, it ties the file to the description (`@everchat/core/tables`):
+each update right names the columns that change (`changing`), and the one
+delete right, the log's, is the one table that the store's SQL deletes
+from (the shared store and `src/mariadb.ts`, read by the scan
+`@everchat/sqlite/testing/scan`), which the description's `deletes`
+allows. That field says what the database lets pass, a cascade's deletes
+too, and drives SQLite's triggers; the right is narrower, and is not made
+from it. The scan finds no write of MariaDB's dialect that breaks the rule
+(no REPLACE, no ignore, no column that does not change).
 
 ## The hosted entry, end to end
 

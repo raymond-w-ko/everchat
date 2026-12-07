@@ -16,6 +16,7 @@ import { TestClock } from "effect/testing"
 import {
   ANSWER_MAX,
   type Answered,
+  type NewProgram,
   type NoteWrite,
   type Part,
   Store,
@@ -649,6 +650,35 @@ export const storeCases1 = (harness: Harness) => {
     expect(await h.rows(file, "select turn, a.call from everchat_approval a where chat = 1")).toEqual([{ turn: 2, call: got.send }])
   })
 
+  test("startCall and startProgram refuse a call of the wrong shape with StoreError before the transaction (newCallFault): a program with no vendor's id, a function's call with one; nothing is written, and the next call takes id 1 (ec-11.4)", async () => {
+    const file = h.newFile()
+    const got = await h.withStore(file, Effect.gen(function*() {
+      const store = yield* Store
+      const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
+      const errors = [
+        yield* Effect.flip(store.startCall({ turn: turn.id, fn: "run", input: "x" })),
+        yield* Effect.flip(store.startCall({ turn: turn.id, parent: null, vendorId: null, fn: "run", input: "x" })),
+        yield* Effect.flip(store.startCall({ turn: turn.id, parent: 1, vendorId: "call_1", fn: "send", input: "{}" })),
+        // A program's vendor's id that is not there, past the type.
+        yield* Effect.flip(store.startProgram({ turn: turn.id, fn: "run", input: "x" } as unknown as NewProgram)),
+        yield* Effect.flip(store.startProgram({ turn: turn.id, vendorId: null, fn: "run", input: "x" } as unknown as NewProgram))
+      ]
+      const counts = yield* Effect.promise(() => h.rows<{ calls: number; events: number }>(file, "select (select count(*) from everchat_call) as calls, (select count(*) from everchat_event) as events"))
+      const program = yield* store.startProgram({ turn: turn.id, vendorId: "call_1", fn: "run", input: "x" })
+      return { errors, counts, program, next: yield* store.startCall({ turn: turn.id, parent: program.id, fn: "send", input: "{}" }) }
+    }))
+    expect(got.errors.map((error) => [error instanceof StoreError, error.op, String(error.cause)])).toEqual([
+      [true, "startCall", "Error: a program has the vendor's id of its call"],
+      [true, "startCall", "Error: a program has the vendor's id of its call"],
+      [true, "startCall", "Error: a function's call has no vendor's id"],
+      [true, "startProgram", "Error: a program has the vendor's id of its call"],
+      [true, "startProgram", "Error: a program has the vendor's id of its call"]
+    ])
+    // No call, and no event but the turn's start.
+    expect(got.counts.map((row) => [Number(row.calls), Number(row.events)])).toEqual([[0, 1]])
+    expect([got.program.id, got.next]).toEqual([1, 2])
+  })
+
   test("pendCall: a call that is not running, a program, a call that waits already and a call that is not there are refused with StoreError, before the output is asked for: an output that throws is never called, and nothing is written", async () => {
     const file = h.newFile()
     const asked: Array<number> = []
@@ -1121,7 +1151,7 @@ export const storeCases1 = (harness: Harness) => {
     ])
   })
 
-  test("makeWake: the schema refuses a turn with no call, a call with no turn, a routine with a time, a wake-up with neither, a reminder whose first slot is not its time, and a turn that the chat has not: StoreError, nothing written; the next make takes id 1", async () => {
+  test("makeWake: the rules refuse a turn with no call, a call with no turn, a routine with a time, a wake-up with neither, a reminder whose first slot is not its time (makeFault), and the reference a turn that the chat has not: StoreError, nothing written; the next make takes id 1", async () => {
     const file = h.newFile()
     const got = await withClock(file, Effect.gen(function*() {
       const store = yield* Store
@@ -1139,8 +1169,9 @@ export const storeCases1 = (harness: Harness) => {
       const count = yield* Effect.promise(() => wakeCount(file))
       return { errors, count, next: yield* store.makeWake(REMINDER, 20) }
     }))
-    // Each store's database refuses each, with its own text, which no case
-    // reads: the outcome is the error's class and that nothing is written.
+    // The first five are the core's rule, before the transaction; the last
+    // is each database's reference, with its own text, which no case reads:
+    // the outcome is the error's class and that nothing is written.
     expect(got.errors.map((error) => [error instanceof StoreError, error.op])).toEqual(Array.from({ length: 6 }, () => [true, "makeWake"]))
     expect(got.count).toBe(0)
     expect(got.next._tag === "made" ? got.next.wake.id : got.next._tag).toBe(1)

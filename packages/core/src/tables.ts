@@ -107,9 +107,14 @@ export interface Table {
   readonly unique: ReadonlyArray<Index>
   readonly indexes: ReadonlyArray<Index>
   readonly references: ReadonlyArray<Reference>
-  // Whether a row is deleted: `yes`; `no`, never; or `with parent`, only
-  // when the row of its first reference is gone (the cascade of a chat's
-  // delete, or of its tenant's).
+  // Whether the database lets a row's delete pass: `yes`; `no`, never; or
+  // `with parent`, only when the row of its first reference is gone (the
+  // cascade of a chat's delete, or of its tenant's). It drives SQLite's
+  // triggers alone (`@everchat/sqlite/schema`). It is not the right of
+  // MariaDB's user, which is narrower: delete on the log only, the one
+  // table that the store's SQL deletes from (a `yes` here lets a cascade
+  // pass); `grants.test.ts` of `mariadb` ties that list to the store's
+  // SQL and to this field.
   readonly deletes: "yes" | "no" | "with parent"
   // SQLite: a table with no rowid (its key is the row's place).
   readonly rowid: boolean

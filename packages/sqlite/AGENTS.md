@@ -13,7 +13,12 @@ The root `AGENTS.md` holds the rules for every file.
   from the one description of the tables, `@everchat/core/tables`, and its
   mark, 10; no changes of the tables), `./testing` (`packages/sqlite/tests/help.ts`,
   what the tests that need a real store share, and `harness`, SQLite's
-  harness of the contract's suites), `./contract/harness`
+  harness of the contract's suites), `./testing/scan`
+  (`packages/sqlite/tests/scan.ts`, the scan of a store's writes in its
+  source, in every form that SQLite or MariaDB takes: `writes` and
+  `writeFaults`, which `src/database.test.ts` runs on the shared store and
+  SQLite's dialect, and `mariadb`'s `grants.test.ts` on MariaDB's),
+  `./contract/harness`
   (`packages/sqlite/tests/contract/harness.ts`, the type `Harness`, `PICK`,
   `options`, `change` and the seeded generator `seeded`),
   `./contract/writes` (`packages/sqlite/tests/contract/writes.ts`, the

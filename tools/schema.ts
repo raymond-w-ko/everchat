@@ -7,7 +7,10 @@
 //   text of `@everchat/mariadb/tables` (`createTable`): the server's
 //   `show create table` form, which an administrator applies with
 //   `skeema`. A file of the prefix `everchat_` that names no table of the
-//   description is removed.
+//   description is removed. `skeema` reads every `.sql` file of the
+//   directory, so any other file there but `.skeema` (`orders.sql`, a
+//   directory) is a fault too: the recipe does not remove it, and refuses
+//   to write until a person has.
 // - the block `<pre id="ddl-sqlite">` of `docs/schema.html`, section 8:
 //   SQLite's statements (`@everchat/sqlite/schema`), whole and in order,
 //   after the two pragmas of a connection, each table's statements after a
@@ -16,7 +19,8 @@
 // `bun tools/schema.ts --check`, a step of `just check`, writes nothing:
 // it prints one line for each file that differs from what the description
 // makes (`<path>: differs`, `<path>: missing`, `<path>: not a table of the
-// description`), and fails if there is one, as with a lock file. A change
+// description`, `<path>: not a file of the description`), and fails if
+// there is one, as with a lock file. A change
 // of the description then runs `just schema`, and commits its files.
 //
 // `bun tools/schema.ts [--check] [root]`: the root of the repository, by
@@ -60,28 +64,37 @@ export const pageWith = (page: string): string | null => {
   return to === -1 ? null : page.slice(0, from + OPEN.length) + block() + page.slice(to)
 }
 
-// Each path from the root that the description makes, with its text, and
-// the MariaDB files of the prefix that it does not make. A page with no
-// block is a fault of its own.
+// The one file of the directory that the description does not make:
+// `skeema`'s own options.
+const KEPT = ".skeema"
+
+// Each path from the root that the description makes, with its text; the
+// MariaDB files of the prefix that it does not make (`stale`, which the
+// recipe removes); and each other entry of the directory but `KEPT`
+// (`strange`, which it does not). A page with no block is a fault of its
+// own.
 export const plan = (root: string) => {
   const want = new Map<string, string>()
   for (const [name, text] of Object.entries(files())) want.set(path.join(SCHEMA_DIR, name + ".sql"), text)
   const page = fs.readFileSync(path.join(root, PAGE), "utf8")
   const made = pageWith(page)
   const dir = path.join(root, SCHEMA_DIR)
-  const stale = (fs.existsSync(dir) ? fs.readdirSync(dir) : [])
-    .filter((name) => name.startsWith("everchat_") && name.endsWith(".sql"))
+  const others = (fs.existsSync(dir) ? fs.readdirSync(dir) : [])
+    .filter((name) => name !== KEPT)
     .map((name) => path.join(SCHEMA_DIR, name))
     .filter((file) => !want.has(file))
     .sort()
+  const isStale = (file: string) => /^everchat_\w+\.sql$/.test(path.basename(file)) && fs.statSync(path.join(root, file)).isFile()
+  const stale = others.filter(isStale)
+  const strange = others.filter((file) => !isStale(file))
   if (made !== null) want.set(PAGE, made)
-  return { want, stale, noBlock: made === null }
+  return { want, stale, strange, noBlock: made === null }
 }
 
 // The lines of `--check`: each path that differs, is missing, or is not
 // the description's. Empty: the files are the description's.
 export const differences = (root: string): ReadonlyArray<string> => {
-  const { noBlock, stale, want } = plan(root)
+  const { noBlock, stale, strange, want } = plan(root)
   const out: Array<string> = []
   if (noBlock) out.push(`${PAGE}: no block ${OPEN}`)
   for (const [file, text] of want) {
@@ -90,13 +103,17 @@ export const differences = (root: string): ReadonlyArray<string> => {
     else if (fs.readFileSync(full, "utf8") !== text) out.push(`${file}: differs`)
   }
   for (const file of stale) out.push(`${file}: not a table of the description`)
+  for (const file of strange) out.push(`${file}: not a file of the description`)
   return out
 }
 
-// Writes each path that differs, and removes the stale files.
+// Writes each path that differs, and removes the stale files. It writes
+// nothing while the page has no block or the directory holds a file that
+// is not of the description: a person removes that one.
 export const write = (root: string): ReadonlyArray<string> => {
-  const { noBlock, stale, want } = plan(root)
+  const { noBlock, stale, strange, want } = plan(root)
   if (noBlock) throw new Error(`${PAGE} has no block ${OPEN}`)
+  if (strange.length > 0) throw new Error(`${strange.join(", ")}: not a file of the description, which skeema would read: remove it by hand`)
   const done: Array<string> = []
   for (const [file, text] of want) {
     const full = path.join(root, file)

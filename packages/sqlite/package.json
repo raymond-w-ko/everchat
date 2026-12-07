@@ -14,7 +14,8 @@
     "./database": "./src/database.ts",
     "./schema": "./src/schema.ts",
     "./sql": "./src/sql.ts",
-    "./testing": "./tests/help.ts"
+    "./testing": "./tests/help.ts",
+    "./testing/scan": "./tests/scan.ts"
   },
   "dependencies": {
     "@effect/sql-sqlite-bun": "4.1.2",

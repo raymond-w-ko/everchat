@@ -7,10 +7,10 @@ import { SqlClient } from "effect/sql"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { newFile, rows, write } from "../tests/help.ts"
+import { writeFaults, writes } from "../tests/scan.ts"
 import * as Database from "./database.ts"
 import { schema, VERSION } from "./schema.ts"
 import { DatabaseVersion, Kind, KINDS, StoreError } from "@everchat/core/store"
-import { changing, table, type TableName } from "@everchat/core/tables"
 
 const withDatabase = <A, E>(file: string, effect: Effect.Effect<A, E, SqlClient.SqlClient>) =>
   Effect.runPromise(effect.pipe(Effect.provide(Database.layer(file))))
@@ -711,34 +711,99 @@ test("a REPLACE of a view, which has no rowid, writes only the view of the chat 
 
 // The rule that a row keeps its chat and its key, and each column that its
 // insert wrote, is the code's, not a trigger's (docs/schema.html, section
-// 1): an update writes only the columns that change of the table's
-// description (`changing`, `@everchat/core/tables`). The store's one write
-// of a row by a rule (`transition`) writes those alone, by its columns
-// (`fields`); its other updates are texts of `sql.ts` and of SQLite's
-// dialect (`sqlite.ts`), read here: each names only columns that change,
-// and each delete a table whose rows are deleted.
+// 1): each write of the store's SQL names only columns that change of the
+// table's description, and deletes only where rows are deleted
+// (`@everchat/sqlite/testing/scan`). The texts are those of `sql.ts` and
+// of SQLite's dialect (`sqlite.ts`); the two writes of an interpolated
+// table are the transitions, whose columns `changedColumns` holds.
 const STORE_SQL = ["sql.ts", "sqlite.ts"].map((name) => fs.readFileSync(path.join(import.meta.dir, name), "utf8")).join("\n")
 
-test("each update of the store's SQL names only columns that change (the description), each upsert's do update too, and each delete a table whose rows are deleted", () => {
-  const updates = [
-    ...[...STORE_SQL.matchAll(/update (everchat_\w+) set ([\s\S]*?) where /g)].map((m) => [m[1]!, m[2]!] as const),
-    ...[...STORE_SQL.matchAll(/insert into (everchat_\w+)[^`]*?on conflict \([^)]*\) do update\s+set ([^`]*)`/g)].map((m) => [m[1]!, m[2]!] as const)
-  ].map(([table, set]) => [table, [...set.matchAll(/(?:^|,)\s*(\w+)\s*=/g)].map((m) => m[1]!)] as const)
-  expect(updates).toEqual([
-    ["everchat_launch", ["ended", "why"]],
-    ["everchat_launch", ["ended", "why"]],
-    ["everchat_chat", ["draft", "updated"]],
-    ["everchat_chat", ["taken", "updated"]],
-    ["everchat_chat", ["seq", "updated"]],
-    ["everchat_view", ["parts", "batch", "updated"]]
+test("each write of the store's SQL, in every form, names only columns that change (the description), deletes only where rows are deleted, and none is a REPLACE or an ignore", () => {
+  expect(writes(STORE_SQL).map((one) => [one.form, one.table, one.columns])).toEqual([
+    ["update", "${table.table}", []],
+    ["update", "${table.table}", []],
+    ["insert", "everchat_tenant", []],
+    ["insert", "everchat_chat", []],
+    ["update", "everchat_launch", ["ended", "why"]],
+    ["insert", "everchat_launch", []],
+    ["update", "everchat_launch", ["ended", "why"]],
+    ["update", "everchat_chat", ["draft", "updated"]],
+    ["update", "everchat_chat", ["taken", "updated"]],
+    ["insert", "everchat_msg", []],
+    ["insert", "everchat_msg_image", []],
+    ["insert", "everchat_node", []],
+    ["insert", "everchat_head", []],
+    ["insert", "everchat_usage", []],
+    ["insert", "everchat_turn", []],
+    ["insert", "everchat_turn_item", []],
+    ["insert", "everchat_call", []],
+    ["insert", "everchat_approval", []],
+    ["insert", "everchat_wake", []],
+    ["insert", "everchat_event", []],
+    ["update", "everchat_chat", ["seq", "updated"]],
+    ["insert", "everchat_log", []],
+    ["delete", "everchat_log", []],
+    ["insert", "everchat_pick", []],
+    ["insert on conflict do update", "everchat_view", ["parts", "batch", "updated"]]
   ])
-  for (const [table, columns] of updates) {
-    const may = changing(table as TableName)
-    expect([table, columns.filter((one) => !may.includes(one))]).toEqual([table, []])
-  }
-  const deletes = [...STORE_SQL.matchAll(/delete from (everchat_\w+)/g)].map((m) => m[1]!)
-  expect(deletes).toEqual(["everchat_log"])
-  expect(deletes.map((name) => table(name as TableName).deletes)).toEqual(["yes"])
+  expect(writeFaults(writes(STORE_SQL))).toEqual([])
+})
+
+test("the scan finds each form of a write that SQLite or MariaDB takes, in any case of letters, and judges it: an update or replace, an insert or replace, a replace into, an ignore, an upsert of a key, a move of a chat, a delete of a message, and a truncate are each a fault; a plain update of the columns that change is none", () => {
+  const text = [
+    "sql`update or replace everchat_turn set status = ${s} where chat = ${c} and n = ${n}`",
+    "sql`UPDATE OR IGNORE everchat_call set pgid = ? where chat = ?`",
+    "sql`insert or replace into everchat_view (chat, name, parts) values (?, ?, ?)`",
+    "sql`replace into everchat_msg (chat, i) values (?, ?)`",
+    "sql`replace everchat_wake set text = ?`",
+    "sql`insert ignore into everchat_pick (vendor) values (?)`",
+    "sql`insert into everchat_chat (id) values (?) on duplicate key update tenant = ?`",
+    "sql`insert into everchat_turn (chat, n) values (?, ?) on conflict (chat, n) do update set n = excluded.n`",
+    "sql`update low_priority ignore everchat_chat set id = ? where id = ?`",
+    "sql`update \"everchat_launch\" join everchat_chat c set c.uuid = ? where 1`",
+    "sql`delete from everchat_msg where chat = ?`",
+    "sql`delete quick everchat_event from everchat_event join everchat_chat`",
+    "sql`truncate table everchat_log`",
+    "sql`update everchat_orders set x = 1`",
+    "sql`update everchat_turn set status = ?, ended = ?, why = ? where chat = ? and n = ?`"
+  ].join("\n")
+  expect(writes(text).map((one) => [one.form, one.table, one.columns])).toEqual([
+    ["update or replace", "everchat_turn", ["status"]],
+    ["update or ignore", "everchat_call", ["pgid"]],
+    ["insert or replace", "everchat_view", []],
+    ["replace", "everchat_msg", []],
+    ["replace", "everchat_wake", ["text"]],
+    ["insert ignore", "everchat_pick", []],
+    ["insert on duplicate key update", "everchat_chat", ["tenant"]],
+    ["insert on conflict do update", "everchat_turn", ["n"]],
+    ["update low_priority ignore", "everchat_chat", ["id"]],
+    ["update", "everchat_launch", ["uuid"]],
+    ["delete", "everchat_msg", []],
+    ["delete quick", "everchat_event", []],
+    ["truncate", "everchat_log", []],
+    ["update", "everchat_orders", ["x"]],
+    ["update", "everchat_turn", ["status", "ended", "why"]]
+  ])
+  expect(writeFaults(writes(text))).toEqual([
+    "update or replace everchat_turn: a form that deletes or skips a row in secret",
+    "update or ignore everchat_call: a form that deletes or skips a row in secret",
+    "insert or replace everchat_view: a form that deletes or skips a row in secret",
+    "replace everchat_msg: a form that deletes or skips a row in secret",
+    "replace everchat_msg: its rows are not deleted",
+    "replace everchat_wake: a form that deletes or skips a row in secret",
+    "replace everchat_wake: text does not change",
+    "insert ignore everchat_pick: a form that deletes or skips a row in secret",
+    "insert on duplicate key update everchat_chat: tenant does not change",
+    "insert on conflict do update everchat_turn: n does not change",
+    "update low_priority ignore everchat_chat: a form that deletes or skips a row in secret",
+    "update low_priority ignore everchat_chat: id does not change",
+    "update everchat_launch: uuid does not change",
+    "delete everchat_msg: its rows are not deleted",
+    "delete quick everchat_event: a form that deletes or skips a row in secret",
+    "delete quick everchat_event: its rows are not deleted",
+    "truncate everchat_log: a form that deletes or skips a row in secret",
+    "update everchat_orders: not a table of the description"
+  ])
 })
 
 // The rule that a row of a chat keeps its chat and its key is not the

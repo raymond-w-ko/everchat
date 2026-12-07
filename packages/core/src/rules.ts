@@ -183,24 +183,30 @@ export const answerFault = (who: string, text: string | null): string | null =>
     ? `an answer's text has at most ${ANSWER_MAX} characters, not ${text.length}`
     : null
 
+// A `pending` row as it expires at `now`: answered now, and with no who
+// and no answer's text, whatever the row held (an expired row has no who:
+// the rule of the row, which a check of the database held until mark 9).
+const expired = (approval: Approval, now: number): Approval => ({ ...approval, status: "expired", who: null, answer: null, answered: now, updated: now })
+
 // A person's answer (`who` and `text` as the store keeps them). A row that
 // is not `pending` is refused (closed). A row that has waited more than
-// `WAIT` becomes `expired` (answered now, no who), and the answer is not
-// kept; else `yes` or `no`, with who, the text and the time.
+// `WAIT` expires (the helper `expired`), and the answer is not kept; else
+// `yes` or `no`, with who, the text and the time.
 export const answer = (approval: Approval, given: Pick<ApprovalAnswer, "yes"> & { readonly who: string; readonly text: string | null }, now: number): Ruled<Approval> =>
   approval.status !== "pending"
     ? refused(`the approval ${approval.id} is ${approval.status}, not pending`)
     : waitedOut(approval, now)
-    ? changed({ ...approval, status: "expired", answered: now, updated: now })
+    ? changed(expired(approval, now))
     : changed({ ...approval, status: given.yes ? "yes" : "no", who: given.who, answer: given.text, answered: now, updated: now })
 
-// A `pending` row that has waited more than `WAIT` expires; else nothing.
+// A `pending` row that has waited more than `WAIT` expires (the helper
+// `expired`); else nothing.
 export const expire = (approval: Approval, now: number): Ruled<Approval> =>
   approval.status !== "pending"
     ? refused(`the approval ${approval.id} is ${approval.status}, not pending`)
     : !waitedOut(approval, now)
     ? refused(`the approval ${approval.id} has not waited more than ${WAIT} ms`)
-    : changed({ ...approval, status: "expired", answered: now, updated: now })
+    : changed(expired(approval, now))
 
 // A `yes` row starts to run.
 export const startApproval = (approval: Approval, now: number): Ruled<Approval> =>
@@ -224,13 +230,23 @@ export const tellApproval = (approval: Approval, msg: number, now: number): Rule
 // Events
 // ------
 
-// Why an event's row is refused: the last page of the message that it
-// reports is its first or after it. Or null. The store makes each event
-// itself, so a refusal is the store's defect (`eventStep` of
-// `@everchat/sqlite/sql`); the type `NewEvent` holds the rest of the row's
-// rule (the first page and the last are both there, or neither).
-export const eventFault = (event: NewEvent): string | null =>
-  "msg" in event && event.msgLast < event.msg ? `an event's last message ${event.msgLast} is before its first ${event.msg}` : null
+// Why an event's row is refused: an event of a message (`accepted`,
+// `message`) has its first page and its last, each a whole number, and
+// the last at the first or after it; another event has neither. Or null.
+// The values are read as they come, not as the type `NewEvent` says, so a
+// null or a missing page is refused too (as the checks of the database
+// did until mark 9). The store makes each event itself, so a refusal is
+// the store's defect (`eventStep` of `@everchat/sqlite/sql`).
+export const eventFault = (event: NewEvent): string | null => {
+  const given = event as { readonly type: string; readonly msg?: unknown; readonly msgLast?: unknown }
+  const msg = given.msg ?? null
+  const last = given.msgLast ?? null
+  const ofMessage = given.type === "accepted" || given.type === "message"
+  if (!ofMessage) return msg === null && last === null ? null : `an event of the type ${given.type} has no message, not ${msg} to ${last}`
+  if (typeof msg !== "number" || typeof last !== "number") return `an event of a message has its first page and its last, not ${msg} to ${last}`
+  if (last < msg) return `an event's last message ${last} is before its first ${msg}`
+  return firstFault([numberFault("an event's first message", msg, "whole"), numberFault("an event's last message", last, "whole")])
+}
 
 // The chat
 // --------

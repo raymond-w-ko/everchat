@@ -6,8 +6,11 @@
 // Three parts:
 // - Fixed cases of each rule and of each check of an input.
 // - The property: each row that a rule gives keeps the table's checks
-//   (`faults`, the CHECKs of docs/schema.html, everchat_wake), and keeps
-//   what the make wrote, when the row it was given kept them.
+//   (`faults`, the CHECKs of docs/schema.html, everchat_wake, until mark
+//   9), and keeps what the make wrote, when the row it was given kept
+//   them: from every row that those checks accepted, over a small set of
+//   values of each column (not only the rows that today's callers make;
+//   ec-11.4).
 // - The comparison: the page's states of a wake-up (docs/wakeups.md,
 //   sections 2 and 7, with the lead's rulings 2 to 4a of ec-muncvc and 1 to
 //   4 of ec-w8sgt0), written as a model of the rows of a chat, and the rules
@@ -301,6 +304,75 @@ test("stop: an active row stops now, why unwake with the call or person with non
   for (const why of ["fired", "unwake", "person", "failed"] as const) {
     assert.deepEqual(stop(row({ stopped: T0, why, due: null }), "person", null, T0 + 3), { _tag: "refused", why: "the wake-up 1 stopped already" })
   }
+})
+
+// The property from every row of mark 9
+// --------------------------------------
+
+// The checks of a wake-up at mark 9, which the rules hold now: `faults`
+// but the bound of `missed` (`WAKE_MISSED_MAX`), which no check held:
+//   check (missed >= 0), check (fired >= 0), check (failed >= 0),
+//   check (why in ('fired', 'unwake', 'person', 'failed')),
+//   check ((cron is null) <> (at is null)),
+//   check (at is null or first = at),
+//   check ((turn is null) = (call is null)),
+//   check ((stopped is null) = (why is null)),
+//   check (stop_call is null or (why is not null and why = 'unwake')),
+//   check (stopped is null or (due is null and pending is null)),
+//   check (pending is null or slot is null or pending > slot),
+//   check (last_turn is not null or settled = 1)
+// and the triggers no_move and no_new_make (`made`).
+const oldFaults = (wake: Wake): Array<string> => faults(wake).filter((one) => one !== "missed at most WAKE_MISSED_MAX")
+
+// Every row of the fields' values: the product of the lists, in order.
+const product = (domain: { readonly [K in keyof Wake]?: ReadonlyArray<Wake[K]> }, base: Wake): Array<Wake> =>
+  Object.entries(domain).reduce<Array<Wake>>(
+    (rows, [field, values]) => rows.flatMap((one) => (values as ReadonlyArray<unknown>).map((value) => ({ ...one, [field]: value }))),
+    [base]
+  )
+
+test("the property: from each row that the checks of mark 9 accepted (a routine or a reminder, made by a call or not, in each state), each rule gives a row that keeps them and what the make wrote, or refuses", () => {
+  const starts = [ROUTINE, REMINDER, { ...ROUTINE, turn: 1, call: 2 }, { ...REMINDER, turn: 1, call: 2 }].flatMap((made) =>
+    product({
+      due: [null, T0 + H],
+      slot: [null, T0 + 10],
+      pending: [null, T0 + 5, T0 + 10, T0 + 20],
+      missed: [0, WAKE_MISSED_MAX + 1],
+      lastTurn: [null, 3],
+      settled: [false, true],
+      failed: [0, WAKE_FAILURES - 1],
+      stopped: [null, T0 + 1],
+      why: [null, "fired", "unwake", "person", "failed"],
+      stopCall: [null, 4]
+    }, newWake(made, 1, T0))
+  ).filter((wake) => oldFaults(wake).length === 0)
+  // For each of the 4 makes: 144 active rows (due 2, slot and pending 6,
+  // missed 2, last turn and settled 3, failed 2) and 120 stopped ones (a
+  // why and its stop's call 5, slot 2, missed 2, last turn and settled 3,
+  // failed 2).
+  assert.equal(starts.length, 1056)
+  let moved = 0
+  for (const before of starts) {
+    const tries = [
+      pend(before, true, { pending: T0 + 30, missed: 2, due: T0 + 2 * H }, T0 + 50),
+      pend(before, true, { pending: T0 + 15, missed: 0, due: null }, T0 + 50),
+      pend(before, false, { pending: T0 + 30, missed: 0, due: null }, T0 + 50),
+      fire(before, 9, { pending: before.pending ?? T0 + 20, missed: 0 }, T0 + 50),
+      fire(before, 9, { pending: T0 + 5, missed: 1 }, T0 + 50),
+      settle(before, before.lastTurn ?? 3, "done", T0 + 50),
+      settle(before, before.lastTurn ?? 3, "failed", T0 + 50),
+      settle(before, before.lastTurn ?? 3, "kept", T0 + 50),
+      stop(before, "unwake", 4, T0 + 50),
+      stop(before, "person", null, T0 + 50)
+    ]
+    for (const ruled of tries) {
+      if (ruled._tag === "refused") continue
+      moved += 1
+      assert.deepEqual(oldFaults(ruled.row), [], `${JSON.stringify(before)} gave ${JSON.stringify(ruled.row)}`)
+      assert.deepEqual(made(ruled.row), made(before))
+    }
+  }
+  assert.equal(moved, 3616)
 })
 
 // The model and the comparison

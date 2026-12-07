@@ -19,6 +19,10 @@
 // With no server: each table's update right in the file names the columns
 // that change of the table's description (`@everchat/core/tables`), and
 // no other table has one: the description makes the file's column lists.
+// The delete right is the log's alone: the one table that the store's SQL
+// deletes from (the scan of `@everchat/sqlite/testing/scan`), which the
+// description's `deletes` allows. That field drives SQLite's triggers,
+// what the database lets pass (a cascade's deletes too), not the right.
 //
 // With the variable not there (the unit tier, the scoped check), the cases
 // on a server skip, and their name says so; set with no path in it, one
@@ -30,7 +34,8 @@ import { SqlClient, SqlError } from "effect/sql"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { changing, TABLES as DESCRIPTION } from "@everchat/core/tables"
+import { changing, TABLES as DESCRIPTION, table, type TableName } from "@everchat/core/tables"
+import { writeFaults, writes } from "@everchat/sqlite/testing/scan"
 import { grants, make, texts } from "../tests/schema.ts"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
 import { check } from "./check.ts"
@@ -62,6 +67,12 @@ const UPDATES: Readonly<Record<string, ReadonlyArray<string>>> = {
 // The one table with delete.
 const DELETES = ["everchat_log"]
 
+// The SQL of the store on MariaDB: the shared store's source (`@everchat/sqlite/sql`)
+// and MariaDB's dialect (`./mariadb.ts`), as texts.
+const STORE_SQL = [Bun.resolveSync("@everchat/sqlite/sql", import.meta.dir), path.join(import.meta.dir, "mariadb.ts")]
+  .map((file) => fs.readFileSync(file, "utf8"))
+  .join("\n")
+
 test("the file's update rights are the description's: each table with columns that change has update on them (in any order: a grant's list has none), and no other table has update", () => {
   const rights = Object.fromEntries(
     [...grants().matchAll(/^grant ([^\n]*) on (everchat_\w+) to everchat;$/gm)].map((m) => [m[2]!, /update \(([^)]*)\)/.exec(m[1]!)?.[1]?.split(", ").sort() ?? []])
@@ -70,6 +81,25 @@ test("the file's update rights are the description's: each table with columns th
   expect(rights).toEqual(Object.fromEntries(DESCRIPTION.map((table) => [table.name, [...changing(table.name)].sort()])))
   // The literal list of this file's cases is the description's too.
   expect(Object.fromEntries(Object.entries(rights).filter(([, columns]) => columns.length > 0))).toEqual(Object.fromEntries(Object.entries(UPDATES).map(([name, columns]) => [name, [...columns].sort()])))
+})
+
+test("the file's delete right is the store's: only the log, the one table that the store's SQL deletes from, a table whose rows the description deletes; and no write of MariaDB's dialect breaks the scan's rule", () => {
+  // The description's `deletes` says what the database lets pass (SQLite's
+  // triggers): many tables' rows go, by the cascade of a chat or a tenant.
+  // The right of the store's user is narrower: the deletes of its SQL.
+  const rights = [...grants().matchAll(/^grant ([^\n]*) on (everchat_\w+) to everchat;$/gm)]
+  const deletes = rights.filter((m) => /(^|, )delete(,|$)/.test(m[1]!)).map((m) => m[2]!)
+  expect(deletes).toEqual(DELETES)
+  const found = writes(STORE_SQL)
+  expect([...new Set(found.filter((one) => one.form.startsWith("delete")).map((one) => one.table))]).toEqual(DELETES)
+  expect(DELETES.map((name) => table(name as TableName).deletes)).toEqual(["yes"])
+  expect(writeFaults(found)).toEqual([])
+  // The dialect's own writes: the pick's insert and the view's update and insert.
+  expect(writes(fs.readFileSync(path.join(import.meta.dir, "mariadb.ts"), "utf8")).map((one) => [one.form, one.table, one.columns])).toEqual([
+    ["insert", "everchat_pick", []],
+    ["update", "everchat_view", ["parts", "batch", "updated"]],
+    ["insert", "everchat_view", []]
+  ])
 })
 
 // The server's number of a statement's failure, or "ok".

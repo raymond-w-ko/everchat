@@ -1,9 +1,10 @@
 // Tests of the recipe `just schema` and of its check (tools/schema.ts), on
 // a copy of the repository's schema's files and page in a temporary
 // directory: the files as committed pass; a file changed, missing, or of a
-// table that the description has not, and a page whose block changed or
-// is gone, each give their line and fail; the recipe writes them back and
-// removes the stale file. And the page's block, run on an empty SQLite
+// table that the description has not, any other file of the directory
+// but `.skeema`, and a page whose block changed or is gone, each give
+// their line and fail; the recipe writes them back and removes the stale
+// file, and refuses while another file is there. And the page's block, run on an empty SQLite
 // database, makes what SQLite's schema makes.
 
 import { Database } from "bun:sqlite"
@@ -55,6 +56,32 @@ test("a file changed, a file missing, a file of no table, and the page's block c
   expect(fs.readFileSync(page, "utf8")).toBe(fs.readFileSync(path.join(ROOT, PAGE), "utf8"))
   // The recipe leaves each file that is not a table's file alone.
   expect(fs.readFileSync(file(".skeema"), "utf8")).toBe("kept")
+})
+
+test("a file that is not of the description (orders.sql, a directory, a file of the prefix that is no .sql) is one line each, which --check fails on; the recipe refuses and writes nothing, and removes none of them", () => {
+  const root = copy()
+  const file = (name: string) => path.join(root, SCHEMA_DIR, name)
+  fs.writeFileSync(file("orders.sql"), "CREATE TABLE `orders` (\n);\n")
+  fs.mkdirSync(file("more"))
+  fs.writeFileSync(file("everchat_turn.sql.bak"), "old")
+  fs.appendFileSync(file("everchat_turn.sql"), "\n")
+  expect(differences(root)).toEqual([
+    "schema/mariadb/everchat/everchat_turn.sql: differs",
+    "schema/mariadb/everchat/everchat_turn.sql.bak: not a file of the description",
+    "schema/mariadb/everchat/more: not a file of the description",
+    "schema/mariadb/everchat/orders.sql: not a file of the description"
+  ])
+  expect(() => write(root)).toThrow(
+    "schema/mariadb/everchat/everchat_turn.sql.bak, schema/mariadb/everchat/more, schema/mariadb/everchat/orders.sql: not a file of the description, which skeema would read: remove it by hand"
+  )
+  expect(fs.readFileSync(file("everchat_turn.sql"), "utf8").endsWith(";\n\n")).toBe(true)
+  expect(fs.existsSync(file("orders.sql"))).toBe(true)
+  // Once a person removed them, the recipe writes the rest.
+  fs.rmSync(file("orders.sql"))
+  fs.rmSync(file("more"), { recursive: true })
+  fs.rmSync(file("everchat_turn.sql.bak"))
+  expect(write(root)).toEqual(["schema/mariadb/everchat/everchat_turn.sql: written"])
+  expect(differences(root)).toEqual([])
 })
 
 test("a page with no block is one line, and the recipe refuses it and writes nothing", () => {

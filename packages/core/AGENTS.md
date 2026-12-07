@@ -173,7 +173,11 @@ wake-ups) changes by a rule of the core, never by SQL:
   checks or triggers (since the mark 10): `makeFault` holds a wake-up's
   shape (a routine or a reminder, a reminder's first slot, its turn and
   call), `newCallFault` a call's vendor's id, and `eventFault` an event's
-  messages in order. `numberFault` is the one check
+  messages (both pages or neither, read as given and not as the type
+  says, and in order). An approval that expires loses its who and its
+  text, whatever the pending row held. The tests' properties start from
+  every row that the checks of mark 9 accepted, not only the rows that
+  today's callers make (ec-11.4). `numberFault` is the one check
   of a number that a store writes: a whole number up to 2^53, and one of
   32 bits for a column of 32 bits (a node's level, a turn's `steps`, a
   call's `pgid`, a wake-up's counts of fires and failures, which `fire`

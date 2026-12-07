@@ -3,7 +3,12 @@
 // (`@everchat/sqlite/sql`), so what holds here holds on every store; the
 // contract's suites keep one case of each member on each database, for
 // the wiring. Each rule has its fixed cases; and the property: from each
-// state, each rule gives a row that keeps the row's rules, or refuses.
+// row that the checks of mark 9 accepted (`product` over a small set of
+// values of each column, kept by the old checks, written out below as
+// they were), each rule gives a row that keeps the row's rules, or
+// refuses. Not only the rows that today's callers make: a row of any
+// other shape that the database once took must not become one that it
+// refused (ec-11.2: a pending approval with a who, which expired with it).
 // The database holds none of these rules (docs/schema.html, section 1):
 // - a turn and a call: `running` exactly while `ended` is null; a call's
 //   program has the vendor's id and its function's call none
@@ -36,6 +41,7 @@ import {
   pendCall,
   resumeFault,
   type Ruled,
+  type TurnState,
   setPgid,
   startApproval,
   switchWakeups,
@@ -43,7 +49,7 @@ import {
   waitedOut,
   waitFault
 } from "./rules.ts"
-import { ANSWER_MAX, type Approval, ApprovalStatus, WAIT, WHO_MAX } from "./store.ts"
+import { ANSWER_MAX, type Approval, ApprovalStatus, type NewEvent, WAIT, WHO_MAX } from "./store.ts"
 import { table, type TableName } from "./tables.ts"
 
 const T0 = 1_800_000_000_000
@@ -67,6 +73,14 @@ const movedFields = (name: TableName, before: object, after: object): Array<stri
   const now = after as Record<string, unknown>
   return kept(name).filter((field) => field in was && !Object.is(was[field], now[field]))
 }
+
+// Every row of `base` with the fields' values: the product of the lists,
+// in order.
+const product = <R extends object>(base: R, domain: { readonly [K in keyof R]?: ReadonlyArray<R[K]> }): Array<R> =>
+  Object.entries(domain).reduce<Array<R>>(
+    (rows, [field, values]) => rows.flatMap((one) => (values as ReadonlyArray<unknown>).map((value) => ({ ...one, [field]: value }))),
+    [base]
+  )
 
 // Numbers
 // -------
@@ -129,19 +143,37 @@ test("endTurn: a running turn ends with its status, now and its why; an ended tu
   }
 })
 
-test("the property: from each status, each end of a turn gives a row that runs exactly while it has no end, and changes no column written once, or refuses", () => {
+// The checks of a turn at mark 9, which the rules hold now:
+//   check ((status = 'running') = (ended is null)),
+//   check ((steps is null) = (tokens is null))
+// and the triggers no_move and no_new_ceiling (`movedFields`).
+const turnFaults = (turn: { readonly status: string; readonly ended: number | null; readonly steps: number | null; readonly tokens: number | null }): Array<string> => [
+  ...((turn.status === "running") !== (turn.ended === null) ? ["running exactly while not ended"] : []),
+  ...((turn.steps === null) !== (turn.tokens === null) ? ["a ceiling of both or neither"] : [])
+]
+
+test("the property: from each row that the checks of mark 9 accepted, each end of a turn gives a row that keeps them and changes no column written once, or refuses", () => {
+  const base: TurnState & { readonly steps: number | null; readonly tokens: number | null } = { id: 4, status: "running", ended: null, why: null, steps: null, tokens: null }
+  const starts = product(base, {
+    status: ["running", "done", "stopped", "failed"],
+    ended: [null, T0 - 1],
+    why: [null, "w"],
+    steps: [null, 2],
+    tokens: [null, 3]
+  }).filter((turn) => turnFaults(turn).length === 0)
+  assert.equal(starts.length, 16)
   let moved = 0
-  for (const status of ["running", "done", "stopped", "failed"] as const) {
-    const before = { id: 4, status, ended: status === "running" ? null : T0 - 1, why: null }
+  for (const before of starts) {
     for (const end of ["done", "stopped", "failed"] as const) {
       const ruled = endTurn(before, end, "why", T0)
       if (ruled._tag === "refused") continue
       moved += 1
-      assert.equal(ruled.row.status === "running", ruled.row.ended === null)
+      assert.deepEqual(turnFaults(ruled.row), [], JSON.stringify(ruled.row))
       assert.deepEqual(movedFields("everchat_turn", before, ruled.row), [])
     }
   }
-  assert.equal(moved, 3)
+  // Each end of each running row: 4 rows, 3 ends.
+  assert.equal(moved, 12)
 })
 
 // Calls
@@ -210,33 +242,54 @@ test("newCallFault: a program with the vendor's id and a function's call with no
   assert.equal(newCallFault({ turn: 1, parent: 2 ** 53 }), "a call's parent is a whole number, not 9007199254740992")
 })
 
-test("the property: from each status, a program's or a function's, each rule of a call gives a row that runs exactly while it has no end, keeps its parent and vendor's id, and changes no column written once, or refuses", () => {
+// The checks of a call at mark 9, which the rules hold now:
+//   check ((parent is null) = (vendor_id is not null)),
+//   check ((status = 'running') = (ended is null))
+// and the trigger no_move (`movedFields`).
+const callFaults = (call: CallRow): Array<string> => [
+  ...((call.parent === null) !== (call.vendorId !== null) ? ["a program has the vendor's id, a function's call none"] : []),
+  ...((call.status === "running") !== (call.ended === null) ? ["running exactly while not ended"] : [])
+]
+
+test("the property: from each row that the checks of mark 9 accepted, each rule of a call gives a row that keeps them and changes no column written once, or refuses", () => {
+  const starts = product(CALL, {
+    status: ["running", "done", "failed", "denied", "cut", "pending"],
+    ended: [null, T0 - 1],
+    parent: [null, 3],
+    vendorId: [null, "call_a"],
+    output: [null, "o"],
+    pgid: [null, 77]
+  }).filter((call) => callFaults(call).length === 0)
+  assert.equal(starts.length, 48)
   let moved = 0
-  for (const status of ["running", "done", "failed", "denied", "cut", "pending"] as const) {
-    for (const shape of [{ parent: 3, vendorId: null }, { parent: null, vendorId: "call_a" }]) {
-      const before: CallRow = { ...CALL, ...shape, status, ended: status === "running" ? null : T0 - 1 }
-      const tries = [
-        endCall(before, { status: "done", output: "ok" }, 2, T0),
-        endCall(before, { status: "cut", output: "cut", shown: 1 }, 3, T0),
-        setPgid(before, 4242),
-        pendCall(before, "pending(1)", 10, T0)
-      ]
-      for (const ruled of tries) {
-        if (ruled._tag === "refused") continue
-        moved += 1
-        assert.equal(ruled.row.status === "running", ruled.row.ended === null)
-        assert.equal(ruled.row.parent === null, ruled.row.vendorId !== null)
-        assert.deepEqual(movedFields("everchat_call", before, ruled.row), [])
-      }
+  for (const before of starts) {
+    const tries = [
+      endCall(before, { status: "done", output: "ok" }, 2, T0),
+      endCall(before, { status: "cut", output: "cut", shown: 1 }, 3, T0),
+      setPgid(before, 4242),
+      pendCall(before, "pending(1)", 10, T0)
+    ]
+    for (const ruled of tries) {
+      if (ruled._tag === "refused") continue
+      moved += 1
+      assert.deepEqual(callFaults(ruled.row), [], JSON.stringify(ruled.row))
+      assert.deepEqual(movedFields("everchat_call", before, ruled.row), [])
     }
   }
-  // Each end and each process group of a running call, the program's
-  // and the function's; the wait of the function's alone.
-  assert.equal(moved, 7)
+  // The 8 running rows (a program's or a function's, with or without an
+  // output and a process group): each end and each process group; the
+  // wait of the 4 functions' alone.
+  assert.equal(moved, 28)
 })
 
 // Events
 // ------
+
+// The checks of an event at mark 9, which `eventFault` holds now, on the
+// row's `msg` and `msg_last` (SQL's null: a comparison with null passes):
+//   check ((msg is null) = (msg_last is null)),
+//   check (msg_last >= msg)
+const eventChecks = (msg: number | null, last: number | null): boolean => (msg === null) === (last === null) && (msg === null || last === null || last >= msg)
 
 test("eventFault: a message's last page at its first or after passes, one before it is refused; an event of a turn or a call passes", () => {
   assert.equal(eventFault({ type: "accepted", msg: 3, msgLast: 3 }), null)
@@ -244,6 +297,34 @@ test("eventFault: a message's last page at its first or after passes, one before
   assert.equal(eventFault({ type: "message", msg: 4, msgLast: 3 }), "an event's last message 3 is before its first 4")
   assert.equal(eventFault({ type: "start", turn: 1 }), null)
   assert.equal(eventFault({ type: "call", turn: 1, call: 2 }), null)
+})
+
+test("eventFault: the first page with no last, as the old check refused (msg 0, msg_last null), and each pair of the old checks: an event of a message passes exactly when they held, with a whole first page; another event passes with neither", () => {
+  // The review's pair (ec-11.2): the type says a number, the value is null.
+  const pair = (type: string, msg: number | null, msgLast: number | null) => eventFault({ type, msg, msgLast } as unknown as NewEvent)
+  assert.equal(pair("accepted", 0, null), "an event of a message has its first page and its last, not 0 to null")
+  assert.equal(pair("message", null, 2), "an event of a message has its first page and its last, not null to 2")
+  assert.equal(pair("start", 3, 3), "an event of the type start has no message, not 3 to 3")
+  assert.equal(pair("accepted", 1.5, 2), "an event's first message is a whole number, not 1.5")
+  const values = [null, 0, 2, 3]
+  let passed = 0
+  for (const type of ["accepted", "message"]) {
+    for (const msg of values) {
+      for (const msgLast of values) {
+        const fault = pair(type, msg, msgLast)
+        // Each pair of numbers that the old checks took passes; the
+        // pairs with no pages, which they took too, have no message to
+        // report, and are refused.
+        assert.equal(fault === null, msg !== null && msgLast !== null && eventChecks(msg, msgLast), `${type} ${msg} to ${msgLast}: ${fault}`)
+        if (fault === null) passed += 1
+      }
+    }
+  }
+  assert.equal(passed, 12)
+  for (const event of [{ type: "start", turn: 1 }, { type: "end", turn: 1 }, { type: "call", turn: 1, call: 2 }] as const) {
+    assert.equal(eventFault(event), null)
+    assert.ok(eventChecks(null, null))
+  }
 })
 
 // Approvals
@@ -316,9 +397,18 @@ test("tellApproval: msg is set one time, on a no, expired, done, failed or cut r
   assert.deepEqual(tellApproval({ ...inState("done"), msg: 7 }, 12, T0), { _tag: "refused", why: "the approval 1 was told already, at message 7" })
 })
 
-// The table's checks of an approval (docs/schema.html, everchat_approval;
-// the CHECKs and SQLite's triggers), on a row and the row before it: the
-// names of those that it breaks.
+// The checks of an approval at mark 9 (docs/schema.html, everchat_approval),
+// which the rules hold now, on a row:
+//   check ((status = 'pending') = (answered is null)),
+//   check ((status in ('done', 'failed', 'cut')) = (ended is not null)),
+//   check (status <> 'expired' or who is null)
+// and its triggers, on a row and the row before it (`approvalFaults`):
+// status_order, no_new_answer, no_new_msg, no_new_call and no_move.
+const approvalChecks = (row: Approval): Array<string> => [
+  ...((row.status === "pending") !== (row.answered === null) ? ["pending exactly while not answered"] : []),
+  ...(["done", "failed", "cut"].includes(row.status) !== (row.ended !== null) ? ["ended exactly for done, failed and cut"] : []),
+  ...(row.status === "expired" && row.who !== null ? ["an expired row has no who"] : [])
+]
 const ORDER: Record<ApprovalStatus, ReadonlyArray<ApprovalStatus>> = {
   pending: ["yes", "no", "expired"],
   yes: ["running"],
@@ -330,10 +420,7 @@ const ORDER: Record<ApprovalStatus, ReadonlyArray<ApprovalStatus>> = {
   cut: []
 }
 const approvalFaults = (before: Approval, after: Approval): Array<string> => {
-  const broken: Array<string> = []
-  if ((after.status === "pending") !== (after.answered === null)) broken.push("pending exactly while not answered")
-  if (["done", "failed", "cut"].includes(after.status) !== (after.ended !== null)) broken.push("ended exactly for done, failed and cut")
-  if (after.status === "expired" && after.who !== null) broken.push("an expired row has no who")
+  const broken = approvalChecks(after)
   if (after.status !== before.status && !ORDER[before.status].includes(after.status)) broken.push("the status in its order")
   if (before.answered !== null && (after.who !== before.who || after.answer !== before.answer || after.answered !== before.answered)) broken.push("an answer is kept")
   if (before.msg !== null && after.msg !== before.msg) broken.push("msg is kept")
@@ -341,31 +428,49 @@ const approvalFaults = (before: Approval, after: Approval): Array<string> => {
   return broken
 }
 
-test("the property: from each state, told or not, each rule of an approval gives a row that keeps the table's checks, or refuses", () => {
+test("the property: from each row that the checks of mark 9 accepted, each rule of an approval gives a row that keeps them and its triggers, or refuses", () => {
+  const starts = product(PENDING, {
+    status: ApprovalStatus.literals,
+    who: [null, "ann"],
+    answer: [null, "go"],
+    answered: [null, T0 + 1],
+    output: [null, "out"],
+    ended: [null, T0 + 2],
+    msg: [null, 3]
+  }).filter((row) => approvalChecks(row).length === 0)
+  // 7 states of 16 rows (who, answer, output, msg), and expired of 8.
+  assert.equal(starts.length, 120)
   let moved = 0
-  for (const status of ApprovalStatus.literals) {
-    for (const msg of [null, 3]) {
-      const before = { ...inState(status), msg }
-      const tries = [
-        answer(before, { yes: true, who: "ann", text: "go" }, T0 + 9),
-        answer(before, { yes: false, who: "bo", text: null }, T0 + 9),
-        answer(before, { yes: true, who: "ann", text: null }, T0 + WAIT + 9),
-        expire(before, T0 + WAIT + 9),
-        startApproval(before, T0 + 9),
-        endApproval(before, { status: "done", output: "o" }, T0 + 9),
-        endApproval(before, { status: "failed", output: "o" }, T0 + 9),
-        endApproval(before, { status: "cut", output: "o" }, T0 + 9),
-        tellApproval(before, 4, T0 + 9)
-      ]
-      for (const ruled of tries) {
-        if (ruled._tag === "refused") continue
-        moved += 1
-        assert.deepEqual(approvalFaults(before, ruled.row), [], `${status}, msg ${msg}: ${JSON.stringify(ruled.row)}`)
-      }
+  for (const before of starts) {
+    const tries = [
+      answer(before, { yes: true, who: "bo", text: "yes" }, T0 + 9),
+      answer(before, { yes: false, who: "bo", text: null }, T0 + 9),
+      answer(before, { yes: true, who: "bo", text: null }, T0 + WAIT + 9),
+      expire(before, T0 + WAIT + 9),
+      expire(before, T0 + 9),
+      startApproval(before, T0 + 9),
+      endApproval(before, { status: "done", output: "o" }, T0 + 9),
+      endApproval(before, { status: "failed", output: "o" }, T0 + 9),
+      endApproval(before, { status: "cut", output: "o" }, T0 + 9),
+      tellApproval(before, 4, T0 + 9)
+    ]
+    for (const ruled of tries) {
+      if (ruled._tag === "refused") continue
+      moved += 1
+      assert.deepEqual(approvalFaults(before, ruled.row), [], `${JSON.stringify(before)} gave ${JSON.stringify(ruled.row)}`)
     }
   }
-  // Each change of the order, and each tell, came at least once.
-  assert.equal(moved, 21)
+  // 16 pending rows: two answers, a late one and the expiry (64); 16 yes
+  // rows start (16); 16 running rows end three ways (48); the untold no
+  // (8), expired (4), done, failed and cut (24) rows are told (36).
+  assert.equal(moved, 164)
+})
+
+test("a pending row with a who and a text, which the checks of mark 9 accepted: a late answer and the expiry make it expired with no who and no text (ec-11.2)", () => {
+  const odd: Approval = { ...PENDING, who: "ann", answer: "go" }
+  const gone = { ...PENDING, status: "expired" as const, who: null, answer: null, answered: T0 + WAIT + 9, updated: T0 + WAIT + 9 }
+  assert.deepEqual(changed(answer(odd, { yes: true, who: "bo", text: "yes" }, T0 + WAIT + 9)), gone)
+  assert.deepEqual(changed(expire(odd, T0 + WAIT + 9)), gone)
 })
 
 // The chat
@@ -383,4 +488,18 @@ test("switchWakeups: a change of the switch sets it and updated; the value that 
   assert.deepEqual(changed(switchWakeups(chat, false, T0 + 1)), { wakeups: false, updated: T0 + 1 })
   assert.deepEqual(switchWakeups(chat, true, T0 + 1), { _tag: "refused", why: "the chat's wake-ups are on already" })
   assert.deepEqual(switchWakeups({ wakeups: false, updated: T0 }, false, T0 + 1), { _tag: "refused", why: "the chat's wake-ups are off already" })
+})
+
+test("the property: from each chat's row, the switch keeps its id, its tenant, its uuid and its time of making (the triggers no_move and no_rowid of mark 9)", () => {
+  let moved = 0
+  for (const wakeups of [true, false]) {
+    const before = { id: 1, tenant: "t", uuid: "u", created: T0, wakeups, updated: T0 }
+    for (const on of [true, false]) {
+      const ruled = switchWakeups(before, on, T0 + 1)
+      if (ruled._tag === "refused") continue
+      moved += 1
+      assert.deepEqual(movedFields("everchat_chat", before, ruled.row), [])
+    }
+  }
+  assert.equal(moved, 2)
 })
