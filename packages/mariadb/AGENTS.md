@@ -145,8 +145,8 @@ or of Node. `tools/graph.ts` holds it:
 - The package's files (not its tests) may import no built-in module.
 - They may reach only `packages/core/` and `packages/sqlite/src/sql.ts`,
   besides the package's own files.
-- The rows of the core, sqlite, codemode, server, mcp, wakeups and local
-  there forbid `packages/mariadb/`, so only `@everchat/host` may import the
+- The rows of the core, sqlite, codemode, server, mcp, wakeups, stack and
+  local there forbid `packages/mariadb/`, so only `@everchat/host` may import the
   package today: its hosted entry, `packages/host/src/main.ts`. The
   package's tests import no other package of the workspace but the core and
   sqlite.

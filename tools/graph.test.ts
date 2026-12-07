@@ -799,19 +799,21 @@ test("the real tables are the documents' rows: each package's built-ins, for its
     "@everchat/mcp": { src: [], tests: "any" },
     "@everchat/wakeups": { src: [], tests: "any" },
     "@everchat/codemode": { src: ["node:fs/promises", "node:module", "node:worker_threads"], tests: "any" },
+    "@everchat/stack": { src: [], tests: "any" },
     "@everchat/host": { src: ["node:net", "node:os"], tests: "any" }
   })
   expect(BUDGETS).toEqual([
     { package: "@everchat/core", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/mcp/", "packages/wakeups/", "packages/mariadb/"] },
-    { package: "@everchat/openai", from: [".", "./gateway"], only: ["packages/core/src/request.ts"] },
+    { package: "@everchat/openai", from: [".", "./gateway", "./testing"], only: ["packages/core/src/request.ts"] },
     { package: "@everchat/sqlite", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/codemode/", "packages/server/", "packages/mcp/", "packages/wakeups/", "packages/mariadb/"] },
     { package: "@everchat/mariadb", from: "files", only: ["packages/core/", "packages/sqlite/src/sql.ts"] },
     { package: "@everchat/codemode", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/server/", "packages/mcp/", "packages/wakeups/", "packages/mariadb/"] },
     { package: "@everchat/server", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/wakeups/", "packages/mariadb/"] },
     { package: "@everchat/mcp", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/wakeups/", "packages/mariadb/"] },
     { package: "@everchat/wakeups", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/mcp/", "packages/mariadb/"] },
+    { package: "@everchat/stack", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/server/", "packages/mcp/", "packages/wakeups/", "packages/mariadb/", "packages/host/"] },
     { package: "@everchat/host", from: "files", forbid: ["packages/local/", "packages/wakeups/"] },
-    { package: "@everchat/local", from: "files", forbid: ["packages/mariadb/"] }
+    { package: "@everchat/local", from: "files", forbid: ["packages/mariadb/", "packages/host/"] }
   ])
 })
 
@@ -913,11 +915,14 @@ for (const from of ["@everchat/core", "@everchat/sqlite", "@everchat/codemode", 
 }
 
 // The store on MariaDB is the hosted entry's (`@everchat/host`): local
-// reaches none of it, also through the host's stack, which it imports.
-test("budget: local may not import @everchat/mariadb, by its row; it may import the host's stack, which reaches no file of mariadb", () => {
-  const { root, file } = importing("@everchat/local", "@everchat/mariadb/client")
-  expect(check(root)).toEqual([file + ":1: budget, @everchat/local must not reach packages/mariadb/: @everchat/mariadb/client"])
-  expect(check(importing("@everchat/local", "@everchat/host/stack").root)).toEqual([])
+// reaches neither, also through the stack (`@everchat/stack`), which it
+// imports.
+test("budget: local may import neither @everchat/mariadb nor @everchat/host, by its row; it may import the stack, which reaches neither", () => {
+  for (const to of ["@everchat/mariadb/client", "@everchat/host/main"]) {
+    const { root, file } = importing("@everchat/local", to)
+    expect(check(root)).toEqual([file + ":1: budget, @everchat/local must not reach packages/mariadb/, packages/host/: " + to])
+  }
+  expect(check(importing("@everchat/local", "@everchat/stack").root)).toEqual([])
 })
 
 // No `.sql` file is under a package (lead, ec-z0fwbr, K1: the schema's

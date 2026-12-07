@@ -63,8 +63,8 @@ test *args:
 
 # Check the types, one program for each package: the core alone, with no Bun
 # and no Node types (its guard); the core's tests, with the Bun types; the
-# packages openai, sqlite, mariadb, codemode, local and host, their tests
-# too, with the Bun types; the server alone, with no Bun and no Node types (its guard),
+# packages openai, sqlite, mariadb, codemode, local, stack and host, their
+# tests too, with the Bun types; the server alone, with no Bun and no Node types (its guard),
 # and the server's tests, with the Bun types; the same two for mcp, the
 # client of functions from outside, and for wakeups, the wake-ups by time;
 # the tools, but tools/golden.ts, with the Bun types (tools/tsconfig.json).
@@ -87,6 +87,7 @@ check:
     bunx tsc --noEmit -p packages/wakeups
     bunx tsc --noEmit -p packages/wakeups/tsconfig.test.json
     bunx tsc --noEmit -p packages/mariadb
+    bunx tsc --noEmit -p packages/stack
     bunx tsc --noEmit -p packages/host
     bunx tsc --noEmit -p tools
     bun tools/graph.ts

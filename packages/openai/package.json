@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/openai.ts",
-    "./gateway": "./src/gateway.ts"
+    "./gateway": "./src/gateway.ts",
+    "./testing": "./tests/wire.ts"
   },
   "dependencies": {
     "@everchat/core": "workspace:*",

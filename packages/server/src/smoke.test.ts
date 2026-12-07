@@ -2,7 +2,7 @@
 // "The smallest smoke test"; docs/host.md, section 8, "What is not proved
 // here"): `serve` on a real Bun server built with `serverOptions`, over a real
 // SQLite file, with the stack of a host's chat (`hostedStack` of
-// `@everchat/host/stack`, with the hosted entry's worker) and a fake wire in
+// `@everchat/stack`, with its worker) and a fake wire in
 // place of the gateway's. No request goes to a real model.
 //
 // The body: one message with an outside key in by R1, its turn (a program
@@ -20,7 +20,7 @@ import { HttpServer } from "effect/http"
 import * as os from "node:os"
 import { type Event as WireEvent, type Reply, type Request as Asked, VendorWire } from "@everchat/core/request"
 import { Chats, type NewMessage } from "@everchat/core/store"
-import { hostedStack, WORKER } from "@everchat/host/stack"
+import { hostedStack, WORKER } from "@everchat/stack"
 import { newFile, PICK, reply, rows } from "@everchat/local/testing"
 import { chatsLayer } from "@everchat/sqlite/bun"
 import { makeChat, makeToken } from "./backend.ts"

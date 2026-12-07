@@ -14,6 +14,7 @@
         "@everchat/openai": "workspace:*",
         "@everchat/server": "workspace:*",
         "@everchat/sqlite": "workspace:*",
+        "@everchat/stack": "workspace:*",
         "@everchat/wakeups": "workspace:*",
         "@modelcontextprotocol/server": "2.4.0",
         "@types/bun": "1.4.4",
@@ -51,16 +52,14 @@
       "version": "0.1.0",
       "dependencies": {
         "@effect/platform-bun": "4.1.2",
-        "@everchat/codemode": "workspace:*",
         "@everchat/core": "workspace:*",
         "@everchat/mariadb": "workspace:*",
         "@everchat/openai": "workspace:*",
         "@everchat/server": "workspace:*",
+        "@everchat/stack": "workspace:*",
         "effect": "4.1.2",
       },
       "devDependencies": {
-        "@everchat/local": "workspace:*",
-        "@everchat/sqlite": "workspace:*",
         "@types/bun": "1.4.4",
       },
     },
@@ -72,11 +71,11 @@
         "@effect/platform-bun": "4.1.2",
         "@everchat/codemode": "workspace:*",
         "@everchat/core": "workspace:*",
-        "@everchat/host": "workspace:*",
         "@everchat/mcp": "workspace:*",
         "@everchat/openai": "workspace:*",
         "@everchat/server": "workspace:*",
         "@everchat/sqlite": "workspace:*",
+        "@everchat/stack": "workspace:*",
         "@everchat/wakeups": "workspace:*",
         "@modelcontextprotocol/client": "2.4.0",
         "effect": "4.1.2",
@@ -134,9 +133,9 @@
       },
       "devDependencies": {
         "@effect/platform-bun": "4.1.2",
-        "@everchat/host": "workspace:*",
         "@everchat/local": "workspace:*",
         "@everchat/sqlite": "workspace:*",
+        "@everchat/stack": "workspace:*",
         "@types/bun": "1.4.4",
         "happy-dom": "21.0.4",
       },
@@ -150,6 +149,20 @@
         "effect": "4.1.2",
       },
       "devDependencies": {
+        "@types/bun": "1.4.4",
+      },
+    },
+    "packages/stack": {
+      "name": "@everchat/stack",
+      "version": "0.1.0",
+      "dependencies": {
+        "@everchat/codemode": "workspace:*",
+        "@everchat/core": "workspace:*",
+        "effect": "4.1.2",
+      },
+      "devDependencies": {
+        "@everchat/openai": "workspace:*",
+        "@everchat/sqlite": "workspace:*",
         "@types/bun": "1.4.4",
       },
     },
@@ -200,6 +213,8 @@
     "@everchat/server": ["@everchat/server@workspace:packages/server"],
 
     "@everchat/sqlite": ["@everchat/sqlite@workspace:packages/sqlite"],
+
+    "@everchat/stack": ["@everchat/stack@workspace:packages/stack"],
 
     "@everchat/wakeups": ["@everchat/wakeups@workspace:packages/wakeups"],
 

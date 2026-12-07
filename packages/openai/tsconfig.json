@@ -1,4 +1,5 @@
-// The program of the package `openai`: its sources and its tests, with the
+// The program of the package `openai`: its sources, its tests and the
+// tests' fake wire (`tests/`), with the
 // Bun types for now (`openai.ts` uses `Buffer`). The core's files that it
 // imports are checked here too, with those types.
 {
@@ -6,5 +7,5 @@
   "compilerOptions": {
     "types": ["bun"]
   },
-  "include": ["src"]
+  "include": ["src", "tests"]
 }

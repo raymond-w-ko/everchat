@@ -1,0 +1,19 @@
+{
+  "name": "@everchat/stack",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/stack.ts"
+  },
+  "dependencies": {
+    "@everchat/codemode": "workspace:*",
+    "@everchat/core": "workspace:*",
+    "effect": "4.1.2"
+  },
+  "devDependencies": {
+    "@everchat/openai": "workspace:*",
+    "@everchat/sqlite": "workspace:*",
+    "@types/bun": "1.4.4"
+  }
+}

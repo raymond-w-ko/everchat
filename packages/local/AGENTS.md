@@ -7,13 +7,15 @@ The root `AGENTS.md` holds the rules for every file.
   modules, flat, are in `packages/local/src/`: the terminal, pipe mode, the
   shell and the file functions, the inspector, the command
   `everchat serve` (`packages/local/src/serve.ts`, over the stack of a
-  host's chat of `@everchat/host/stack`: "The command `everchat serve`"),
+  host's chat of `@everchat/stack`: "The command `everchat serve`"),
   the reading of the address and the key from the environment and a file,
   the worker thread's program (`packages/local/src/worker.ts`, see "Code
   mode is the only primary tool" in `packages/core/AGENTS.md`), and the
   entry of the program. The hosted entry, the host on MariaDB, is
   `@everchat/host`'s (`packages/host/AGENTS.md`): no file of `local`
-  reaches the store on MariaDB (`tools/graph.ts`, local's row). Its
+  reaches the store on MariaDB or the hosted entry (`tools/graph.ts`,
+  local's row), and no package that `local` depends on depends on
+  `mariadb`. Its
   entries: `./limitfile`,
   `./localfunctions`, `./shell`, `./testing` (`packages/local/tests/help.ts`),
   and the one for that reading.
@@ -419,8 +421,8 @@ How to test it:
   inspector: a launch of the chat or of the inspector loads no module of the
   host. `packages/local/tests/serve.test.ts` runs it as a process, and
   `just test-build` runs it on the executable too.
-- Its stack is the host's package's (`hostedStack` of
-  `@everchat/host/stack`, which the hosted entry shares), with the
+- Its stack is the stack's package's (`hostedStack` of
+  `@everchat/stack`, which the hosted entry shares), with the
   terminal's wire over the inference gateway (`./gateway.ts`) and the
   terminal's worker (`./worker.ts`, which the executable needs next to
   main.ts). `packages/local/src/stacks.test.ts` runs the terminal's stack

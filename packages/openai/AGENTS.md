@@ -8,7 +8,10 @@ The root `AGENTS.md` holds the rules for every file.
   the tag of the address and the key that each request goes to, its
   error, and the one form of the address (see the root `AGENTS.md`,
   "Model access through the author's inference gateway"). Where the
-  address and the key come from is `local`'s.
+  address and the key come from is `local`'s. And `./testing`
+  (`packages/openai/tests/wire.ts`): a fake wire (`fakeWire`), its answers
+  (`reply`) and its failure (`wireError`), for the tests of other
+  packages; `@everchat/local/testing` exports them again.
 
 ## Our own vendor wires
 

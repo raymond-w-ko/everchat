@@ -113,7 +113,7 @@ The host serves the store on MariaDB with no change of its own: the
 hosted entry, `packages/host/src/main.ts` (`@everchat/host`, `just host
 <config>`), gives `serve` the `Chats` of `@everchat/mariadb`
 (`chatsFromConfig`: the start's check of the schema, then the guard of one
-process for each schema), the stack of `@everchat/host/stack`, Bun's
+process for each schema), the stack of `@everchat/stack`, Bun's
 server with `serverOptions(limits)`, and the secret of tokens from its
 environment, which a backend that makes the tokens (`./backend`) shares.
 It ends at the loss of the guard: from then on `serve`'s end gives no

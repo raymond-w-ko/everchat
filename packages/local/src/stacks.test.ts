@@ -1,10 +1,10 @@
 // Tests of the two stacks of the local program side by side: the
-// terminal's (main.ts, `layer`) and the host's (`@everchat/host/stack`), as
+// terminal's (main.ts, `layer`) and the host's (`@everchat/stack`), as
 // `everchat serve` builds it (serve.ts: the terminal's wire over the
 // inference gateway, and the terminal's worker). Each runs over its own
 // SQLite file and a fake vendor on this machine, reached through the
 // gateway's variables. No request goes to a real model. The host's stack
-// alone: packages/host/src/stack.test.ts.
+// alone: packages/stack/src/stack.test.ts.
 
 import { expect, test } from "bun:test"
 import { Context, Effect, Layer, type Scope } from "effect"
@@ -17,7 +17,7 @@ import { head } from "@everchat/core/head"
 import type { Head } from "@everchat/core/request"
 import { Chats, type Event, type Message, Store } from "@everchat/core/store"
 import { Turns } from "@everchat/core/turn"
-import { hostedStack } from "@everchat/host/stack"
+import { hostedStack } from "@everchat/stack"
 import { openaiLayer } from "@everchat/openai"
 import { chatsLayer } from "@everchat/sqlite/bun"
 import { newFile, PICK } from "../tests/help.ts"

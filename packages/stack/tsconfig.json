@@ -1,0 +1,12 @@
+// The program of the package `stack`: its sources and its tests, with the
+// Bun types (its tests run on Bun). What refuses a module of Bun or of Node
+// in its files is the list of built-ins of `tools/graph.ts` (`BUILTINS`),
+// which gives them none. The files of the other packages that it imports
+// are checked here too, with those types.
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "types": ["bun"]
+  },
+  "include": ["src"]
+}

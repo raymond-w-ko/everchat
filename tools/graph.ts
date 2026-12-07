@@ -108,6 +108,7 @@ export const BUILTINS: Builtins = {
   "@everchat/mcp": { src: [], tests: "any" },
   "@everchat/wakeups": { src: [], tests: "any" },
   "@everchat/codemode": { src: ["node:fs/promises", "node:module", "node:worker_threads"], tests: "any" },
+  "@everchat/stack": { src: [], tests: "any" },
   "@everchat/host": { src: ["node:net", "node:os"], tests: "any" }
 }
 type Rule = "any" | ReadonlyArray<string>
@@ -131,15 +132,16 @@ export type Budget = {
 
 export const BUDGETS: ReadonlyArray<Budget> = [
   { package: "@everchat/core", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/mcp/", "packages/wakeups/", "packages/mariadb/"] },
-  { package: "@everchat/openai", from: [".", "./gateway"], only: ["packages/core/src/request.ts"] },
+  { package: "@everchat/openai", from: [".", "./gateway", "./testing"], only: ["packages/core/src/request.ts"] },
   { package: "@everchat/sqlite", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/codemode/", "packages/server/", "packages/mcp/", "packages/wakeups/", "packages/mariadb/"] },
   { package: "@everchat/mariadb", from: "files", only: ["packages/core/", "packages/sqlite/src/sql.ts"] },
   { package: "@everchat/codemode", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/server/", "packages/mcp/", "packages/wakeups/", "packages/mariadb/"] },
   { package: "@everchat/server", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/wakeups/", "packages/mariadb/"] },
   { package: "@everchat/mcp", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/wakeups/", "packages/mariadb/"] },
   { package: "@everchat/wakeups", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/mcp/", "packages/mariadb/"] },
+  { package: "@everchat/stack", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/server/", "packages/mcp/", "packages/wakeups/", "packages/mariadb/", "packages/host/"] },
   { package: "@everchat/host", from: "files", forbid: ["packages/local/", "packages/wakeups/"] },
-  { package: "@everchat/local", from: "files", forbid: ["packages/mariadb/"] }
+  { package: "@everchat/local", from: "files", forbid: ["packages/mariadb/", "packages/host/"] }
 ]
 
 export interface Tables {

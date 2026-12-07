@@ -2,8 +2,10 @@
 // =====
 // The stack of a host's chat: the local program's stack as a function of a
 // store, for `everchat serve` (`@everchat/local`) and the hosted entry
-// (`./main.ts`) (docs/host.md, section 9, item 5; section 8, "The bytes of
-// one entry", 5). The host gives it as `HostOptions.stack`
+// (`@everchat/host`, packages/host/src/main.ts) (docs/host.md, section 9,
+// item 5; section 8, "The bytes of one entry", 5). It is a package of its
+// own, `@everchat/stack`, so that `local` and `host` share it and `local`
+// depends on nothing of the store on MariaDB. The host gives it as `HostOptions.stack`
 // (`@everchat/server`), and builds it over the store that `Chats.store`
 // gives for each chat that it loads. The terminal keeps its own stack
 // (`packages/local/src/main.ts`, `layer`).
@@ -107,10 +109,10 @@ export const DEADLINE = 600_000
 // none.
 export const CALLS = 256
 
-// The program of the hosted entry's sandbox's worker thread, next to this
-// file (`./worker.ts`). Each program that starts the stack gives its own:
-// the hosted entry this one; `everchat serve` the executable's
-// (`packages/local/src/worker.ts`).
+// The program of a sandbox's worker thread next to this file
+// (`./worker.ts`), for a program that runs from the source. Each program
+// that starts the stack gives its own: the hosted entry and the tests this
+// one; `everchat serve` the executable's (`packages/local/src/worker.ts`).
 export const WORKER = new URL("./worker.ts", import.meta.url)
 
 // The two limits of a host that are needed before the host is made, at the

@@ -63,7 +63,9 @@
 //   of `tools/` whose path the recipe would split (a space, a sign) runs as
 //   `tools/`, the directory.
 // - test-build: when `packages/local` is reached: a change of `local`, of
-//   a package that it imports (`codemode`, ...), or of their manifests. A
+//   a package that it imports (`codemode`, `stack`, ...), or of their
+//   manifests. No package that `local` imports imports `mariadb` or
+//   `host`, so a change of either does not reach it. A
 //   change of the build itself (the `justfile`) or of the dependencies
 //   (`bun.lock`, the root `package.json`) runs `just full`.
 // - the MariaDB tier (`just test-mariadb`, with its guards): when a path
@@ -77,9 +79,9 @@
 //   exports lack), each path of the core is the store's.
 // - the hosted entry, end to end (`just alone`, with `HOSTED_FILE`,
 //   packages/host/tests/hosted.test.ts): when `packages/host` is reached
-//   whole (a change of the entry, of its stack, or of a package that it
-//   imports: `server`, `mariadb`, `openai`, `codemode`, the core) and the
-//   MariaDB tier does not run; that tier runs the file too (`mariadb_more`
+//   whole (a change of the entry, or of a package that it imports:
+//   `server`, `mariadb`, `openai`, `stack` (the stack of a host's chat),
+//   `codemode`, the core) and the MariaDB tier does not run; that tier runs the file too (`mariadb_more`
 //   of the `justfile`). The file needs a MariaDB server, so the unit tier
 //   only skips it.
 //

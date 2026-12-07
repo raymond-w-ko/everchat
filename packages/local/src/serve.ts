@@ -28,7 +28,7 @@
 //   (`crypto.getRandomValues`), held in memory only (the secret as a
 //   `Redacted`). So a token or a page's address of an earlier start opens
 //   nothing.
-// - Its stack: `hostedStack` (`@everchat/host/stack`), with the compactor's
+// - Its stack: `hostedStack` (`@everchat/stack`), with the compactor's
 //   pick and the pick of a new chat that main.ts gives (the terminal's
 //   defaults), the hub of the host's limits, the default cap of one answer,
 //   the terminal's wire over the inference gateway (`openaiLayer` over
@@ -74,7 +74,7 @@ import * as path from "node:path"
 import { Chats, type Pick } from "@everchat/core/store"
 import { serve, serverOptions } from "@everchat/server"
 import { chatsLayer } from "@everchat/sqlite/bun"
-import { hostedStack, LIMITS } from "@everchat/host/stack"
+import { hostedStack, LIMITS } from "@everchat/stack"
 import { openaiLayer } from "@everchat/openai"
 import { gatewayLayer } from "./gateway.ts"
 import { NoPort } from "./inspector.ts"

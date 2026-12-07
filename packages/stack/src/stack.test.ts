@@ -1,8 +1,9 @@
 // Tests of the stack of a host's chat (stack.ts): a chat built over the
 // store that `Chats.store` gives, over a real SQLite file and the tests'
-// fake wire, with the real sandbox's thread and the host's worker
-// (./worker.ts). No request goes to a real model. The comparison with the
-// terminal's stack, over the gateway's wire: packages/local/src/stacks.test.ts.
+// fake wire (`@everchat/openai/testing`), with the real sandbox's thread
+// and the package's worker (./worker.ts). No request goes to a real model.
+// The comparison with the terminal's stack, over the gateway's wire:
+// packages/local/src/stacks.test.ts.
 
 import { expect, test } from "bun:test"
 import { Context, Effect, Exit, Layer, PubSub, Scope } from "effect"
@@ -18,9 +19,10 @@ import { Memory } from "@everchat/core/memory"
 import type { Head, Reply, Request, VendorWire } from "@everchat/core/request"
 import { Chats, type Event, type Message, Store } from "@everchat/core/store"
 import { Turns } from "@everchat/core/turn"
-import { fakeWire, newFile, PICK, reply, rows, wireError } from "@everchat/local/testing"
 import { OpenAI } from "@everchat/openai"
+import { fakeWire, reply, wireError } from "@everchat/openai/testing"
 import { chatsLayer } from "@everchat/sqlite/bun"
+import { newFile, PICK, rows } from "@everchat/sqlite/testing"
 import { CALLS, DEADLINE, engineOptions, hostedStack, MAX, WORKER } from "./stack.ts"
 
 const TENANT_A = "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a"
@@ -352,7 +354,7 @@ test("hostedStack with no option gives the thread engine the deadline 600,000 ms
   const engine = engineOptions({ compactor: COMPACTOR, hub: 1_024, wire: model().layer, worker: WORKER })
   expect([DEADLINE, CALLS]).toEqual([600_000, 256])
   expect({ deadline: engine.deadline, calls: engine.calls }).toEqual({ deadline: 600_000, calls: 256 })
-  expect(engine.worker?.pathname.endsWith("/packages/host/src/worker.ts")).toBe(true)
+  expect(engine.worker?.pathname.endsWith("/packages/stack/src/worker.ts")).toBe(true)
   // The count at work in a stack built with no option.
   const LOOP = "for (;;) { await date(0) }"
   const file = newFile()

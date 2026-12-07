@@ -1,26 +1,17 @@
 `packages/host/` (`@everchat/host`): the hosted entry, the host
 (`@everchat/server`) on the store on MariaDB (`@everchat/mariadb`), for a
-deployment; and the stack of a host's chat, which `everchat serve` of
-`@everchat/local` shares. The root `AGENTS.md` holds the rules for every
-file, and says why the package is there ("Be modular").
+deployment. The stack of a host's chat is `@everchat/stack`'s
+(`packages/stack/AGENTS.md`). The root `AGENTS.md` holds the rules for
+every file, and says why the package is there ("Be modular").
 
 ## Files and entries
 
-- `./stack` (`packages/host/src/stack.ts`): `hostedStack(options)`, the
-  stack of a host's chat as a function of a store (the hosted set of
-  functions, the bounds of one program, the cap of one answer, the hub);
-  the caller gives the wire (`wire`) and the program of the sandbox's
-  worker (`worker`). `WORKER`, the hosted entry's worker program, next to
-  it; `LIMITS`, the host's two limits that are needed before the host is
-  made (the hub, the store). Its tests: `src/stack.test.ts`, over SQLite
-  and a fake wire.
-- `packages/host/src/main.ts` (no entry): the hosted entry, run by
+- The package has no entry: no other package imports it.
+- `packages/host/src/main.ts`: the hosted entry, run by
   `just host <config>` from the source (`bun packages/host/src/main.ts
   <config>`); not in the executable `everchat`. Its head comment says its
   config, its environment, its start, what it prints, and its end. Its
   tests: `src/main.test.ts` (no server), and `tests/hosted.test.ts`.
-- `packages/host/src/worker.ts`: the program of the sandbox's worker thread
-  of the hosted entry (`WORKER`).
 - `packages/host/tests/hosted.test.ts`: the hosted entry end to end, as a
   process, on a private MariaDB server: a keyed send, a restart and the
   replay with two tenants, each reply its own; two processes on one schema;
@@ -33,14 +24,14 @@ file, and says why the package is there ("Be modular").
 
 ## Its imports
 
-It may import the core, `server`, `mariadb`, `openai`, `codemode` and
-`mcp`, `effect` and `@effect/platform-bun`; not `local` and not `wakeups`
+It may import the core, `server`, `mariadb`, `openai`, `stack`, `effect`
+and `@effect/platform-bun`; not `local` and not `wakeups`
 (`tools/graph.ts`, the row of `@everchat/host`). Of the built-in modules
 its files take `node:net` (the check of an IP address) and `node:os` (the
-host's name of a launch). Its tests import `@everchat/local/testing` and
-`@everchat/sqlite`, development packages. `local` imports only `./stack`,
-and no file of `local` reaches `packages/mariadb/` (local's row of
-`tools/graph.ts`).
+host's name of a launch). Its tests import no other package of the
+workspace as a development package. No package imports `host`, so a change
+of it reaches only its own tests; and `local` reaches neither `host` nor
+`packages/mariadb/` (local's row of `tools/graph.ts`).
 
 ## The hosted entry
 
@@ -74,6 +65,6 @@ and no file of `local` reaches `packages/mariadb/` (local's row of
 ## Its check
 
 The scoped check of the package (the root `AGENTS.md`, "Checks"):
-`just scoped packages/host/src/main.test.ts packages/host/src/stack.test.ts
+`just scoped packages/host/src/main.test.ts
 packages/host/tests/hosted.test.ts`, where the cases on a server skip; the
 last runs on a server by `just alone packages/host/tests/hosted.test.ts`.

@@ -3,21 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "exports": {
-    "./stack": "./src/stack.ts"
-  },
   "dependencies": {
     "@effect/platform-bun": "4.1.2",
-    "@everchat/codemode": "workspace:*",
     "@everchat/core": "workspace:*",
     "@everchat/mariadb": "workspace:*",
     "@everchat/openai": "workspace:*",
     "@everchat/server": "workspace:*",
+    "@everchat/stack": "workspace:*",
     "effect": "4.1.2"
   },
   "devDependencies": {
-    "@everchat/local": "workspace:*",
-    "@everchat/sqlite": "workspace:*",
     "@types/bun": "1.4.4"
   }
 }

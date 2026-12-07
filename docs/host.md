@@ -92,13 +92,13 @@ What the local command (`everchat serve`, section 7) adds:
 | Part | What `everchat serve` gives | Where it comes from |
 | --- | --- | --- |
 | `Chats` | `chatsLayer(file)` over its own file, `serve.db` in the home | `packages/sqlite/src/sqlite.ts:210-211` |
-| the stack | the stack of a host's chat (`hostedStack`): the local stack with the hosted set of functions (below), as a function of a store (its shape below the table) | `packages/host/src/stack.ts`, `hostedStack`; the terminal keeps its own (`packages/local/src/main.ts`, `layer`) (ec-lw754) |
+| the stack | the stack of a host's chat (`hostedStack`): the local stack with the hosted set of functions (below), as a function of a store (its shape below the table) | `packages/stack/src/stack.ts`, `hostedStack`; the terminal keeps its own (`packages/local/src/main.ts`, `layer`) (ec-lw754) |
 | the author's inference gateway | `gatewayLayer`, built one time for the process and given to each stack | `packages/local/src/gateway.ts:60-66` |
 | the HTTP server | `BunHttpServer.layer({ hostname: "127.0.0.1", port, ...serverOptions(limits) })`, as the inspector has it but with the numbers of `serverOptions` (at the defaults `idleTimeout: 190`, `websocket: { idleTimeout: 120, maxPayloadLength: 524288, closeOnBackpressureLimit: true, backpressureLimit: 8388608 }`; section 3, "Admission", 9) | `packages/local/src/inspector.ts:131-136`; `packages/server/src/serve.ts:168-182`, `serverOptions` |
 | the secret | 32 random bytes, new at each start, kept in memory only | lead, ec-mxcl, decision 5 |
 | the page and its two routes | under a path that starts with a random value of the start (section 7) | lead, ec-mxcl, decision 5 |
 
-**The stack of a host's chat (`hostedStack`)** (`packages/host/src/stack.ts`;
+**The stack of a host's chat (`hostedStack`)** (`packages/stack/src/stack.ts`;
 ec-lw754). An effect
 with a `Scope`: it builds, one time for the process and in that scope, what holds no
 chat's state (the wire, over the author's inference gateway), and it gives the function of
@@ -124,7 +124,7 @@ Its `Turns` runs `say` and `stop` under the chat's own loggers (`ownLogs`; secti
 Load, step 2). It names the list of a chat's functions, `HOSTED`, one time for the
 process, and makes the head from it one time (`head`); it gives that head to the turn
 loop's layer and to the compactor's by their one option, `head`, and the list to
-`hostedLayer(declarations)` (`packages/host/src/stack.ts`; ec-0di3a;
+`hostedLayer(declarations)` (`packages/stack/src/stack.ts`; ec-0di3a;
 ec-u3nf8).
 
 **The functions of a host's chat: the hosted set.** A chat of the host has no `shell` and
@@ -307,11 +307,11 @@ the channel's lock:
    calls `Turns.say` from its own fibers (`packages/server/src/host.ts:259-268`, `work`). The turn
    loop forks a turn, and the memory a compaction, from the fiber that calls, so they log
    with that fiber's loggers. So the stack's `Turns` runs `say` and `stop` under the
-   chat's own loggers (`packages/host/src/stack.ts`, `hostedStack` and `ownLogs`), and
+   chat's own loggers (`packages/stack/src/stack.ts`, `hostedStack` and `ownLogs`), and
    what a turn or a compaction logs (a retry of a request, a compaction that failed) goes
    to the chat's own `everchat_log`, not to the host's own diagnostics (the standard error)
    (lead, ec-olqwa; ec-lw754;
-   the case "two chats of two stores at one time" of `packages/host/src/stack.test.ts`).
+   the case "two chats of two stores at one time" of `packages/stack/src/stack.test.ts`).
 3. The listener: the host subscribes to the turn loop (`Turns.subscribe`,
    `packages/core/src/turn.ts:434-437`), and reads the chat's `seq` from the store. Then,
    under the give lock, in one step, it chooses and sets `last`: the lower of that `seq`
@@ -1558,10 +1558,10 @@ modules, by a dynamic import, as `everchat inspect` loads the inspector's
   functions of its MCP servers into the terminal's stack (`packages/local/src/config.ts`;
   `packages/local/src/main.ts`, `layer`, its `servers`; ec-6i0ef, ec-xlf1a). `everchat
   serve` reads no config file (`packages/local/src/main.ts`, `serveHost`;
-  `packages/local/src/serve.ts` and `packages/host/src/stack.ts` name no config), so the
+  `packages/local/src/serve.ts` and `packages/stack/src/stack.ts` name no config), so the
   config's other settings (its model, its limit, the head's name and the rules file) do
   not reach the host. `hostedStack` makes the head from the list alone
-  (`head(declarations)`, `packages/host/src/stack.ts`;
+  (`head(declarations)`, `packages/stack/src/stack.ts`;
   `packages/core/src/head.ts:103-109`), so the head of a host's chat has the name `NAME`,
   EverChat (`packages/core/src/prompt.ts:20`), and no rules, where the terminal's launch
   takes the config's `name` and `rules` (ec-j5q4x). A host's chat has
@@ -1576,7 +1576,7 @@ modules, by a dynamic import, as `everchat inspect` loads the inspector's
   `layer`; `packages/local/src/terminal.ts:51-55`). The stack of a host's chat has none
   of it: no entry of `HOSTED` has `approval`, so its `Functions.approval` is empty;
   `hostedStack` builds neither `Approvals.layer` nor `Approvals.source`
-  (`packages/host/src/stack.ts`); and no route of the host answers an approval.
+  (`packages/stack/src/stack.ts`); and no route of the host answers an approval.
   So in a host's chat no call is `pending`, no row of `everchat_approval` is written, and
   no message has the kind `late`. An approval for a hosted provider's functions, with its
   answer over the host's routes, is the server plan's (lead, ec-v3kqa).
@@ -1589,7 +1589,7 @@ modules, by a dynamic import, as `everchat inspect` loads the inspector's
   `everchat serve` gets nothing (`packages/local/src/main.ts`, the head comment, "The
   wake-ups", `layer` and `wakeupsOf`). The stack of a host's chat has none of it: `HOSTED`
   has none of the three functions, `hostedStack` gives no `Source` and builds no firer
-  (`packages/host/src/stack.ts`, `hostedStack`), and no route of the host makes, lists
+  (`packages/stack/src/stack.ts`, `hostedStack`), and no route of the host makes, lists
   or stops a wake-up. So in a host's chat no row of `everchat_wake` is written, no message
   has the kind `wake`, and no turn has the ceiling of a wake turn. Wake-ups for a hosted
   chat are the server plan's (lead, ec-ql3755).
@@ -2186,10 +2186,10 @@ or a later bead does, as named.
 - **The cap of one answer in bytes** (C of "The bytes of one entry"; ec-lw754, ruling 5):
   the stack of a host's chat sends every request of the chat with `max` at most its cap:
   the option `max` of `hostedStack`, or `MAX`, 16,384 tokens, when the options give none,
-  as `everchat serve` gives none (`packages/host/src/stack.ts`; lead,
+  as `everchat serve` gives none (`packages/stack/src/stack.ts`; lead,
   ec-dkhr1). `MAX` is that default, not a fixed bound. At 24 bytes of JSON for a token,
   the lead's assumption and not a measure, the default cap is 393,216 bytes. A case of
-  `packages/host/src/stack.test.ts` gives a fake wire's answer of 393,216 bytes in one
+  `packages/stack/src/stack.test.ts` gives a fake wire's answer of 393,216 bytes in one
   program: its `call` event is 393,269 bytes of JSON, under 394,452, the largest
   `accepted` at the defaults. The vendor's true bytes for a token are for a real run,
   which no test makes: open.
@@ -2265,7 +2265,7 @@ The list that the code beads take, from ec-f7m3i Q3, Q4 and Q8:
    `result(id)` and `result(id, from, to)` only, `noFileLayer`
    (`packages/core/src/limit.ts:168-178`; `where`, `:139-142`).
 5. **The local stack as a function of a store.** Done (ec-lw754): `hostedStack`
-   (`packages/host/src/stack.ts`) builds the wire one time for the process (over
+   (`packages/stack/src/stack.ts`) builds the wire one time for the process (over
    `gatewayLayer`, when no `wire` is given), makes the list and the head one time for the
    process and gives the head to `Turns.layer` and `Compactor.layer` by the option `head`
    (ec-0di3a; ec-u3nf8), and gives the stack of a chat over the store
@@ -2327,7 +2327,7 @@ The list that the code beads take, from ec-f7m3i Q3, Q4 and Q8:
     give its turn (`Offer`); and a source is asked also while a message of the person
     waits after a failed turn, and its turn takes that message in its first item
     (ec-h6qej4). Not used by the host: the stack of a host's chat gives no `Source`
-    (`packages/host/src/stack.ts`, `hostedStack`), and nothing in the host calls
+    (`packages/stack/src/stack.ts`, `hostedStack`), and nothing in the host calls
     `ready` or `note`. So for a client of the host each turn of a host's chat starts from
     a message in (its `accepted`, then its `start`) or from the restart (a `start` alone;
     section 2, Load, step 2), as sections 3 and 4 say.

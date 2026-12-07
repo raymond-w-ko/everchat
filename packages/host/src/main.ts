@@ -90,7 +90,7 @@ import { TABLES } from "@everchat/mariadb/tables"
 import { openaiLayer } from "@everchat/openai"
 import { address, Gateway, GatewayError } from "@everchat/openai/gateway"
 import { serve, serverOptions } from "@everchat/server"
-import { hostedStack, LIMITS, WORKER } from "./stack.ts"
+import { hostedStack, LIMITS, WORKER } from "@everchat/stack"
 
 // The version of the entry, in each launch's row.
 export const VERSION = "0.1.0"

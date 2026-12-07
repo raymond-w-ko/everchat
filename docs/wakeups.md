@@ -60,7 +60,7 @@ The seam is built (ec-i05x2): `Offer` (`packages/core/src/turn.ts:303-307`), `So
 note from outside a turn is built too (`Turns.note`, ec-d62xt, `:922-934`), and so are the
 notes at a program's close (`ended`, `:572`).
 
-No hosted part. `packages/server`, `packages/host/src/stack.ts` and `serve.ts` do not
+No hosted part. `packages/server`, `packages/stack/src/stack.ts` and `serve.ts` do not
 change. The rows are for one launch of a chat at a time, in the local use. The hosted
 wake-ups are the held draft ec-2fxt (lead, ec-e75r, K1).
 

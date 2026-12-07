@@ -17,6 +17,7 @@
     "@everchat/openai": "workspace:*",
     "@everchat/server": "workspace:*",
     "@everchat/sqlite": "workspace:*",
+    "@everchat/stack": "workspace:*",
     "@everchat/wakeups": "workspace:*",
     "@modelcontextprotocol/server": "2.4.0",
     "@types/bun": "1.4.4",

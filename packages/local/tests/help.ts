@@ -1,16 +1,15 @@
 // Shared parts of the tests: a new home, a launch, and a run of an effect
 // with the store.
 
-import { Context, Effect, Exit, Layer, Scope, Semaphore, Stream } from "effect"
+import { Context, Effect, Exit, Layer, Scope, Semaphore } from "effect"
 import * as path from "node:path"
 import { Ask, AskDelay } from "@everchat/core/ask"
 import { Cache } from "@everchat/core/cache"
+import { fakeWire } from "@everchat/openai/testing"
 import { Inspect } from "../src/inspect.ts"
 import { Inspector } from "../src/inspector.ts"
 import { limitLayer } from "../src/limitfile.ts"
 import { DECLARATIONS } from "../src/localfunctions.ts"
-import { OpenAI } from "@everchat/openai"
-import { type Event, type Reply, type Request, type Wire, WireError } from "@everchat/core/request"
 import { type Block, type Compaction, Compactor, type CompactorError, Memory, type Part } from "@everchat/core/memory"
 import { Sandbox } from "@everchat/core/sandbox"
 import { readsLayer, storeLayer } from "@everchat/sqlite/bun"
@@ -70,37 +69,9 @@ export const serialCompactor = (line: (blocks: ReadonlyArray<Block>, node: Part)
     })
   )
 
-// A reply of a fake wire.
-export const reply = (asked: Request, over: Partial<Reply> = {}): Reply => ({
-  output: [],
-  text: "a line",
-  calls: [],
-  stop: "done",
-  usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 5, searches: 0 },
-  diagnosis: null,
-  pick: asked.pick,
-  id: "resp_1",
-  request: "req_1",
-  ...over
-})
-
-// A fake OpenAI wire: `answer` gives the reply to the n-th send (1, 2, ...),
-// or the error it fails with. `sent` holds the requests.
-export const fakeWire = (answer: (asked: Request, n: number) => Reply | WireError) => {
-  const sent: Array<Request> = []
-  const wire: Wire = {
-    send: (asked) =>
-      Stream.suspend(() => {
-        sent.push(asked)
-        const got = answer(asked, sent.length)
-        return got instanceof WireError ? Stream.fail(got) : Stream.make<Array<Event>>({ type: "text", delta: got.text }, { type: "end", reply: got })
-      })
-  }
-  return { sent, wire, layer: Layer.succeed(OpenAI, OpenAI.of(wire)) }
-}
-
-export const wireError = (kind: WireError["kind"], over: Partial<WireError> = {}) =>
-  new WireError({ kind, message: "it failed", retry: kind === "busy" || kind === "cut", began: false, after: null, status: null, code: null, request: null, ...over })
+// The fake OpenAI wire (`@everchat/openai/testing`), for the tests of this
+// package and of the others that take its help.
+export { fakeWire, reply, wireError } from "@everchat/openai/testing"
 
 // One launch of a whole chat with no real model: the store, the memory, the
 // ask service over a fake wire, a fake sandbox (`run` gives a program's

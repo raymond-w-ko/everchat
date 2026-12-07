@@ -19,19 +19,21 @@ const member = (dir: string, dependencies: Array<string>, devDependencies: Array
 })
 
 // The packages of today's workspace, with their `workspace:*` dependencies,
-// and a few of their entries: local, mariadb and sqlite export a test's file;
-// host, the hosted entry, imports server, mariadb and openai, and local
-// imports host (its stack).
+// and a few of their entries: local, mariadb, openai and sqlite export a
+// test's file; host, the hosted entry, imports server, mariadb, openai and
+// stack, and no package imports it; local and host import stack (the stack
+// of a host's chat), which imports neither of them, nor mariadb.
 const MEMBERS = [
   member("codemode", ["core"], ["sqlite"], { "./thread": "src/thread.ts" }),
   member("core", [], ["local", "sqlite"], { "./memory": "src/memory.ts", "./store": "src/store.ts" }),
-  member("host", ["codemode", "core", "mariadb", "openai", "server"], ["local", "sqlite"], { "./stack": "src/stack.ts" }),
-  member("local", ["codemode", "core", "host", "mcp", "openai", "server", "sqlite", "wakeups"], [], { "./shell": "src/shell.ts", "./testing": "tests/help.ts" }),
+  member("host", ["core", "mariadb", "openai", "server", "stack"], [], {}),
+  member("local", ["codemode", "core", "mcp", "openai", "server", "sqlite", "stack", "wakeups"], [], { "./shell": "src/shell.ts", "./testing": "tests/help.ts" }),
   member("mariadb", ["core", "sqlite"], [], { "./store": "src/mariadb.ts", "./testing": "tests/server.ts" }),
   member("mcp", ["core"], [], { ".": "src/client.ts" }),
-  member("openai", ["core"], [], { ".": "src/openai.ts" }),
-  member("server", ["core"], ["local", "sqlite"], { ".": "src/index.ts" }),
+  member("openai", ["core"], [], { ".": "src/openai.ts", "./testing": "tests/wire.ts" }),
+  member("server", ["core"], ["local", "sqlite", "stack"], { ".": "src/index.ts" }),
   member("sqlite", ["core"], [], { "./bun": "src/sqlite.ts", "./testing": "tests/help.ts" }),
+  member("stack", ["codemode", "core"], ["openai", "sqlite"], { ".": "src/stack.ts" }),
   member("wakeups", ["core"], ["local", "sqlite"], { "./time": "src/time.ts" })
 ]
 
@@ -56,10 +58,13 @@ const withFiles = (files: Record<string, ReadonlyArray<string> | null>): Tree =>
   links: []
 })
 
-const ALL = ["packages/codemode/", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/mcp/", "packages/openai/", "packages/server/", "packages/sqlite/", "packages/wakeups/", "./tools/scratch.test.ts"]
-// local, and the packages that name it for its exported test's file.
-const LOCAL = ["packages/core/", "packages/host/", "packages/local/", "packages/server/", "packages/wakeups/"]
-const ALL_LINE = "changed core; importers codemode host local mariadb mcp openai server sqlite wakeups; tools tools/scratch.test.ts"
+const ALL = ["packages/codemode/", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/mcp/", "packages/openai/", "packages/server/", "packages/sqlite/", "packages/stack/", "packages/wakeups/", "./tools/scratch.test.ts"]
+// local, and the packages that name it for its exported test's file; not
+// host, which imports the stack and not local.
+const LOCAL = ["packages/core/", "packages/local/", "packages/server/", "packages/wakeups/"]
+// The packages that the stack reaches: local (and its importers), and host.
+const STACK = ["packages/core/", "packages/host/", "packages/local/", "packages/server/", "packages/stack/", "packages/wakeups/"]
+const ALL_LINE = "changed core; importers codemode host local mariadb mcp openai server sqlite stack wakeups; tools tools/scratch.test.ts"
 // The hosted entry's end to end file, alone, when host is reached and the
 // MariaDB tier does not run.
 const HOSTED = ["alone", "packages/host/tests/hosted.test.ts"]
@@ -83,43 +88,44 @@ const TABLE: ReadonlyArray<Row> = [
     steps: [["check"]]
   },
   { name: "a doc with a space", paths: ["docs/a b.md"], line: "land: check only: docs only", steps: [["check"]] },
-  // mariadb: host imports it, and local imports host (its stack), so a
-  // change of mariadb reaches local too; a test of tools/ imports it. The
-  // MariaDB tier runs the hosted entry's file, so it does not run alone.
+  // mariadb: host imports it, and no package imports host; local and the
+  // stack do not import it. So a change of mariadb reaches neither local
+  // nor the executable's tier; a test of tools/ imports it. The MariaDB
+  // tier runs the hosted entry's file, so it does not run alone.
   {
-    name: "mariadb, with the MariaDB tier: host imports it, and local host",
+    name: "mariadb, with the MariaDB tier: host imports it, and no package host, so local is not reached",
     paths: ["packages/mariadb/src/mariadb.ts"],
-    line: "land: check, test (changed mariadb; importers core host local server wakeups; tools tools/scratch.test.ts), test-build (local reached), test-mariadb (packages/mariadb/src/mariadb.ts)",
-    steps: [["check"], ["test", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/server/", "packages/wakeups/", "./tools/scratch.test.ts"], ["test-build"], ["test-mariadb"]]
+    line: "land: check, test (changed mariadb; importers host; tools tools/scratch.test.ts), test-mariadb (packages/mariadb/src/mariadb.ts)",
+    steps: [["check"], ["test", "packages/host/", "packages/mariadb/", "./tools/scratch.test.ts"], ["test-mariadb"]]
   },
   {
-    name: "a package that local and host import: the hosted entry's file alone",
+    name: "a package that local, the stack and host import: the hosted entry's file alone",
     paths: ["packages/openai/src/openai.ts"],
-    line: "land: check, test (changed openai; importers core host local server wakeups), test-build (local reached), " + HOSTED_LINE,
-    steps: [["check"], ["test", "packages/core/", "packages/host/", "packages/local/", "packages/openai/", "packages/server/", "packages/wakeups/"], ["test-build"], HOSTED]
+    line: "land: check, test (changed openai; importers core host local server stack wakeups), test-build (local reached), " + HOSTED_LINE,
+    steps: [["check"], ["test", "packages/core/", "packages/host/", "packages/local/", "packages/openai/", "packages/server/", "packages/stack/", "packages/wakeups/"], ["test-build"], HOSTED]
   },
   {
     name: "a path with a space",
     paths: ["packages/mcp/src/a b.ts"],
-    line: "land: check, test (changed mcp; importers core host local server wakeups), test-build (local reached)",
-    steps: [["check"], ["test", "packages/core/", "packages/host/", "packages/local/", "packages/mcp/", "packages/server/", "packages/wakeups/"], ["test-build"]]
+    line: "land: check, test (changed mcp; importers core local server wakeups), test-build (local reached)",
+    steps: [["check"], ["test", "packages/core/", "packages/local/", "packages/mcp/", "packages/server/", "packages/wakeups/"], ["test-build"]]
   },
   {
-    name: "local: the packages whose tests import it",
+    name: "local: the packages whose tests import it, and not host",
     paths: ["packages/local/src/main.ts"],
-    line: "land: check, test (changed local; importers core host server wakeups), test-build (local reached)",
+    line: "land: check, test (changed local; importers core server wakeups), test-build (local reached)",
     steps: [["check"], ["test", ...LOCAL], ["test-build"]]
   },
   {
     name: "a package's .md that is not its AGENTS.md: a test may read it",
     paths: ["packages/codemode/src/pi/LICENSE.md"],
-    line: "land: check, test (changed codemode; importers core host local server wakeups), test-build (local reached), " + HOSTED_LINE,
-    steps: [["check"], ["test", "packages/codemode/", ...LOCAL], ["test-build"], HOSTED]
+    line: "land: check, test (changed codemode; importers core host local server stack wakeups), test-build (local reached), " + HOSTED_LINE,
+    steps: [["check"], ["test", "packages/codemode/", ...STACK], ["test-build"], HOSTED]
   },
   {
     name: "a package's manifest is a change of the package",
     paths: ["packages/wakeups/package.json", "docs/design.md"],
-    line: "land: check, test (changed wakeups; importers core host local server), test-build (local reached)",
+    line: "land: check, test (changed wakeups; importers core local server), test-build (local reached)",
     steps: [["check"], ["test", ...LOCAL], ["test-build"]]
   },
   // A package that names a reached one only in its devDependencies is
@@ -139,15 +145,15 @@ const TABLE: ReadonlyArray<Row> = [
       links: []
     },
     paths: ["packages/openai/src/openai.ts"],
-    line: "land: check, test (changed openai; importers codemode core host local mcp server wakeups), test-build (local reached), " + HOSTED_LINE,
-    steps: [["check"], ["test", "packages/codemode/", "packages/core/", "packages/host/", "packages/local/", "packages/mcp/", "packages/openai/", "packages/server/", "packages/wakeups/"], ["test-build"], HOSTED]
+    line: "land: check, test (changed openai; importers codemode core host local mcp server stack wakeups), test-build (local reached), " + HOSTED_LINE,
+    steps: [["check"], ["test", "packages/codemode/", "packages/core/", "packages/host/", "packages/local/", "packages/mcp/", "packages/openai/", "packages/server/", "packages/stack/", "packages/wakeups/"], ["test-build"], HOSTED]
   },
   {
     name: "a development package with no test's file reaches no further",
     tree: { members: MEMBERS.map((one) => (one.dir === "mcp" ? member("mcp", ["core"], ["mariadb"], { ".": "src/client.ts" }) : one)), files: FILES, links: [] },
     paths: ["packages/mariadb/src/mariadb.ts"],
-    line: "land: check, test (changed mariadb; importers core host local mcp server wakeups; tools tools/scratch.test.ts), test-build (local reached), test-mariadb (packages/mariadb/src/mariadb.ts)",
-    steps: [["check"], ["test", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/mcp/", "packages/server/", "packages/wakeups/", "./tools/scratch.test.ts"], ["test-build"], ["test-mariadb"]]
+    line: "land: check, test (changed mariadb; importers host mcp; tools tools/scratch.test.ts), test-mariadb (packages/mariadb/src/mariadb.ts)",
+    steps: [["check"], ["test", "packages/host/", "packages/mariadb/", "packages/mcp/", "./tools/scratch.test.ts"], ["test-mariadb"]]
   },
   {
     name: "the core: every package",
@@ -177,29 +183,35 @@ const TABLE: ReadonlyArray<Row> = [
   {
     name: "sqlite: its importers, not openai and mcp",
     paths: ["packages/sqlite/src/sql.ts"],
-    line: "land: check, test (changed sqlite; importers codemode core host local mariadb server wakeups; tools tools/scratch.test.ts), test-build (local reached), test-mariadb (packages/sqlite/src/sql.ts)",
-    steps: [["check"], ["test", "packages/codemode/", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/server/", "packages/sqlite/", "packages/wakeups/", "./tools/scratch.test.ts"], ["test-build"], ["test-mariadb"]]
+    line: "land: check, test (changed sqlite; importers codemode core host local mariadb server stack wakeups; tools tools/scratch.test.ts), test-build (local reached), test-mariadb (packages/sqlite/src/sql.ts)",
+    steps: [["check"], ["test", "packages/codemode/", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/server/", "packages/sqlite/", "packages/stack/", "packages/wakeups/", "./tools/scratch.test.ts"], ["test-build"], ["test-mariadb"]]
   },
   {
     name: "the schema: mariadb, its importers, and the MariaDB tier",
     paths: ["schema/mariadb-admin/seed.sql", "schema/mariadb/everchat/msg.sql"],
-    line: "land: check, test (changed mariadb; importers core host local server wakeups; tools tools/scratch.test.ts), test-build (local reached), test-mariadb (schema/mariadb-admin/seed.sql and 1 more)",
-    steps: [["check"], ["test", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/server/", "packages/wakeups/", "./tools/scratch.test.ts"], ["test-build"], ["test-mariadb"]]
+    line: "land: check, test (changed mariadb; importers host; tools tools/scratch.test.ts), test-mariadb (schema/mariadb-admin/seed.sql and 1 more)",
+    steps: [["check"], ["test", "packages/host/", "packages/mariadb/", "./tools/scratch.test.ts"], ["test-mariadb"]]
   },
-  // The hosted entry: a change of its entry or its stack, or of the server,
-  // runs its end to end file alone (it needs a MariaDB server, and the
-  // unit tier skips it), as the MariaDB tier would.
+  // The hosted entry: a change of its entry, of its stack, or of the
+  // server, runs its end to end file alone (it needs a MariaDB server, and
+  // the unit tier skips it), as the MariaDB tier would.
   {
-    name: "the hosted entry and its stack: the hosted entry's file alone, and local, which imports the stack, with its importers",
-    paths: ["packages/host/src/main.ts", "packages/host/src/stack.ts"],
-    line: "land: check, test (changed host; importers core local server wakeups), test-build (local reached), " + HOSTED_LINE,
-    steps: [["check"], ["test", ...LOCAL], ["test-build"], HOSTED]
+    name: "the hosted entry: its file alone, and no importer",
+    paths: ["packages/host/src/main.ts"],
+    line: "land: check, test (changed host), " + HOSTED_LINE,
+    steps: [["check"], ["test", "packages/host/"], HOSTED]
+  },
+  {
+    name: "the stack: local, which imports it, with its importers, and host: the hosted entry's file alone",
+    paths: ["packages/stack/src/stack.ts"],
+    line: "land: check, test (changed stack; importers core host local server wakeups), test-build (local reached), " + HOSTED_LINE,
+    steps: [["check"], ["test", ...STACK], ["test-build"], HOSTED]
   },
   {
     name: "the server: the hosted entry's file alone",
     paths: ["packages/server/src/serve.ts"],
     line: "land: check, test (changed server; importers core host local wakeups), test-build (local reached), " + HOSTED_LINE,
-    steps: [["check"], ["test", ...LOCAL], ["test-build"], HOSTED]
+    steps: [["check"], ["test", "packages/core/", "packages/host/", "packages/local/", "packages/server/", "packages/wakeups/"], ["test-build"], HOSTED]
   },
   {
     name: "the schema's page: the tests that read it, and no importer",
@@ -212,22 +224,22 @@ const TABLE: ReadonlyArray<Row> = [
     name: "a test of tools/ that imports a package through a helper of tools/",
     tree: withFiles({ "tools/sample.test.ts": ["./sample.ts"], "tools/sample.ts": ["@everchat/local/testing", "@everchat/core/memory"] }),
     paths: ["packages/local/src/main.ts"],
-    line: "land: check, test (changed local; importers core host server wakeups; tools tools/sample.test.ts), test-build (local reached)",
+    line: "land: check, test (changed local; importers core server wakeups; tools tools/sample.test.ts), test-build (local reached)",
     steps: [["check"], ["test", ...LOCAL, "./tools/sample.test.ts"], ["test-build"]]
   },
   {
     name: "a test of tools/ that the walk cannot follow runs with any package",
     tree: withFiles({ "tools/odd.test.ts": ["./odd"], "tools/broken.test.ts": ["./broken.ts"], "tools/broken.ts": null }),
     paths: ["packages/openai/src/openai.ts"],
-    line: "land: check, test (changed openai; importers core host local server wakeups; tools tools/broken.test.ts tools/odd.test.ts), test-build (local reached), " + HOSTED_LINE,
-    steps: [["check"], ["test", "packages/core/", "packages/host/", "packages/local/", "packages/openai/", "packages/server/", "packages/wakeups/", "./tools/broken.test.ts", "./tools/odd.test.ts"], ["test-build"], HOSTED]
+    line: "land: check, test (changed openai; importers core host local server stack wakeups; tools tools/broken.test.ts tools/odd.test.ts), test-build (local reached), " + HOSTED_LINE,
+    steps: [["check"], ["test", "packages/core/", "packages/host/", "packages/local/", "packages/openai/", "packages/server/", "packages/stack/", "packages/wakeups/", "./tools/broken.test.ts", "./tools/odd.test.ts"], ["test-build"], HOSTED]
   },
   {
     name: "a test of tools/ whose path holds a space runs as tools/",
     tree: withFiles({ "tools/a b.test.ts": ["@everchat/mariadb/testing"] }),
     paths: ["packages/mariadb/src/mariadb.ts"],
-    line: "land: check, test (changed mariadb; importers core host local server wakeups; tools tools/a b.test.ts tools/scratch.test.ts), test-build (local reached), test-mariadb (packages/mariadb/src/mariadb.ts)",
-    steps: [["check"], ["test", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/server/", "packages/wakeups/", "tools/"], ["test-build"], ["test-mariadb"]]
+    line: "land: check, test (changed mariadb; importers host; tools tools/a b.test.ts tools/scratch.test.ts), test-mariadb (packages/mariadb/src/mariadb.ts)",
+    steps: [["check"], ["test", "packages/host/", "packages/mariadb/", "tools/"], ["test-mariadb"]]
   },
   // The fallbacks: `just full`, and nothing else.
   { name: "bun.lock", paths: ["bun.lock", "packages/core/src/memory.ts"], line: "land: full: bun.lock changed", steps: [["full"]] },
@@ -249,6 +261,33 @@ for (const row of TABLE) {
     expect(scope(row.paths, row.tree ?? TREE)).toEqual({ line: row.line, steps: row.steps })
   })
 }
+
+// Today's manifests, read from this tree: the table's members hold their
+// workspace dependencies; no package names host, the hosted entry, in any
+// field, so it closes no cycle; the stack names neither local, host nor
+// mariadb; and local's dependencies, closed, hold neither mariadb nor host,
+// so a change of the store on MariaDB does not reach local or the
+// executable's tier.
+test("today's manifests: the table's, with host named by none, and no mariadb or host under local", () => {
+  const today = members(path.join(import.meta.dir, ".."))
+  const deps = (list: ReadonlyArray<{ readonly dir: string; readonly dependencies: ReadonlyArray<string>; readonly devDependencies: ReadonlyArray<string> }>) =>
+    list.map((one) => ({ dir: one.dir, dependencies: [...one.dependencies].sort(), devDependencies: [...one.devDependencies].sort() }))
+  expect(deps(today)).toEqual(deps(MEMBERS))
+  expect(today.filter((one) => [...one.dependencies, ...one.devDependencies].includes("@everchat/host")).map((one) => one.dir)).toEqual([])
+  const stack = today.find((one) => one.dir === "stack")
+  expect(stack === undefined ? null : [...stack.dependencies, ...stack.devDependencies].filter((name) => ["@everchat/local", "@everchat/host", "@everchat/mariadb"].includes(name))).toEqual([])
+  const closure = new Set<string>()
+  const walk = (name: string) => {
+    for (const next of today.find((one) => one.name === name)?.dependencies ?? []) {
+      if (!closure.has(next)) {
+        closure.add(next)
+        walk(next)
+      }
+    }
+  }
+  walk("@everchat/local")
+  expect([...closure].sort()).toEqual(["codemode", "core", "mcp", "openai", "server", "sqlite", "stack", "wakeups"].map((one) => "@everchat/" + one))
+})
 
 // A small workspace in a temporary directory, an empty git repository:
 // `files`, paths from the root and their text.
