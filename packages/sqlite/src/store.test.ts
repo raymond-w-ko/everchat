@@ -1095,18 +1095,38 @@ test("the limit store: a call waits for the connection while a transaction of th
         said.push(statement.compile()[0])
         return statement
       })
-    const write = yield* Effect.forkChild(Effect.provideService(store.setDraft("after the holder"), Statement.CurrentTransformer, heard))
+    // The waiting call's fiber says that it has started, then calls.
+    const started = yield* Deferred.make<void>()
+    const write = yield* Effect.forkChild(
+      Effect.andThen(Deferred.succeed(started, undefined), Effect.provideService(store.setDraft("after the holder"), Statement.CurrentTransformer, heard))
+    )
+    yield* Deferred.await(started)
     for (let k = 0; k < 20; k++) yield* Effect.yieldNow
     yield* TestClock.adjust(`${10 * LIMIT} millis`)
     for (let k = 0; k < 20; k++) yield* Effect.yieldNow
-    const waiting = write.pollUnsafe() === undefined
+    // While the holder holds: the call has started and made its statement
+    // (the transformer sees a statement before the call takes the
+    // connection), has not ended, and has written nothing: the file, read
+    // beside the store, has no draft.
+    const whileHeld = {
+      said: [...said],
+      waiting: write.pollUnsafe() === undefined,
+      holding: holder.pollUnsafe() === undefined,
+      draft: rows<{ draft: string | null }>(file, "select draft from everchat_chat")
+    }
     yield* Deferred.succeed(release, undefined)
     yield* Fiber.join(holder)
     yield* Fiber.join(write)
-    return { waiting, said, draft: (yield* store.chat).draft, count: yield* store.count }
+    return { whileHeld, said, draft: (yield* store.chat).draft, count: yield* store.count }
   }).pipe(Effect.provide(TestClock.layer()), Effect.provide(limited(file))))
-  // Held past store: the call still waits, with no error.
-  expect(got.waiting).toBe(true)
+  // Held past store: the call started, and still waits, with no error and
+  // nothing written.
+  expect(got.whileHeld).toEqual({
+    said: ["update everchat_chat set draft = ?, updated = ? where tenant = ? and id = ?"],
+    waiting: true,
+    holding: true,
+    draft: [{ draft: null }]
+  })
   // Let go, the holder commits, and then the call runs, once.
   expect(got.said).toEqual(["update everchat_chat set draft = ?, updated = ? where tenant = ? and id = ?"])
   expect(got.draft).toBe("after the holder")

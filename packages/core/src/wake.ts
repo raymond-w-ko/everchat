@@ -36,6 +36,11 @@ export const makeFault = (wake: NewWake, text: string): string | null =>
       numberFault("a wake-up's call", wake.call, "whole")
     ])
 
+// Whether a chat with `active` active rows is full for a make of the limit
+// `limit` (`makeWake`): at the limit or past it, so a limit of 0 is always
+// full. The make then writes nothing.
+export const full = (active: number, limit: number): boolean => active >= limit
+
 // A new row `n`, made at `now`: what the make gives (its text, zone and
 // cron as the store keeps them), `due` its first slot, nothing fired, its
 // end counted (`settled`).
@@ -112,15 +117,18 @@ export const pend = (wake: Wake, on: boolean, given: WakePend, now: number): Rul
 // `WAKE_MISSED_MAX` stays). A reminder stops, why `fired`, with nothing
 // left to fire (lead, ec-muncvc, ruling 4a). Refused for a row that is not
 // active, not settled, with no fire waiting, whose waiting fire is not
-// `read`'s or newer, or a `read.pending` not after its `slot`. The chat's
-// switch is not read: a fire that the source read before the switch went
-// off still comes.
+// `read`'s or newer, or a `read.pending` not after its `slot`, and for a
+// count of fires past 32 bits (the column is an `int` on MariaDB:
+// `numberFault`). The chat's switch is not read: a fire that the source
+// read before the switch went off still comes.
 export const fire = (wake: Wake, turn: number, read: WakeRead, now: number): Ruled<Wake> => {
   if (wake.stopped !== null) return refused(`the wake-up ${wake.id} stopped, and has no fire`)
   if (!wake.settled) return refused(`the wake-up ${wake.id}'s last fire is not settled`)
   if (wake.pending === null || wake.pending < read.pending || (wake.slot !== null && read.pending <= wake.slot)) {
     return refused(`the wake-up ${wake.id} has no fire of the slot ${read.pending} waiting`)
   }
+  const count = numberFault(`the wake-up ${wake.id}'s count of fires`, wake.fired + 1, "int32")
+  if (count !== null) return refused(count)
   const fired = { ...wake, slot: read.pending, fired: wake.fired + 1, lastTurn: turn, settled: false, updated: now }
   return changed(
     wake.cron === null
@@ -139,12 +147,15 @@ export const fire = (wake: Wake, turn: number, read: WakeRead, now: number): Rul
 // `failed` as `end` says (`done` 0, `failed` + 1, `kept` as it was), and
 // `settled` true. When `failed` reaches `WAKE_FAILURES` with `end` failed,
 // an active row stops, why `failed`, with nothing left to fire; a row that
-// stopped already keeps its first `stopped` and `why`. The chat's switch is
-// not read: off stops fires, not the count (lead, ec-hvsq7, M13).
+// stopped already keeps its first `stopped` and `why`. A count of failures
+// past 32 bits is refused (`numberFault`, as `fire`'s). The chat's switch
+// is not read: off stops fires, not the count (lead, ec-hvsq7, M13).
 export const settle = (wake: Wake, turn: number, end: WakeEnd, now: number): Ruled<Wake> => {
   if (wake.lastTurn !== turn) return refused(`the wake-up ${wake.id}'s last turn is ${wake.lastTurn}, not ${turn}`)
   if (wake.settled) return refused(`the wake-up ${wake.id}'s last turn is counted already`)
   const failed = end === "done" ? 0 : end === "failed" ? wake.failed + 1 : wake.failed
+  const count = numberFault(`the wake-up ${wake.id}'s count of failures`, failed, "int32")
+  if (count !== null) return refused(count)
   const counted = { ...wake, failed, settled: true, updated: now }
   return changed(
     wake.stopped === null && end === "failed" && failed >= WAKE_FAILURES

@@ -197,8 +197,9 @@ one event are data (`Change`, `Logged`, `Then`, `NoteWrite`,
   changes by a rule: a turn, a call, an approval, a wake-up, the chat's
   switch): inside the write's transaction, whose first statement locked
   the chat (the dialect's `beforeWrite`; on SQLite the transaction holds
-  the file), it reads the row by its key with no lock of its own, calls
-  the core's rule, and updates by the key only the columns that changed,
+  the file), it reads the row by its key with no lock of its own, reads
+  the clock after that read (the rule's `now`), calls the core's rule,
+  and updates by the key only the columns that changed,
   as bound values. A table's description (`Changing`: `TURNS`, `CALLS`,
   `APPROVALS`, `WAKES`, `CHATS`) names its read and the columns that a
   rule may change; a rule that changes another column is a defect. Only

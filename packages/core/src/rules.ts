@@ -81,6 +81,11 @@ export const ceilingFault = (steps: number | null, tokens: number | null): strin
     : numberFault("a turn's steps", steps, "int32")
 }
 
+// Whether a cut turn may go on at a restart (`resumeTurn`): only a turn
+// that runs; an ended one may not, and the store fails with this text.
+export const resumeFault = (turn: Pick<TurnState, "id" | "status">): string | null =>
+  turn.status !== "running" ? `the turn ${turn.id} is ${turn.status}, and goes on only while it runs` : null
+
 // The end of a turn that runs: its status, `ended` now, its why. A turn that
 // has ended stays as it is.
 export const endTurn = <R extends TurnState>(turn: R, status: "done" | "stopped" | "failed", why: string | null, now: number): Ruled<R> =>
@@ -111,12 +116,20 @@ export const setPgid = (call: CallRow, pgid: number): Ruled<CallRow> =>
 // A function's call that waits for a person's answer: it ends `pending`,
 // with `output` (its size `size`) as what the program got. Refused for a
 // program (no parent) and for a call that does not run.
-export const pendCall = (call: CallRow, output: string, size: number, now: number): Ruled<CallRow> =>
+export const pendCall = (call: CallRow, output: string, size: number, now: number): Ruled<CallRow> => {
+  const fault = waitFault(call)
+  return fault !== null ? refused(fault) : changed({ ...call, status: "pending", output, size, shown: size, pgid: null, ended: now })
+}
+
+// Whether the call may wait for an answer, before its text is made: a
+// program and a call that does not run may not. The store asks it before
+// it calls the caller's `output` (ec-10.4).
+export const waitFault = (call: Pick<CallRow, "id" | "parent" | "status">): string | null =>
   call.parent === null
-    ? refused(`the call ${call.id} is a program, and only a function's call waits for an answer`)
+    ? `the call ${call.id} is a program, and only a function's call waits for an answer`
     : call.status !== "running"
-    ? refused(`the call ${call.id} is ${call.status}, not running`)
-    : changed({ ...call, status: "pending", output, size, shown: size, pgid: null, ended: now })
+    ? `the call ${call.id} is ${call.status}, not running`
+    : null
 
 // The approval `n` of a call that `pendCall` changed: its turn, function and
 // input are the call's own, as it was read under the lock.

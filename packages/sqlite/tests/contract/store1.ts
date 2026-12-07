@@ -11,6 +11,7 @@
 
 import { expect, test } from "bun:test"
 import { Cause, Effect, Exit, Option, Schema } from "effect"
+import { Statement } from "effect/sql"
 import { TestClock } from "effect/testing"
 import {
   ANSWER_MAX,
@@ -648,8 +649,9 @@ export const storeCases1 = (harness: Harness) => {
     expect(await h.rows(file, "select turn, a.call from everchat_approval a where chat = 1")).toEqual([{ turn: 2, call: got.send }])
   })
 
-  test("pendCall: a call that is not running, a program, a call that waits already and a call that is not there are refused with StoreError, and nothing is written", async () => {
+  test("pendCall: a call that is not running, a program, a call that waits already and a call that is not there are refused with StoreError, before the output is asked for: an output that throws is never called, and nothing is written", async () => {
     const file = h.newFile()
+    const asked: Array<number> = []
     const got = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
       const ids = yield* calls(store)
@@ -657,9 +659,15 @@ export const storeCases1 = (harness: Harness) => {
       yield* store.pendCall(ids.send, (n) => `waits ${n}`)
       const tries = [ids.read, ids.program, ids.send, 99]
       const errors = []
-      for (const id of tries) errors.push(yield* Effect.flip(store.pendCall(id, (n) => `again ${n}`)))
+      for (const id of tries) {
+        errors.push(yield* Effect.flip(store.pendCall(id, (n) => {
+          asked.push(n)
+          throw new Error("no text")
+        })))
+      }
       return { ids, errors }
     }))
+    expect(asked).toEqual([])
     for (const error of got.errors) {
       expect(error).toBeInstanceOf(StoreError)
       expect(error.op).toBe("pendCall")
@@ -748,6 +756,54 @@ export const storeCases1 = (harness: Harness) => {
     expect(got.late).toEqual({ _tag: "expired", approval: expect.objectContaining({ id: 2, status: "expired", who: null, answer: null, answered: 1000 + WAIT + 1 }) })
     expect(got.after).toEqual({ _tag: "closed", approval: rowOf(got.late)! })
     expect(await approvalRow(file, 2)).toEqual({ status: "expired", who: null, answer: null, answered: 1000 + WAIT + 1, output: null, ended: null, msg: null, updated: 1000 + WAIT + 1 })
+  })
+
+  test("answerApproval: the time of an answer is the clock's after the row's read: an answer at WAIT exactly whose read ends 1 ms later expires the row at that time", async () => {
+    const file = h.newFile()
+    // The clock moves on at the read of the approval's row, as a read that
+    // took 1 ms; the answer was asked for at WAIT exactly.
+    const late: Statement.Transformer = (statement) => {
+      const text = statement.compile()[0]
+      return text.trimStart().startsWith("select") && text.includes("everchat_approval")
+        ? Effect.as(TestClock.setTime(1000 + WAIT + 1), statement)
+        : Effect.succeed(statement)
+    }
+    const got = await withClock(file, Effect.gen(function*() {
+      const store = yield* Store
+      const ids = yield* functions(store, 1)
+      yield* TestClock.setTime(1000)
+      yield* store.pendCall(ids[0]!, (n) => `waits ${n}`)
+      yield* TestClock.setTime(1000 + WAIT)
+      return yield* store.answerApproval(1, { yes: true, who: "Ada", text: "in time?" }).pipe(Effect.provideService(Statement.CurrentTransformer, late))
+    }))
+    expect(got).toEqual({ _tag: "expired", approval: expect.objectContaining({ id: 1, status: "expired", who: null, answer: null, answered: 1000 + WAIT + 1 }) })
+    expect(await approvalRow(file, 1)).toEqual({ status: "expired", who: null, answer: null, answered: 1000 + WAIT + 1, output: null, ended: null, msg: null, updated: 1000 + WAIT + 1 })
+  })
+
+  test("expireApprovals reads only the pending rows made before WAIT ago: of three pending rows, one old and two fresh, three statements name the table (the candidates' select, the old row's read and its update), and the old one expires", async () => {
+    const file = h.newFile()
+    const said: Array<string> = []
+    const heard: Statement.Transformer = (statement) =>
+      Effect.sync(() => {
+        const text = statement.compile()[0]
+        if (text.includes("everchat_approval")) said.push(text)
+        return statement
+      })
+    const got = await withClock(file, Effect.gen(function*() {
+      const store = yield* Store
+      const ids = yield* functions(store, 3)
+      yield* TestClock.setTime(1000)
+      yield* store.pendCall(ids[0]!, (n) => `waits ${n}`)
+      yield* TestClock.setTime(1000 + WAIT)
+      yield* store.pendCall(ids[1]!, (n) => `waits ${n}`)
+      yield* store.pendCall(ids[2]!, (n) => `waits ${n}`)
+      yield* TestClock.setTime(1000 + WAIT + 1)
+      const expired = yield* store.expireApprovals().pipe(Effect.provideService(Statement.CurrentTransformer, heard))
+      return { expired: expired.map((one) => [one.id, one.status]), statuses: (yield* store.approvals()).map((one) => one.status) }
+    }))
+    expect(got.expired).toEqual([[1, "expired"]])
+    expect(got.statuses).toEqual(["expired", "pending", "pending"])
+    expect(said.length).toBe(3)
   })
 
   test("answerApproval: a who of 0 or 257 characters and a text of 4,097 are refused with StoreError and write nothing; a who of 256 and a text of 4,096 are kept", async () => {
@@ -1256,7 +1312,7 @@ export const storeCases1 = (harness: Harness) => {
   // sections 3 and 7)
   // --------------------------------------------------------------------------
 
-  test("settleWake: each end of section 7's table: a done turn sets failed to 0, a failed turn and one that its ceiling stopped (end failed) add 1, a turn that the person stopped (end kept) keeps the count; each sets settled, updated the clock's time, and gives settled and not stopped", async () => {
+  test("settleWake: each end of section 7's table: a done turn sets failed to 0, a failed turn and one that its ceiling stopped (end failed) add 1, a turn that the person stopped (end kept) keeps the count; each sets settled, updated the clock's time, and gives true", async () => {
     const file = h.newFile()
     const got = await withClock(file, Effect.gen(function*() {
       const store = yield* Store
@@ -1284,11 +1340,11 @@ export const storeCases1 = (harness: Harness) => {
       return seen
     }))
     expect(got).toEqual([
-      { unsettled: [[1, 1, "failed", "the model failed", 0]], answer: { settled: true, stopped: false }, row: [1, true, T0 + 1, null, null, 1, 1] },
-      { unsettled: [[1, 2, "done", null, 1]], answer: { settled: true, stopped: false }, row: [0, true, T0 + H + 1, null, null, 2, 2] },
-      { unsettled: [[1, 3, "stopped", CEILING_WHY, 0]], answer: { settled: true, stopped: false }, row: [1, true, T0 + 2 * H + 1, null, null, 3, 3] },
-      { unsettled: [[1, 4, "stopped", "Stopped.", 1]], answer: { settled: true, stopped: false }, row: [1, true, T0 + 3 * H + 1, null, null, 4, 4] },
-      { unsettled: [[1, 5, "done", null, 1]], answer: { settled: true, stopped: false }, row: [0, true, T0 + 4 * H + 1, null, null, 5, 5] }
+      { unsettled: [[1, 1, "failed", "the model failed", 0]], answer: true, row: [1, true, T0 + 1, null, null, 1, 1] },
+      { unsettled: [[1, 2, "done", null, 1]], answer: true, row: [0, true, T0 + H + 1, null, null, 2, 2] },
+      { unsettled: [[1, 3, "stopped", CEILING_WHY, 0]], answer: true, row: [1, true, T0 + 2 * H + 1, null, null, 3, 3] },
+      { unsettled: [[1, 4, "stopped", "Stopped.", 1]], answer: true, row: [1, true, T0 + 3 * H + 1, null, null, 4, 4] },
+      { unsettled: [[1, 5, "done", null, 1]], answer: true, row: [0, true, T0 + 4 * H + 1, null, null, 5, 5] }
     ])
   })
 

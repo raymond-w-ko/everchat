@@ -24,7 +24,7 @@ import { test } from "node:test"
 import { seeded } from "@everchat/sqlite/contract/harness"
 import type { Ruled } from "./rules.ts"
 import { type NewWake, type Wake, WAKE_FAILURES, WAKE_MISSED_MAX, WAKE_TEXT_MAX, type WakeEnd } from "./store.ts"
-import { fire, makeFault, newWake, pend, pendFault, readFault, settle, stop, stopFault } from "./wake.ts"
+import { fire, full, makeFault, newWake, pend, pendFault, readFault, settle, stop, stopFault } from "./wake.ts"
 
 const T0 = 1_800_000_000_000
 const H = 3_600_000
@@ -67,6 +67,10 @@ const made = (wake: Wake) => [wake.id, wake.text, wake.cron, wake.at, wake.zone,
 
 // Fixed cases
 // -----------
+
+test("full: a chat at its limit of active rows or past it is full, under it is not; a limit of 0 is always full", () => {
+  assert.deepEqual([full(19, 20), full(20, 20), full(21, 20), full(0, 0), full(0, 1)], [false, true, true, true, false])
+})
 
 test("newWake: the row as the make gives it: due = first, nothing fired, its end counted, active, the time of the make", () => {
   assert.deepEqual(newWake({ ...REMINDER, turn: 3, call: 4 }, 2, T0), {
@@ -253,6 +257,22 @@ test("settle refuses another turn than the row's last, a second settle, and a ro
       { _tag: "refused", why: "the wake-up 1's last turn is null, not 1" }
     ]
   )
+})
+
+test("fire and settle refuse a count past 32 bits (the column is an int on MariaDB): the 2,147,483,647th fire and failure are kept, the next one is refused", () => {
+  const waits = row({ slot: T0 - H, pending: T0 })
+  assert.equal(changed(fire({ ...waits, fired: 2_147_483_646 }, 1, { pending: T0, missed: 0 }, T0)).fired, 2_147_483_647)
+  assert.deepEqual(fire({ ...waits, fired: 2_147_483_647 }, 1, { pending: T0, missed: 0 }, T0), {
+    _tag: "refused",
+    why: "the wake-up 1's count of fires is a whole number from -2147483648 to 2147483647, not 2147483648"
+  })
+  const ended = row({ slot: T0, lastTurn: 4, settled: false, fired: 1, stopped: T0, why: "person" })
+  assert.equal(changed(settle({ ...ended, failed: 2_147_483_646 }, 4, "failed", T0)).failed, 2_147_483_647)
+  assert.deepEqual(settle({ ...ended, failed: 2_147_483_647 }, 4, "failed", T0), {
+    _tag: "refused",
+    why: "the wake-up 1's count of failures is a whole number from -2147483648 to 2147483647, not 2147483648"
+  })
+  assert.equal(changed(settle({ ...ended, failed: 2_147_483_647 }, 4, "kept", T0)).failed, 2_147_483_647)
 })
 
 test("stop: an active row stops now, why unwake with the call or person with none, with its waiting fire cleared; a stopped row is refused", () => {
@@ -497,11 +517,12 @@ const compareSeed = (seed: number) => {
         const before = was === undefined ? undefined : { ...was }
         steps.push(`settle(${n}, ${turn}, ${end}) at ${now - T0}`)
         const moved = apply(rules, n, (wake) => settle(wake, turn, end, now))
+        // The store's answer is whether the rule changed the row; whether
+        // it stopped the row is the model's own, for the kinds reached, and
+        // the rows' comparison after the step holds the stop.
         const got = moved?.ruled._tag === "changed"
-          ? { settled: true, stopped: moved.before.stopped === null && moved.ruled.row.stopped !== null }
-          : { settled: false, stopped: false }
         const want = modelSettle(model, n, turn, end, now)
-        if (JSON.stringify(got) !== JSON.stringify(want)) return `settle gave ${JSON.stringify(got)}, the model ${JSON.stringify(want)}`
+        if (got !== want.settled) return `settle counted ${got}, the model ${want.settled}`
         if (!want.settled) {
           seen.add(before !== undefined && before.lastTurn === turn && before.settled ? "a second settle refused" : "a settle refused")
         } else {

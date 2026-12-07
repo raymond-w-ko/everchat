@@ -443,13 +443,6 @@ export type WakeEnd = "done" | "failed" | "kept"
 // `failed`.
 export const WAKE_FAILURES = 2
 
-// What a settle did: whether it counted the end (`settled`), and whether
-// this call stopped the row (`stopped`), at `WAKE_FAILURES`.
-export interface Settled {
-  readonly settled: boolean
-  readonly stopped: boolean
-}
-
 // A wake-up whose last fire's end is not counted yet (`settled` false),
 // with the status and the why of that fire's turn (`wake.lastTurn`).
 export interface UnsettledWake {
@@ -937,8 +930,9 @@ export class Store extends Context.Service<Store, Reading & {
   // `WAKE_FAILURES`, the same statement stops an active row, why `failed`,
   // with nothing left to fire (`due`, `pending` null, `missed` 0); a row
   // that stopped already keeps its first `stopped` and `why`. The chat's
-  // switch is not read: off stops fires, not the count.
-  settleWake(id: number, turn: number, end: WakeEnd): Effect.Effect<Settled, StoreError>
+  // switch is not read: off stops fires, not the count. It gives whether it
+  // counted the end.
+  settleWake(id: number, turn: number, end: WakeEnd): Effect.Effect<boolean, StoreError>
 
   // The stop of the active wake-up `id` (`WakeStop`), in one transaction
   // (a note's write `stopWake` is the same step, in the note's `commit`):

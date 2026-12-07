@@ -23,14 +23,16 @@ import {
   newApproval,
   numberFault,
   pendCall,
+  resumeFault,
   type Ruled,
   setPgid,
   startApproval,
   switchWakeups,
   tellApproval,
-  waitedOut
+  waitedOut,
+  waitFault
 } from "./rules.ts"
-import { ANSWER_MAX, type Approval, ApprovalStatus, TOLD, WAIT, WHO_MAX } from "./store.ts"
+import { ANSWER_MAX, type Approval, ApprovalStatus, WAIT, WHO_MAX } from "./store.ts"
 
 const T0 = 1_800_000_000_000
 
@@ -71,6 +73,25 @@ test("ceilingFault: both or neither, each a whole number over 0, steps of 32 bit
     assert.equal(ceilingFault(steps, tokens), `a turn's ceiling is both steps and tokens, each a whole number over 0, or neither, not ${steps} steps and ${tokens} tokens`)
   }
   assert.equal(ceilingFault(2 ** 31, 5), "a turn's steps is a whole number from -2147483648 to 2147483647, not 2147483648")
+})
+
+test("resumeFault: a running turn goes on; a done, stopped or failed one is refused", () => {
+  assert.deepEqual(
+    (["running", "done", "stopped", "failed"] as const).map((status) => resumeFault({ id: 4, status })),
+    [null, "the turn 4 is done, and goes on only while it runs", "the turn 4 is stopped, and goes on only while it runs", "the turn 4 is failed, and goes on only while it runs"]
+  )
+})
+
+test("waitFault: a function's running call may wait; a program and a call that does not run may not", () => {
+  assert.deepEqual(
+    [
+      waitFault({ id: 3, parent: 2, status: "running" }),
+      waitFault({ id: 3, parent: null, status: "running" }),
+      waitFault({ id: 3, parent: 2, status: "done" }),
+      waitFault({ id: 3, parent: 2, status: "pending" })
+    ],
+    [null, "the call 3 is a program, and only a function's call waits for an answer", "the call 3 is done, not running", "the call 3 is pending, not running"]
+  )
 })
 
 test("endTurn: a running turn ends with its status, now and its why; an ended turn is refused, whatever the end", () => {
@@ -193,12 +214,14 @@ test("the run: startApproval takes only a yes row to running; endApproval takes 
   }
 })
 
-test("tellApproval: msg is set one time, on a row of a state of TOLD; a pending, yes or running row and a row told already are refused", () => {
+test("tellApproval: msg is set one time, on a no, expired, done, failed or cut row; a pending, yes or running row and a row told already are refused", () => {
+  const tellable: ReadonlyArray<ApprovalStatus> = ["no", "expired", "done", "failed", "cut"]
+  assert.deepEqual(ApprovalStatus.literals.filter((status) => !tellable.includes(status)), ["pending", "yes", "running"])
   for (const status of ApprovalStatus.literals) {
     const told = tellApproval(inState(status), 12, T0 + 5)
     assert.deepEqual(
       told,
-      TOLD.includes(status) ? { _tag: "changed", row: { ...inState(status), msg: 12, updated: T0 + 5 } } : { _tag: "refused", why: `the approval 1 is ${status}, and has no end to tell` }
+      tellable.includes(status) ? { _tag: "changed", row: { ...inState(status), msg: 12, updated: T0 + 5 } } : { _tag: "refused", why: `the approval 1 is ${status}, and has no end to tell` }
     )
   }
   assert.deepEqual(tellApproval({ ...inState("done"), msg: 7 }, 12, T0), { _tag: "refused", why: "the approval 1 was told already, at message 7" })

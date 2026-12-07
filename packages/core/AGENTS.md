@@ -137,20 +137,28 @@ wake-ups) changes by a rule of the core, never by SQL:
   clock. `rules.ts` (the entry `./rules`) holds the turns', the calls',
   the approvals' and the chat's; `wake.ts` (the entry `./wake`) the
   wake-ups'.
-- The store reads the row by its key under the chat's lock, calls the
-  rule, and writes only the columns that changed, as bound values, in the
-  member's one transaction (the shared store's `transition`,
-  `@everchat/sqlite/sql`). How a write reads a refusal is the write's: a
+- The store reads the row by its key under the chat's lock, reads the
+  clock after that read (a read that took a while is judged at the time
+  when its row was known: an answer at `WAIT` whose read ends past it
+  expires), calls the rule, and writes only the columns that changed, as
+  bound values, in the member's one transaction (the shared store's
+  `transition`, `@everchat/sqlite/sql`). A change of many rows reads only
+  its candidates first (`expireApprovals`: the pending rows made before
+  `WAIT` ago, by a bound cutoff), and the rule is the final check of each. How a write reads a refusal is the write's: a
   failure (`pendCall`, and the steps `tellApproval` and `fireWake` of a
-  commit), or "nothing changed" (the step `endTurn`, `endCall`,
-  `setCallPgid`, `pendWake`, `settleWake`, `stopWake`, `setWakeups`,
-  `answerApproval`'s `closed`, `startApproval`, `endApproval`).
+  commit, and `resumeTurn` by `resumeFault`), or "nothing changed" (the
+  step `endTurn`, `endCall`, `setCallPgid`, `pendWake`, `settleWake`,
+  `stopWake`, `setWakeups`, `answerApproval`'s `closed`, `startApproval`,
+  `endApproval`). `pendCall` asks `waitFault` before it calls the
+  caller's `output`: a call that may not wait never calls it. `makeWake`
+  asks `full` of its count of active rows.
 - The checks of an input (`...Fault`: `ceilingFault`, `answerFault`,
   `makeFault`, `pendFault`, `readFault`, `stopFault`) say why a store
   refuses an input before its transaction. `numberFault` is the one check
   of a number that a store writes: a whole number up to 2^53, and one of
   32 bits for a column of 32 bits (a node's level, a turn's `steps`, a
-  call's `pgid`). So every store refuses the same numbers, with the same
+  call's `pgid`, a wake-up's counts of fires and failures, which `fire`
+  and `settle` refuse past it). So every store refuses the same numbers, with the same
   `StoreError`.
 - The tests of the rules run in memory, once, with no store
   (`rules.test.ts`, `wake.test.ts`): fixed cases of each rule, the
