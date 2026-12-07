@@ -559,13 +559,15 @@ reads it, and it holds no secret. The form, each field required:
   The lease has one connection more, on a client of its own.
   So the user `everchat` needs room on the server (its
   `MAX_USER_CONNECTIONS`, and the server's `max_user_connections` and
-  `max_connections`) for `pool` + 1 + 2 connections of one process: the
-  store's pool, the lease's connection, and two more. The two more are
-  for the ends of statements: the driver cancels an interrupted
-  statement (`KILL QUERY`) over a one-off connection, such as a renew
-  that blocks at its loss, and `abandon`'s `kill connection <id>`
-  ("The lease") runs on the lease's connection, so it waits until a
-  renew that blocks there is cancelled. With no room, these wait past
+  `max_connections`) for 3 × (`pool` + 1) connections. In a rolling
+  deploy, two processes are up at once, and each has its store's pool
+  and the lease's connection: 2 × (`pool` + 1). The rest is for the ends
+  of statements: the driver cancels each interrupted statement
+  (`KILL QUERY`) over a one-off connection of its own, and at the end
+  every connection of the old process can have one statement in flight:
+  `pool` + 1 more. `abandon`'s `kill connection <id>` ("The lease") runs
+  on the lease's connection, so it waits until a renew that blocks there
+  is cancelled. With no room, these wait past
   the host's bound at a signal (`LAST_MAX`, 2 s), and the process ends
   before them: the statements stay on the server with their locks (the
   fence's shared lock among them) until the server's
