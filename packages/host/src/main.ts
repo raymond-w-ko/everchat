@@ -73,8 +73,16 @@
 //   new process waits for the lease, and the old one gives it back at its
 //   end. The lease is renewed while the drain runs. The drain may wait on
 //   the store (a chat's row that another holds), and so it has a bound:
-//   the lease's time from the signal; past it the process exits with code
-//   1, with no release, and the lease ends at its `until`.
+//   the lease's time from the signal, armed in the signal's handler (so
+//   also while the bind, which cannot be interrupted, holds the start).
+//   At the bound the lease is abandoned (`Lease.abandon`): the fence
+//   refuses each write from then on; each connection of the store with a
+//   statement or a transaction in flight is ended on the server (`kill
+//   connection`, from the lease's own connection), so the statement that
+//   waits there goes with its locks, the fence's shared lock among them;
+//   then the lease is released, and the process exits with code 1 (at
+//   most `LAST_MAX` after the bound). The next process takes the lease at
+//   its next try, also while the chat's row is still held.
 // - The loss of the lease (`Lease.lost`: a renew found it taken or ended,
 //   no renew passed before its end, or a write's fence found it not this
 //   process's): this process may no longer write. It prints the line
@@ -84,8 +92,9 @@
 //   chat is unloaded; the fence refuses each of their writes (the launch's
 //   end too), so the process writes nothing after the loss, and the next
 //   holder closes its launches as crashes. The process exits with code 1.
-//   A store that does not answer could hold the scope's end, so the
-//   process exits with code 1 after `END_MAX` whatever is left. The watch
+//   A store that does not answer could hold the scope's end, so after
+//   `END_MAX` the lease is abandoned as at the bound above, and the
+//   process exits with code 1 whatever is left. The watch
 //   starts when the lease is taken, and races the rest of the start (the
 //   bind, the stack, `serve`): a loss before the address is printed ends
 //   the start the same way, with no address on the standard output, and
@@ -95,7 +104,7 @@
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer"
 import * as BunRuntime from "@effect/platform-bun/BunRuntime"
 import * as BunServices from "@effect/platform-bun/BunServices"
-import { Cause, Console, Context, Effect, FileSystem, Layer, Logger, Path, Redacted, Ref, Schema, SchemaIssue, Semaphore } from "effect"
+import { Cause, Console, Context, Effect, FileSystem, Layer, Logger, Path, Redacted, Ref, Runtime, Schema, SchemaIssue, Semaphore } from "effect"
 import { HttpServer } from "effect/http"
 import * as net from "node:net"
 import * as os from "node:os"
@@ -266,20 +275,32 @@ const schemaTexts = Effect.gen(function*() {
 // The host's own diagnostics: to the standard error, in logfmt.
 const STDERR = Logger.layer([Logger.withConsoleError(Logger.formatLogFmt)])
 
+// The most time that the bound's last step (`last`: the lease's
+// `abandon`) may take, in ms.
+export const LAST_MAX = 2_000
+
+// Whether the bound on the end was reached: the process's code is then 1,
+// also when its end comes while `last` runs (`run`'s teardown).
+let bounded = false
+
 // What a test may give in place of the process's own: the HTTP server
 // that listens at `listen.host` and `listen.port`, and the start of the
 // bound on the end. `SEAMS` are the process's.
 export interface Seams {
   readonly server: (listen: Hosted["listen"]) => Layer.Layer<HttpServer.HttpServer, unknown>
-  readonly limit: (ms: number) => void
+  readonly limit: (ms: number, last: () => Promise<void>) => void
 }
 
 export const SEAMS: Seams = {
   server: (listen) => BunHttpServer.layer({ hostname: listen.host, port: listen.port, ...serverOptions(LIMITS) }),
-  // The process exits with code 1 after `ms`, whatever is left of its end;
-  // the timer does not hold the process up.
-  limit: (ms) => {
-    setTimeout(() => process.exit(1), ms).unref()
+  // After `ms`, whatever is left of its end: `last` (`LAST_MAX` at most),
+  // then the process exits with code 1. The timer does not hold the
+  // process up.
+  limit: (ms, last) => {
+    setTimeout(() => {
+      bounded = true
+      void Promise.race([last(), new Promise((resolve) => setTimeout(resolve, LAST_MAX))]).finally(() => process.exit(1))
+    }, ms).unref()
   }
 }
 
@@ -291,10 +312,35 @@ export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never
     const text = yield* fs.readFileString(file).pipe(Effect.mapError((error) => new HostRefused({ reason: `the config file could not be read (${error.reason._tag})` })))
     const json = yield* Effect.try({ try: (): unknown => JSON.parse(text), catch: () => new HostRefused({ reason: "the config file is no JSON" }) })
     const config = yield* decodeHosted(json)
+    // The bound's last step: once the lease is held, its `abandon` (this
+    // process's statements ended on the server, so that none keeps its
+    // locks, the fence's among them, after the process's end; then the
+    // lease released).
+    let abandon: Effect.Effect<void> = Effect.void
+    const last = () => Effect.runPromise(Effect.suspend(() => abandon))
+    // At SIGINT or SIGTERM the bound starts at the signal itself, in the
+    // signal's handler, also while a step that cannot be interrupted (the
+    // bind) holds the start: the drain (`serve`'s end, each chat unloaded)
+    // may wait on the store (a chat's row that another holds), while the
+    // lease, renewed until the release, keeps the next process waiting. So
+    // the drain has the lease's time at most; then `abandon`, and code 1.
+    const signalled = () => seams.limit((config.store.lease ?? TIMING).time, last)
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        process.once("SIGINT", signalled)
+        process.once("SIGTERM", signalled)
+      }),
+      () =>
+        Effect.sync(() => {
+          process.off("SIGINT", signalled)
+          process.off("SIGTERM", signalled)
+        })
+    )
     const secret = yield* secretFromEnv()
     const gateway = yield* gatewayFromEnv()
     const texts = yield* schemaTexts
     const store = yield* Layer.build(chatsFromConfig(config.store, texts, Console.error(WAITING)).pipe(Layer.provide(credentialsFromEnv())))
+    abandon = Context.get(store, Lease).abandon
     // From here the lease is held, and its loss may come at any time: in
     // the bind (a lookup of the host's name may take long), in the build
     // of the stack, or while the host serves. So the start and the watch
@@ -327,18 +373,10 @@ export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never
     const watch = Effect.gen(function*() {
       const lost = yield* Effect.flip(Context.get(store, Lease).lost)
       yield* lines.withPermit(Ref.set(gone, true).pipe(Effect.andThen(Console.error("everchat host: " + lost.message))))
-      yield* Effect.sync(() => seams.limit(END_MAX))
+      yield* Effect.sync(() => seams.limit(END_MAX, last))
       return yield* lost
     })
-    // At SIGINT or SIGTERM the bound starts at once, before the scope's
-    // end: the drain (`serve`'s end, each chat unloaded) may wait on the
-    // store (a chat's row that another holds), while the lease, renewed
-    // until the release, keeps the next process waiting. So the drain has
-    // the lease's time at most; then the process exits with code 1, with
-    // no release, and the lease ends at its `until`.
-    return yield* Effect.raceFirst(serving, watch).pipe(
-      Effect.onInterrupt(() => Effect.sync(() => seams.limit((config.store.lease ?? TIMING).time)))
-    )
+    return yield* Effect.raceFirst(serving, watch)
   })).pipe(Effect.provide(STDERR))
 
 // The reason of a failed start, as one line or more: the error's message,
@@ -360,7 +398,11 @@ export const run = (argv: ReadonlyArray<string>, seams: Seams = SEAMS): void => 
       // The loss of the lease was told at once (`hosting`).
       Effect.tapCause((cause) => (Cause.hasInterruptsOnly(cause) || Cause.squash(cause) instanceof LeaseLost ? Effect.void : Console.error("everchat host: " + reason(cause))))
     )
-  BunRuntime.runMain(program.pipe(Effect.provide(BunServices.layer)), { disableErrorReporting: true })
+  BunRuntime.runMain(program.pipe(Effect.provide(BunServices.layer)), {
+    disableErrorReporting: true,
+    // Code 1 once the bound was reached, whatever ended the program then.
+    teardown: (exit, onExit) => Runtime.defaultTeardown(exit, (code) => onExit(bounded ? 1 : code))
+  })
 }
 
 if (import.meta.main) run(process.argv)

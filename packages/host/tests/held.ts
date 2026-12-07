@@ -19,8 +19,8 @@ run(process.argv, {
         Effect.as(SEAMS.server(listen))
       )
     ),
-  limit: (ms) => {
+  limit: (ms, last) => {
     console.error("held: the limit started")
-    SEAMS.limit(ms)
+    SEAMS.limit(ms, last)
   }
 })

@@ -47,10 +47,10 @@ the rules for every file.
   interface of the user and the password, with `Credentials.fixed`, and its
   error `CredentialsFailed`.
 - `./lease` (`packages/mariadb/src/lease.ts`): the lease of the deployment
-  ("The lease"): the tag `Lease` (`owner`, `epoch`, `fence(sql)`, `lost`),
-  `statements(sql, time)`, the take, the renew and the release on one
-  client (`Statements`), `takeLease(statements, timing, waiting)`, the
-  holding in the caller's scope, and `holding(owner, epoch)`, a holding
+  ("The lease"): the tag `Lease` (`owner`, `epoch`, `fence(sql)`, `lost`,
+  `abandon`), `statements(sql, time)`, the take, the renew and the release
+  on one client (`Statements`), `takeLease(statements, timing, waiting,
+  stop)`, the holding in the caller's scope, and `holding(owner, epoch)`, a holding
   with no renew (the tests'); its errors `LeaseLost` (`epoch`, `how`) and
   `LeaseMissing`; `ROW`, `NOW` (the database's time in ms, when a
   statement reads it), the times (`Timing`, `TIMING`), and `idleOf(time)`,
@@ -58,9 +58,10 @@ the rules for every file.
 - `./session` (`packages/mariadb/src/session.ts`): `session(options)`, the
   store's client ("The store's client"): the layer of `effect`'s
   `SqlClient` alone, over `client(options)` with the same `Options`, through
-  which every statement of the store goes; `sessionOver(idle)`, the same
-  over the driver's client in the context; each with `idle`, an optional
-  bound in seconds on an idle transaction. It sets each connection's
+  which every statement of the store goes, and the tag `Taken` (`threads`,
+  the server's ids of its connections taken now); `sessionOver(idle)`, the
+  same over the driver's client in the context; each with `idle`, an
+  optional bound in seconds on an idle transaction. It sets each connection's
   session, sends bytes as bytes and gives the errors the store's classes.
   Its constants: `SQL_MODE`, `SESSION` (the text that sets a session),
   `sessionText(idle)` (the same with the bound) and `CONSTRAINTS` (the
@@ -616,8 +617,15 @@ each rule):
   `renew` when that is shorter, until the time of the last renew that
   passed and `time` after it (the `deadline`, on this machine's clock,
   before the database's `until`): a hiccup of the database shorter than
-  the lease's time does not stop the work. A renew that does not answer
-  is waited for until the deadline. At the deadline the lease is lost
+  the lease's time does not stop the work. The retry's pause is also at
+  most half of the time left (50 ms at least), so a renew that failed
+  gets more tries before the deadline whenever there is time for one. A
+  renew that does not answer is waited for until the deadline. The first
+  deadline is the take's sending and `time` after it; a take that waited
+  (for a write in flight) may come back after it, with a whole `time` from
+  the database: the first renew then comes at once (at the latest halfway
+  to the deadline), and one try is made past the deadline before the
+  loss, waited for `renew` at most: the database decides. At the deadline the lease is lost
   (`late`), and the renew in flight is stopped (the driver's `KILL
   QUERY`); at any loss or release the renews end, so none runs after it.
 - **release**, at the scope's end (after the host unloaded its chats):
@@ -629,6 +637,17 @@ each rule):
   owner's, and one that this process lost by its own deadline ends at
   once. The next process takes it at its next try. The fence of this one
   refuses each write from then on (`released`, which is no loss).
+- **abandon** (`Lease.abandon`), for a process that must end before its
+  drain did (the host's bound): the fence refuses at once (`released`);
+  then `stop`, which `chatsLayer` gives: each connection of the store's
+  pool that is taken now (`Taken`) is ended on the server by `kill
+  connection <id>`, from the lease's own connection (the store's user may
+  end its own); so a statement that waits there for
+  a lock goes, and its transaction's locks with it, the fence's shared
+  lock among them; then the release. A statement that waits on the server
+  keeps its locks after its process ended, until it gets its lock or the
+  server's `innodb_lock_wait_timeout` ends it: `abandon` is what ends it
+  first.
 - **fence**, the first statement of each write's transaction
   (`beforeWrite`, "The store on MariaDB"): `select owner, epoch, until >
   NOW as live from everchat_lease where id = 1 lock in share mode`. Not
@@ -675,7 +694,8 @@ lease's time (15 s for 30 s), so a take waits at most that long after the
 holder's last statement ("The store's client"). A statement that waits for
 a lock on the server keeps its transaction's locks after its process
 ended (the server sees the end only when it answers), until it gets the
-lock or the server's `innodb_lock_wait_timeout` ends it.
+lock or the server's `innodb_lock_wait_timeout` ends it; a process that
+ends at its bound runs `abandon` first, and one killed (SIGKILL) cannot.
 
 The local build (SQLite) has no lease: its file has no table
 `everchat_lease` (the description's `hosted`), its dialect has no
@@ -686,8 +706,10 @@ file: SQLite's own lock and the probe of the pid of a launch
 The cases: `src/lease.test.ts`. With no server, by a fake of the
 statements and the test's clock: the take waits and tells its line once;
 a take that loses its connection is tried again; a take interrupted in
-its commit still releases; a hiccup is kept, also with a `wait` longer
-than the lease's time; the deadline loses it (`late`) and the fence then
+its commit still releases; a take that came back after its first
+deadline renews at once and keeps the lease; a hiccup is kept, also with
+a `wait` longer than the lease's time, and with the time 1 s, renew and
+wait 0.5 s; `abandon` (the fence, `stop`, the release); the deadline loses it (`late`) and the fence then
 sends no statement; a renew that hangs, stopped at the loss; a renew of
 no row (`renew`); the release at the scope's end. On a server: the
 statements and their epochs; a take that waits for a write longer than
@@ -783,7 +805,10 @@ server, as the store's user, with a fake vendor on this machine, over HTTP
 - a take waits for a write in flight; the writes of two chats run at the
   same time under one lease;
 - the hand-over at SIGTERM: the second serves within 2 s of the signal;
-  a drain that waits on the store ends at its bound (the lease's time);
+  a drain that waits on the store ends at its bound (the lease's time):
+  the first ends its statement on the server and releases the lease, and
+  the second takes it while the chat's row is still held; a SIGTERM in
+  the bind starts the bound at once;
 - a host stopped inside a write: the server ends its idle transaction,
   and the second takes the lease while the first is still stopped;
 - the lease lost (root gives it to another owner, and in the bind): the

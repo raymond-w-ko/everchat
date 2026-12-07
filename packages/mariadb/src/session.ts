@@ -78,7 +78,7 @@
 // driver's client's (`./client`).
 
 import { MysqlClient } from "@effect/sql-mysql2"
-import { Effect, Layer, Stream } from "effect"
+import { Context, Effect, Layer, Stream } from "effect"
 import * as Reactivity from "effect/reactivity/Reactivity"
 import { SqlClient, type SqlConnection, SqlError } from "effect/sql"
 import { client, type Options } from "./client.ts"
@@ -270,16 +270,34 @@ const keyOf = (conn: SqlConnection.Connection): object | undefined => {
   return typeof under === "object" && under !== null ? under : undefined
 }
 
+// The server's id of mysql2's connection (its `threadId`), if any.
+const threadOf = (key: object | undefined): number | undefined => {
+  const id: unknown = key !== undefined && "threadId" in key ? key.threadId : undefined
+  return typeof id === "number" && Number.isInteger(id) && id > 0 ? id : undefined
+}
+
+// The server's ids of the layer's connections that are taken now (a
+// statement outside a transaction, or a transaction, in flight): what a
+// process that must end at once ends on the server (`KILL CONNECTION`), so
+// that no statement of it waits on there with its locks after its end.
+export class Taken extends Context.Service<Taken, {
+  readonly threads: () => ReadonlyArray<number>
+}>()("@everchat/mariadb/session/Taken") {}
+
 // The acquirer of the layer's `SqlClient`: a connection of the driver's
-// pool, wrapped (a new state for each taking), whose session is set. The
-// taking's end (the acquirer's scope, closed before the driver's release)
-// sends a plain `ROLLBACK` when a statement of it was interrupted; its
-// failure is left, and the pool drops the broken connection.
-const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>, text: string): SqlConnection.Acquirer =>
+// pool, wrapped (a new state for each taking), whose session is set, and
+// whose server's id is in `taken` until the taking's end. The taking's end
+// (the acquirer's scope, closed before the driver's release) sends a plain
+// `ROLLBACK` when a statement of it was interrupted; its failure is left,
+// and the pool drops the broken connection.
+const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>, text: string, taken: Set<number>): SqlConnection.Acquirer =>
   Effect.flatMap(driver.reserve, (conn) => {
     const wrapped = wrap(conn)
     const key = keyOf(conn)
-    return Effect.addFinalizer(() => (wrapped.state.interrupted ? Effect.ignore(conn.executeUnprepared("ROLLBACK", [], undefined)) : Effect.void)).pipe(
+    const thread = threadOf(key)
+    if (thread !== undefined) taken.add(thread)
+    return Effect.addFinalizer(() => Effect.sync(() => thread !== undefined && taken.delete(thread))).pipe(
+      Effect.andThen(Effect.addFinalizer(() => (wrapped.state.interrupted ? Effect.ignore(conn.executeUnprepared("ROLLBACK", [], undefined)) : Effect.void))),
       Effect.andThen(() => {
         if (key !== undefined && set.has(key)) return Effect.succeed(wrapped)
         return wrapped.executeUnprepared(text, [], undefined).pipe(
@@ -292,25 +310,28 @@ const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>, text: strin
     )
   })
 
-// The store's client over the driver's client in the context: `SqlClient`
-// alone, over that one pool; with `idle`, the bound in seconds on an idle
-// transaction (`sessionText`), none without.
-export const sessionOver = (idle?: number): Layer.Layer<SqlClient.SqlClient, never, MysqlClient.MysqlClient> => Layer.effect(
-  SqlClient.SqlClient,
+// The store's client over the driver's client in the context: `SqlClient`,
+// over that one pool, and `Taken`, its connections taken now; with `idle`,
+// the bound in seconds on an idle transaction (`sessionText`), none
+// without.
+export const sessionOver = (idle?: number): Layer.Layer<SqlClient.SqlClient | Taken, never, MysqlClient.MysqlClient> => Layer.effectContext(
   Effect.gen(function*() {
     const driver = yield* MysqlClient.MysqlClient
-    return yield* SqlClient.make({
+    const taken = new Set<number>()
+    const sql = yield* SqlClient.make({
       driver: "mysql2",
-      acquirer: acquirer(driver, new WeakSet(), sessionText(idle)),
+      acquirer: acquirer(driver, new WeakSet(), sessionText(idle), taken),
       compiler: MysqlClient.makeCompiler(),
       releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
       isTransaction,
       spanAttributes: [["db.system.name", "mysql"]]
     })
+    return Context.make(SqlClient.SqlClient, sql).pipe(Context.add(Taken, Taken.of({ threads: () => [...taken] })))
   })
 ).pipe(Layer.provide(Reactivity.layer))
 
-// The store's client over the server of `options`: `SqlClient` alone, with
-// `idle` as `sessionOver`'s. Its build fails as `client(options)`'s does.
-export const session = (options: Options, idle?: number): Layer.Layer<SqlClient.SqlClient, SqlError.SqlError> =>
+// The store's client over the server of `options`: `SqlClient` and
+// `Taken`, with `idle` as `sessionOver`'s. Its build fails as
+// `client(options)`'s does.
+export const session = (options: Options, idle?: number): Layer.Layer<SqlClient.SqlClient | Taken, SqlError.SqlError> =>
   sessionOver(idle).pipe(Layer.provide(client(options)))

@@ -49,9 +49,10 @@
 //   and serves:
 //   the key again gives `repeat`, and a new message its turn.
 // - A drain at SIGTERM that waits on the store: root holds the row of the
-//   chat; A's unload (its launch's end) waits for it; A exits with code 1
-//   at the bound (the lease's time from the signal); root lets the row
-//   go, and B then takes the lease; A's launch stays open.
+//   chat; A's unload (its launch's end) waits for it; at the bound (the
+//   lease's time from the signal) A ends its connection on the server,
+//   releases the lease and exits with code 1; B takes the lease while root
+//   still holds the row; A's launch stays open.
 // - A holder stopped inside a write: A's message passes the fence and
 //   waits for the chat's row; A is stopped (SIGSTOP) and root lets the row
 //   go; the server ends A's idle transaction after the session's bound,
@@ -68,6 +69,9 @@
 //   held; the loss line and the start of the bound on the end come before
 //   the bind is let go, and then the host exits with code 1 and prints no
 //   address.
+// - SIGTERM in the bind: the start of the bound comes at the signal, while
+//   the bind is still held; the bind let go, the host ends with code 130,
+//   and its lease is released.
 // - A port that is taken: the host exits with code 1 and one line that
 //   names the field `listen.host` and the platform's code, and no host;
 //   its lease is released.
@@ -113,7 +117,7 @@ const SECRET_HEX = Array.from(SECRET, (byte) => byte.toString(16).padStart(2, "0
 // The lease of the cases' own store, which makes the chats before a host
 // starts, as an administrator would: its fence runs no statement, and it
 // does not take the lease.
-const UNFENCED = Layer.succeed(Lease, Lease.of({ owner: "cases", epoch: 0, fence: () => Effect.void, lost: Effect.never }))
+const UNFENCED = Layer.succeed(Lease, Lease.of({ owner: "cases", epoch: 0, fence: () => Effect.void, lost: Effect.never, abandon: Effect.void }))
 
 // The hosts' lease: 3 s, renewed every 0.5 s, a take tried every 0.1 s.
 const LEASE = { time: 3_000, renew: 500, wait: 100 }
@@ -694,7 +698,7 @@ for (const server of PATHS) {
       expect(await leaseOf(at)).toBe("2 ended")
     }, SLOW)
 
-    test("a drain at SIGTERM that waits on the store is bounded by the lease's time: A's unload waits for its chat's row, which root holds; A exits with code 1 at the bound, and B then takes the lease", async () => {
+    test("a drain at SIGTERM that waits on the store is bounded by the lease's time: A's unload waits for its chat's row, which root holds; at the bound A ends its statement on the server, releases the lease and exits with code 1, and B takes the lease while root still holds the row", async () => {
       const at = await place()
       const tenant = crypto.randomUUID()
       const [chat] = await chatsOf(at, tenant, 1)
@@ -707,19 +711,20 @@ for (const server of PATHS) {
       expect(await within(b.told(WAITING), 15_000)).toBe(WAITING)
       const row = await holdRow(at, chat!)
       // The drain's end of the launch waits for the chat's row; the bound
-      // (the lease's 3 s) ends A, long before the server's lock's wait
-      // (50 s).
+      // (the lease's 3 s from the signal, then at most `LAST_MAX`, 2 s)
+      // ends A, long before the server's lock's wait (50 s).
       a.proc.kill("SIGTERM")
+      const exiting = within(a.exited, 6_000)
       await until("A's drain's wait for the chat's row", () => running(USER, CHAT_LOCK))
-      expect(await within(a.exited, 10_000)).toBe(1)
-      // A's statement still waits on the server, with the fence's shared
-      // lock, until root lets the row go (the server sees A's end only
-      // when it answers); then it rolls back with A's connection, and B
-      // takes the lease once its `until` has passed.
+      expect(await exiting).toBe(1)
+      // A ended its statement on the server (its connection, with the
+      // fence's shared lock) and released the lease: B takes it while root
+      // still holds the row, within 2 s of A's end (the lease's `until`,
+      // which A renewed in its drain, is later: the take is the release's).
+      const served = await within(b.ready, 2_000)
+      if (served === "late") throw new Error("B did not take the lease while root held the chat's row")
+      expect({ lease: await leaseOf(at), waits: await running(USER, CHAT_LOCK) }).toEqual({ lease: "2 live", waits: false })
       await row.commit()
-      const served = await within(b.ready, 15_000)
-      if (served === "late") throw new Error("B did not take the lease")
-      expect(await leaseOf(at)).toBe("2 live")
       expect(await launchesOf(at)).toEqual(["1 open"])
       expect(await stop(served, "SIGTERM")).toBe(130)
     }, SLOW)
@@ -833,6 +838,20 @@ for (const server of PATHS) {
       expect(await held.out.all).toBe("")
       expect(await held.err.all).toBe(told)
       expect(await launchesOf(at)).toEqual([""])
+    }, SLOW)
+
+    test("SIGTERM in the bind: the bound starts at the signal, while the bind is held; the bind let go, the host ends (130) and its lease is released", async () => {
+      const at = await place()
+      const held = launch(at, at.config, HELD_ENTRY)
+      expect(await within(held.err.seen("held: the bind is held\n"), 15_000)).toBe("held: the bind is held\n")
+      held.proc.kill("SIGTERM")
+      const told = "held: the bind is held\nheld: the limit started\n"
+      expect(await within(held.err.seen("held: the limit started\n"), 5_000)).toBe(told)
+      held.proc.stdin.end()
+      expect(await within(held.proc.exited, 15_000)).toBe(130)
+      expect(await held.out.all).toBe("")
+      expect(await held.err.all).toBe(told)
+      expect(await leaseOf(at)).toBe("1 ended")
     }, SLOW)
 
     test("a port that is taken: the host exits with code 1 and one line that names listen.host and the platform's code, and not the host; its lease is released", async () => {

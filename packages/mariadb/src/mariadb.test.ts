@@ -61,7 +61,7 @@ import { errnoOf, session } from "./session.ts"
 
 // The dialect, for its members that write no transaction of their own
 // (`pickOf`, `putView`): a lease whose fence runs no statement.
-const MARIADB = mariadbDialect(Lease.of({ owner: "harness", epoch: 1, fence: () => Effect.void, lost: Effect.never }))
+const MARIADB = mariadbDialect(Lease.of({ owner: "harness", epoch: 1, fence: () => Effect.void, lost: Effect.never, abandon: Effect.void }))
 
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)

@@ -89,7 +89,7 @@ import { check, type WrongSchema } from "./check.ts"
 import { client, type Options, POOL } from "./client.ts"
 import { type Config, Credentials, type CredentialsFailed } from "./config.ts"
 import { idleOf, Lease, type LeaseMissing, statements, takeLease, type Timing, TIMING } from "./lease.ts"
-import { errnoOf, matched, session, sessionOver } from "./session.ts"
+import { errnoOf, matched, session, sessionOver, Taken } from "./session.ts"
 
 // The text after the select of the chat's row that locks it.
 const FOR_UPDATE = " for update"
@@ -193,9 +193,16 @@ export const chatsLayer = (
   Layer.effectContext(
     Effect.gen(function*() {
       const sql = yield* SqlClient.SqlClient
+      const taken = yield* Taken
       yield* check(texts)
-      const own = yield* Layer.build(session({ ...options, pool: 1 }, idleOf(timingOf(holding).time)))
-      const lease = yield* takeLease(statements(Context.get(own, SqlClient.SqlClient), timingOf(holding).time), timingOf(holding), holding.waiting)
+      const own = Context.get(yield* Layer.build(session({ ...options, pool: 1 }, idleOf(timingOf(holding).time))), SqlClient.SqlClient)
+      // The store's statements in flight, ended on the server from the
+      // lease's own connection: each connection of the store's pool that
+      // is taken now, by its id (the store's user may end its own).
+      // The ids are read when it runs (`suspend`), not at the build.
+      const stop = Effect.suspend(() =>
+        Effect.forEach(taken.threads(), (thread) => Effect.ignore(own.unsafe(`kill connection ${thread}`)), { discard: true }))
+      const lease = yield* takeLease(statements(own, timingOf(holding).time), timingOf(holding), holding.waiting, stop)
       return Context.make(Chats, chatsOf(sql, mariadbDialect(lease))).pipe(Context.add(Lease, lease))
     })
   ).pipe(Layer.provide(sessionOver(idleOf(timingOf(holding).time))), Layer.provide(client({ ...options, pool: options.pool ?? POOL })))

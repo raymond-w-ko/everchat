@@ -64,7 +64,7 @@ const reset = () =>
 // One answer of a fake statement: "error" is 2013 (the connection lost in
 // a statement), "reset" a reset with no number, "denied" 1142 (no right),
 // "commit" a take whose answer never comes (its commit in flight).
-type Answer = "ok" | "none" | "zero" | "error" | "reset" | "denied" | "busy" | "hang" | "missing" | "commit"
+type Answer = "ok" | "none" | "zero" | "error" | "reset" | "denied" | "busy" | "hang" | "missing" | "commit" | "slow"
 
 // Statements whose answers are `takes` and `renews`, in order (the last
 // one again when they run out), and the list of what was run, each with
@@ -85,7 +85,9 @@ const fake = (takes: ReadonlyArray<Answer>, renews: ReadonlyArray<Answer>) => {
         if (answer === "reset") return yield* Effect.fail(reset())
         if (answer === "denied") return yield* Effect.fail(failure(1142))
         if (answer === "commit") return yield* Effect.never
-        return answer === "ok" && owner.length === 36 ? Option.some(4) : Option.none<number>()
+        // A take that waits 1.1 s (for a write in flight), then takes.
+        if (answer === "slow") yield* Effect.sleep(1_100)
+        return (answer === "ok" || answer === "slow") && owner.length === 36 ? Option.some(4) : Option.none<number>()
       }),
     renew: (_owner, epoch) =>
       Effect.gen(function*() {
@@ -193,9 +195,45 @@ test("renews that fail until the lease's end: tried every wait, then lost (late)
   expect(got).toEqual({ before: "held", after: "lost late", fenced: "late" })
   expect(calls).toEqual([
     "0 take ok",
-    ...[1000, 1200, 1400, 1600, 1800, 2000, 2200, 2400, 2600, 2800].map((at) => `${at} renew 4 error`),
+    ...[1000, 1200, 1400, 1600, 1800, 2000, 2200, 2400, 2600, 2800, 2900, 2950].map((at) => `${at} renew 4 error`),
     "3000 release"
   ])
+})
+
+test("a take whose answer came after its first deadline (it waited 1.1 s, the lease's time 1 s): a renew is tried at once, the database's yes keeps the lease, and the renews go on", async () => {
+  const { calls, statements } = fake(["slow"], ["ok"])
+  const got = await clocked(Effect.gen(function*() {
+    const fiber = yield* Effect.forkChild(takeLease(statements, { time: 1_000, renew: 500, wait: 100 }))
+    yield* TestClock.adjust(1_100)
+    const lease = yield* Fiber.join(fiber)
+    yield* TestClock.adjust(600)
+    return yield* lostYet(lease)
+  }))
+  expect(got).toBe("held")
+  expect(calls).toEqual(["0 take slow", "1100 renew 4 ok", "1600 renew 4 ok", "1700 release"])
+})
+
+test("a renew that fails with the time 1 s, renew 0.5 s, wait 0.5 s: tried again at half of the time left, and the second try keeps the lease", async () => {
+  const { calls, statements } = fake(["ok"], ["error", "ok"])
+  const got = await clocked(Effect.gen(function*() {
+    const lease = yield* takeLease(statements, { time: 1_000, renew: 500, wait: 500 })
+    yield* TestClock.adjust(1_000)
+    return yield* lostYet(lease)
+  }))
+  expect(got).toBe("held")
+  expect(calls).toEqual(["0 take ok", "500 renew 4 error", "750 renew 4 ok", "1000 release"])
+})
+
+test("abandon: the fence refuses at once (released), the store's statements are stopped, then the lease is released; no loss is told", async () => {
+  const { calls, statements } = fake(["ok"], ["ok"])
+  const got = await clocked(Effect.gen(function*() {
+    const lease = yield* takeLease(statements, TIMING, Effect.void, Effect.sync(() => void calls.push("stop")))
+    yield* lease.abandon
+    const fenced = yield* Effect.flip(lease.fence(NO_SQL))
+    return { fenced: fenced._tag === "LeaseLost" ? fenced.how : fenced._tag, state: yield* lostYet(lease) }
+  }))
+  expect(got).toEqual({ fenced: "released", state: "held" })
+  expect(calls).toEqual(["0 take ok", "stop", "0 release", "0 release"])
 })
 
 test("a renew that does not answer: lost (late) at the deadline, not later, and that renew stopped at the loss", async () => {
