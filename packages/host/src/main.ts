@@ -71,7 +71,10 @@
 //   that waits for it takes it at its next try, within the lease's `wait`),
 //   then the store's pool. This is the hand-over of a rolling deploy: the
 //   new process waits for the lease, and the old one gives it back at its
-//   end.
+//   end. The lease is renewed while the drain runs. The drain may wait on
+//   the store (a chat's row that another holds), and so it has a bound:
+//   the lease's time from the signal; past it the process exits with code
+//   1, with no release, and the lease ends at its `until`.
 // - The loss of the lease (`Lease.lost`: a renew found it taken or ended,
 //   no renew passed before its end, or a write's fence found it not this
 //   process's): this process may no longer write. It prints the line
@@ -98,7 +101,7 @@ import * as net from "node:net"
 import * as os from "node:os"
 import { Chats, type Pick } from "@everchat/core/store"
 import { type Config as StoreConfig, Credentials, CredentialsFailed, decodeConfig, fieldPath } from "@everchat/mariadb/config"
-import { Lease, LeaseLost } from "@everchat/mariadb/lease"
+import { Lease, LeaseLost, TIMING } from "@everchat/mariadb/lease"
 import { chatsFromConfig } from "@everchat/mariadb/store"
 import { TABLES } from "@everchat/mariadb/tables"
 import { openaiLayer } from "@everchat/openai"
@@ -268,15 +271,15 @@ const STDERR = Logger.layer([Logger.withConsoleError(Logger.formatLogFmt)])
 // bound on the end. `SEAMS` are the process's.
 export interface Seams {
   readonly server: (listen: Hosted["listen"]) => Layer.Layer<HttpServer.HttpServer, unknown>
-  readonly limit: () => void
+  readonly limit: (ms: number) => void
 }
 
 export const SEAMS: Seams = {
   server: (listen) => BunHttpServer.layer({ hostname: listen.host, port: listen.port, ...serverOptions(LIMITS) }),
-  // The process exits with code 1 after `END_MAX`, whatever is left of its
-  // end; the timer does not hold the process up.
-  limit: () => {
-    setTimeout(() => process.exit(1), END_MAX).unref()
+  // The process exits with code 1 after `ms`, whatever is left of its end;
+  // the timer does not hold the process up.
+  limit: (ms) => {
+    setTimeout(() => process.exit(1), ms).unref()
   }
 }
 
@@ -324,10 +327,18 @@ export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never
     const watch = Effect.gen(function*() {
       const lost = yield* Effect.flip(Context.get(store, Lease).lost)
       yield* lines.withPermit(Ref.set(gone, true).pipe(Effect.andThen(Console.error("everchat host: " + lost.message))))
-      yield* Effect.sync(seams.limit)
+      yield* Effect.sync(() => seams.limit(END_MAX))
       return yield* lost
     })
-    return yield* Effect.raceFirst(serving, watch)
+    // At SIGINT or SIGTERM the bound starts at once, before the scope's
+    // end: the drain (`serve`'s end, each chat unloaded) may wait on the
+    // store (a chat's row that another holds), while the lease, renewed
+    // until the release, keeps the next process waiting. So the drain has
+    // the lease's time at most; then the process exits with code 1, with
+    // no release, and the lease ends at its `until`.
+    return yield* Effect.raceFirst(serving, watch).pipe(
+      Effect.onInterrupt(() => Effect.sync(() => seams.limit((config.store.lease ?? TIMING).time)))
+    )
   })).pipe(Effect.provide(STDERR))
 
 // The reason of a failed start, as one line or more: the error's message,

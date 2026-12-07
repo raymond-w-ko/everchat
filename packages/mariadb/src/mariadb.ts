@@ -88,7 +88,7 @@ import { chatsOf, type Dialect, only } from "@everchat/sqlite/sql"
 import { check, type WrongSchema } from "./check.ts"
 import { client, type Options, POOL } from "./client.ts"
 import { type Config, Credentials, type CredentialsFailed } from "./config.ts"
-import { Lease, type LeaseMissing, statements, takeLease, type Timing, TIMING } from "./lease.ts"
+import { idleOf, Lease, type LeaseMissing, statements, takeLease, type Timing, TIMING } from "./lease.ts"
 import { errnoOf, matched, session, sessionOver } from "./session.ts"
 
 // The text after the select of the chat's row that locks it.
@@ -194,12 +194,14 @@ export const chatsLayer = (
     Effect.gen(function*() {
       const sql = yield* SqlClient.SqlClient
       yield* check(texts)
-      const timing = holding.timing ?? TIMING
-      const own = yield* Layer.build(session({ ...options, pool: 1 }))
-      const lease = yield* takeLease(statements(Context.get(own, SqlClient.SqlClient), timing.time), timing, holding.waiting)
+      const own = yield* Layer.build(session({ ...options, pool: 1 }, idleOf(timingOf(holding).time)))
+      const lease = yield* takeLease(statements(Context.get(own, SqlClient.SqlClient), timingOf(holding).time), timingOf(holding), holding.waiting)
       return Context.make(Chats, chatsOf(sql, mariadbDialect(lease))).pipe(Context.add(Lease, lease))
     })
-  ).pipe(Layer.provide(sessionOver), Layer.provide(client({ ...options, pool: options.pool ?? POOL })))
+  ).pipe(Layer.provide(sessionOver(idleOf(timingOf(holding).time))), Layer.provide(client({ ...options, pool: options.pool ?? POOL })))
+
+// The lease's times of a holding: its own, or `TIMING`.
+const timingOf = (holding: Holding): Timing => holding.timing ?? TIMING
 
 // The certificate authorities' file of a config could not be read. It
 // names the field and the platform's reason, never the path or the text.

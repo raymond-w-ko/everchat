@@ -28,7 +28,12 @@ every file, and says why the package is there ("Be modular").
   with code 1); a take that waits for a write in flight (root holds the
   chat's row inside the write, after the fence); the writes of two chats
   at the same time; the hand-over at SIGTERM (the second serves within
-  2 s, both launches end as `exit`, the lease released); the lease lost
+  2 s of the signal, both launches end as `exit`, the lease released); a
+  drain at SIGTERM that waits on the store (root holds the chat's row: the
+  first exits with code 1 at the bound, the lease's time); a host stopped
+  inside a write (SIGSTOP after its fence: the server ends its idle
+  transaction, the second takes the lease while the first is stopped, and
+  the first's message is not in the log); the lease lost
   (root gives it to another owner: the first says so and exits with code
   1, a send after that line is refused and writes nothing, a second
   takes it); the lease lost in the bind (`tests/held.ts`); a port that is
@@ -78,9 +83,12 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   holds the lease: this one waits for it, and serves nothing before` once,
   and does not listen before it holds the lease.
 - Its end: SIGINT or SIGTERM (code 130): the scope closes, `serve`'s end
-  unloads each chat, then the lease is released (`until` the database's
-  now), so a process that waits takes it at its next try. That is the
-  hand-over of a rolling deploy. Or the loss of the lease (`Lease.lost`: a
+  unloads each chat while the lease is still renewed, then the lease is
+  released (`until` the database's now), so a process that waits takes it
+  at its next try. That is the hand-over of a rolling deploy. The drain
+  may wait on the store (a chat's row that another holds), so it has a
+  bound, the lease's time from the signal: past it the process exits with
+  code 1, with no release, and the lease ends at its `until`. Or the loss of the lease (`Lease.lost`: a
   renew found it taken or ended, no renew passed before its end, or a
   write's fence found it not this process's). At the loss it prints
   `everchat host: the lease of epoch <n> is lost (...): this process may

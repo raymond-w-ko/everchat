@@ -73,3 +73,27 @@ gives the fact, what to do, and the file or command that shows it.
    settled), and the processlist was then kept.
    To see it: `packages/mariadb/src/lease.test.ts`, the case "the takeover
    waits", and `packages/host/tests/hosted.test.ts`, `running`.
+10. MariaDB fixes `now()` (and `current_timestamp`) at the start of a
+   statement: an update that waits for a lock compares and sets with the
+   time before its wait. `sysdate()` is read when it is evaluated, which
+   for an update that waited is after the wait (a probe on 10.11 and 11.8:
+   a take with a time of 300 ms that waited 1.3 s on a shared lock set an
+   `until` 298 ms after the read that followed it). The lease's `NOW` is
+   `sysdate(3)` (`packages/mariadb/src/lease.ts`). The server's option
+   `--sysdate-is-now` makes `sysdate()` the same as `now()`; it is no
+   system variable (`select @@sysdate_is_now` fails with 1193), so the
+   program cannot read it: a deployment must not set it. `sysdate()` is
+   unsafe for a binary log by statements, which the start's check refuses
+   already (item 7). To see it: `packages/mariadb/src/lease.test.ts`, the
+   cases "a take that waits ... longer than its time" and "a renew that
+   waits ... past the lease's until".
+11. `idle_write_transaction_timeout` does not end a transaction that has
+   only locking reads (`lock in share mode`, `for update`): to the server
+   it is no write. `idle_transaction_timeout` ends it (10.11 and 11.8).
+   The server ends the connection, and the client's next statement fails
+   with the connection lost. And a statement that waits for a lock keeps
+   its transaction's locks after its client process ended: the server
+   sees the end only when it answers. To see it:
+   `packages/mariadb/src/lease.test.ts`, the case "a holder stopped inside
+   a write", and `packages/host/tests/hosted.test.ts`, the case "a drain
+   at SIGTERM".

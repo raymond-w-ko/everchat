@@ -42,9 +42,9 @@ import { type LaunchInput, type Pick } from "@everchat/core/store"
 import { chatsOf } from "@everchat/sqlite/sql"
 import { make } from "../tests/schema.ts"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
-import { holding, type Lease, LeaseLost, LeaseMissing, NOW, type Statements, statements, takeLease, type Timing } from "./lease.ts"
+import { holding, idleOf, type Lease, LeaseLost, LeaseMissing, NOW, type Statements, statements, takeLease, type Timing } from "./lease.ts"
 import { mariadbDialect } from "./mariadb.ts"
-import { session } from "./session.ts"
+import { session, SESSION, sessionText } from "./session.ts"
 
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
@@ -56,8 +56,15 @@ const TIMING: Timing = { time: 3_000, renew: 1_000, wait: 200 }
 const failure = (errno: number) =>
   new SqlError.SqlError({ reason: new SqlError.UnknownError({ cause: { errno }, message: `error ${errno}`, operation: "execute" }) })
 
-// One answer of a fake statement.
-type Answer = "ok" | "none" | "zero" | "error" | "busy" | "hang" | "missing"
+// A connection reset under a statement, as mysql2 gives it: a code of the
+// platform, `fatal`, and no number of the server.
+const reset = () =>
+  new SqlError.SqlError({ reason: new SqlError.UnknownError({ cause: { code: "ECONNRESET", fatal: true }, message: "reset", operation: "execute" }) })
+
+// One answer of a fake statement: "error" is 2013 (the connection lost in
+// a statement), "reset" a reset with no number, "denied" 1142 (no right),
+// "commit" a take whose answer never comes (its commit in flight).
+type Answer = "ok" | "none" | "zero" | "error" | "reset" | "denied" | "busy" | "hang" | "missing" | "commit"
 
 // Statements whose answers are `takes` and `renews`, in order (the last
 // one again when they run out), and the list of what was run, each with
@@ -75,17 +82,20 @@ const fake = (takes: ReadonlyArray<Answer>, renews: ReadonlyArray<Answer>) => {
         if (answer === "busy") return yield* Effect.fail(failure(1205))
         if (answer === "missing") return yield* new LeaseMissing()
         if (answer === "error") return yield* Effect.fail(failure(2013))
+        if (answer === "reset") return yield* Effect.fail(reset())
+        if (answer === "denied") return yield* Effect.fail(failure(1142))
+        if (answer === "commit") return yield* Effect.never
         return answer === "ok" && owner.length === 36 ? Option.some(4) : Option.none<number>()
       }),
     renew: (_owner, epoch) =>
       Effect.gen(function*() {
         const answer = renews[Math.min(r++, renews.length - 1)]!
         yield* at(`renew ${epoch} ${answer}`)
-        if (answer === "hang") return yield* Effect.never
+        if (answer === "hang") return yield* Effect.never.pipe(Effect.onInterrupt(() => at(`renew ${epoch} stopped`)))
         if (answer === "error") return yield* Effect.fail(failure(2013))
         return answer === "ok"
       }),
-    release: (_owner, epoch) => at(`release ${epoch}`)
+    release: (owner) => at(owner.length === 36 ? "release" : "release of another owner")
   }
   return { calls, statements }
 }
@@ -120,7 +130,40 @@ test("a take waits while another holds the lease: tried every wait, the line onc
   }))
   expect(got).toEqual({ epoch: 4, owner: 36, state: "held" })
   expect(told).toBe(1)
-  expect(calls).toEqual(["0 take none", "200 take none", "400 take busy", "600 take ok", "1600 renew 4 ok", "2600 renew 4 ok", "2600 release 4"])
+  expect(calls).toEqual(["0 take none", "200 take none", "400 take busy", "600 take ok", "1600 renew 4 ok", "2600 renew 4 ok", "2600 release"])
+})
+
+test("a take that loses its connection (2013, or a reset with no number) is tried again every wait, as a busy one is, and then takes", async () => {
+  const { calls, statements } = fake(["error", "reset", "ok"], ["ok"])
+  let told = 0
+  const got = await clocked(Effect.gen(function*() {
+    const fiber = yield* Effect.forkChild(takeLease(statements, TIMING, Effect.sync(() => void told++)))
+    yield* TestClock.adjust(400)
+    return (yield* Fiber.join(fiber)).epoch
+  }))
+  expect({ got, told }).toEqual({ got: 4, told: 1 })
+  expect(calls).toEqual(["0 take error", "200 take reset", "400 take ok", "400 release"])
+})
+
+test("an interruption while a take commits (its answer never comes) still releases this owner's row at the scope's end", async () => {
+  const { calls, statements } = fake(["commit"], ["ok"])
+  await clocked(Effect.gen(function*() {
+    const fiber = yield* Effect.forkChild(Effect.scoped(takeLease(statements, TIMING)))
+    yield* TestClock.adjust(100)
+    yield* Fiber.interrupt(fiber)
+  }))
+  expect(calls).toEqual(["0 take commit", "100 release"])
+})
+
+test("a renew that fails is tried again at the renew's interval when the wait is longer: one error, then one that passes, keep the lease", async () => {
+  const { calls, statements } = fake(["ok"], ["error", "ok"])
+  const got = await clocked(Effect.gen(function*() {
+    const lease = yield* takeLease(statements, { time: 3_000, renew: 1_000, wait: 60_000 })
+    yield* TestClock.adjust(3_000)
+    return yield* lostYet(lease)
+  }))
+  expect(got).toBe("held")
+  expect(calls).toEqual(["0 take ok", "1000 renew 4 error", "2000 renew 4 ok", "3000 renew 4 ok", "3000 release"])
 })
 
 test("a hiccup shorter than the lease's time: renews that fail are tried every wait, one passes, and the lease is kept from that renew on", async () => {
@@ -134,7 +177,7 @@ test("a hiccup shorter than the lease's time: renews that fail are tried every w
     return { after, later: yield* lostYet(lease) }
   }))
   expect(got).toEqual({ after: "held", later: "held" })
-  expect(calls).toEqual(["0 take ok", "1000 renew 4 error", "1200 renew 4 error", "1400 renew 4 error", "1600 renew 4 ok", "2600 renew 4 ok", "3000 release 4"])
+  expect(calls).toEqual(["0 take ok", "1000 renew 4 error", "1200 renew 4 error", "1400 renew 4 error", "1600 renew 4 ok", "2600 renew 4 ok", "3000 release"])
 })
 
 test("renews that fail until the lease's end: tried every wait, then lost (late) at the deadline, and the fence refuses with no statement", async () => {
@@ -150,11 +193,12 @@ test("renews that fail until the lease's end: tried every wait, then lost (late)
   expect(got).toEqual({ before: "held", after: "lost late", fenced: "late" })
   expect(calls).toEqual([
     "0 take ok",
-    ...[1000, 1200, 1400, 1600, 1800, 2000, 2200, 2400, 2600, 2800].map((at) => `${at} renew 4 error`)
+    ...[1000, 1200, 1400, 1600, 1800, 2000, 2200, 2400, 2600, 2800].map((at) => `${at} renew 4 error`),
+    "3000 release"
   ])
 })
 
-test("a renew that does not answer: lost (late) at the deadline, not later", async () => {
+test("a renew that does not answer: lost (late) at the deadline, not later, and that renew stopped at the loss", async () => {
   const { calls, statements } = fake(["ok"], ["hang"])
   const got = await clocked(Effect.gen(function*() {
     const lease = yield* takeLease(statements, TIMING)
@@ -164,10 +208,10 @@ test("a renew that does not answer: lost (late) at the deadline, not later", asy
     return { before, after: yield* lostYet(lease) }
   }))
   expect(got).toEqual({ before: "held", after: "lost late" })
-  expect(calls).toEqual(["0 take ok", "1000 renew 4 hang"])
+  expect(calls).toEqual(["0 take ok", "1000 renew 4 hang", "3000 renew 4 stopped", "3000 release"])
 })
 
-test("a renew that changes no row: lost (renew) at once, no other renew, and no release at the scope's end", async () => {
+test("a renew that changes no row: lost (renew) at once, no other renew; the scope's end releases this owner's row only", async () => {
   const { calls, statements } = fake(["ok"], ["zero"])
   const got = await clocked(Effect.gen(function*() {
     const lease = yield* takeLease(statements, TIMING)
@@ -179,7 +223,7 @@ test("a renew that changes no row: lost (renew) at once, no other renew, and no 
     return { before, after }
   }))
   expect(got).toEqual({ before: "held", after: "lost renew" })
-  expect(calls).toEqual(["0 take ok", "1000 renew 4 zero"])
+  expect(calls).toEqual(["0 take ok", "1000 renew 4 zero", "6000 release"])
 })
 
 test("the scope's end releases the lease once; then the fence refuses (released) with no statement, and no loss is told", async () => {
@@ -192,15 +236,21 @@ test("the scope's end releases the lease once; then the fence refuses (released)
     return { fenced: fenced._tag === "LeaseLost" ? fenced.how : fenced._tag, state: yield* lostYet(lease) }
   }).pipe(Effect.provide(TestClock.layer())))
   expect(got).toEqual({ fenced: "released", state: "held" })
-  expect(calls).toEqual(["0 take ok", "0 release 4"])
+  expect(calls).toEqual(["0 take ok", "0 release"])
 })
 
 test("a take with no row fails with LeaseMissing, and one with another error fails with it: neither waits", async () => {
   const missing = await clocked(Effect.flip(takeLease(fake(["missing"], ["ok"]).statements, TIMING)))
   expect(missing._tag).toBe("LeaseMissing")
   expect(missing.message).toBe("the lease's row is not there: run the seed (schema/mariadb-admin/seed.sql)")
-  const other = await clocked(Effect.flip(takeLease(fake(["error"], ["ok"]).statements, TIMING)))
+  const other = await clocked(Effect.flip(takeLease(fake(["denied"], ["ok"]).statements, TIMING)))
   expect(other._tag).toBe("SqlError")
+})
+
+test("the bound on an idle transaction: half of the lease's time in whole seconds, 1 at least, after the session's text", () => {
+  expect([idleOf(30_000), idleOf(3_000), idleOf(1_000), idleOf(600_000)]).toEqual([15, 2, 1, 300])
+  expect(sessionText(2)).toBe(SESSION + "; set session idle_transaction_timeout = 2")
+  expect(sessionText(undefined)).toBe(SESSION)
 })
 
 test("the loss's line names its epoch and how it was seen", () => {
@@ -327,7 +377,7 @@ for (const server of PATHS) {
         const a = yield* said.take("owner-a")
         const b = yield* said.take("owner-b")
         const renewed = yield* said.renew("owner-a", 1)
-        yield* said.release("owner-a", 1)
+        yield* said.release("owner-a")
         const later = yield* said.take("owner-b")
         const stale = yield* said.renew("owner-a", 1)
         // B's holding ends while no one takes it: its renew may not bring
@@ -398,6 +448,89 @@ for (const server of PATHS) {
       expect(got).toEqual({ before: [], order: ["A wrote", "B took"], taken: Option.some(2) })
       expect((await one().query(`use ${name}; select draft from everchat_chat`)).trim()).toBe("in flight")
       expect((await one().query(`use ${name}; select owner, epoch from everchat_lease`)).trim()).toBe("owner-b\t2")
+    }, SLOW)
+
+    // Root's transaction that holds the lease's row with a shared lock, as
+    // a write in flight does after its fence; `commit` ends it.
+    const fenceHeld = (root: SqlClient.SqlClient) =>
+      Effect.gen(function*() {
+        const hold = yield* root.reserve
+        yield* hold.executeUnprepared("start transaction", [], undefined)
+        yield* hold.executeUnprepared("select owner from everchat_lease where id = 1 lock in share mode", [], undefined)
+        return { commit: hold.executeUnprepared("commit", [], undefined) }
+      })
+
+    // Waits until the database's clock is `ms` past the time `from` (ms),
+    // by a poll of its clock, under a bound that only a fault reaches.
+    const dbPast = (root: SqlClient.SqlClient, from: number, ms: number) =>
+      Effect.gen(function*() {
+        for (let k = 0; k < 500; k++) {
+          const rows = yield* root<{ now: number }>`select ${root.literal(NOW)} as now`
+          if (Number(rows[0]!.now) > from + ms) return
+          yield* Effect.sleep(20)
+        }
+        return yield* Effect.die(new Error("the database's clock did not pass"))
+      })
+    const dbNow = (root: SqlClient.SqlClient) => Effect.map(root<{ now: number }>`select ${root.literal(NOW)} as now`, (rows) => Number(rows[0]!.now))
+
+    test("a take that waits for a write in flight longer than its time takes a lease that is live after the wait: its time is read when it runs, not at its start", async () => {
+      const name = await schema()
+      const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+        const root = yield* rootOf(name)
+        yield* root`update everchat_lease set owner = 'owner-a', epoch = 1, until = 0 where id = 1`
+        const write = yield* fenceHeld(root)
+        const taking = yield* Effect.forkChild(statements(yield* client(name, 1), 500).take("owner-b"))
+        yield* waitsFor(root, TAKE)
+        // The write holds the take for more than the take's time (500 ms).
+        yield* dbPast(root, yield* dbNow(root), 700)
+        yield* write.commit
+        const taken = yield* Fiber.join(taking)
+        const rows = yield* root<{ live: number }>`select until > ${root.literal(NOW)} as live from everchat_lease where id = 1`
+        return { taken, live: Number(rows[0]!.live) }
+      })))
+      expect(got).toEqual({ taken: Option.some(2), live: 1 })
+    }, SLOW)
+
+    test("a renew that waits for a write in flight past the lease's until changes no row: the until is compared when it runs, not at its start", async () => {
+      const name = await schema()
+      const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+        const root = yield* rootOf(name)
+        yield* root`update everchat_lease set owner = 'owner-a', epoch = 1, until = ${root.literal(NOW)} + 500 where id = 1`
+        const until = Number((yield* root<{ until: number }>`select until from everchat_lease where id = 1`)[0]!.until)
+        const write = yield* fenceHeld(root)
+        const renewing = yield* Effect.forkChild(statements(yield* client(name, 1), LONG.time).renew("owner-a", 1))
+        yield* waitsFor(root, "update everchat_lease set until")
+        yield* dbPast(root, until, 100)
+        yield* write.commit
+        const renewed = yield* Fiber.join(renewing)
+        const after = Number((yield* root<{ until: number }>`select until from everchat_lease where id = 1`)[0]!.until)
+        return { renewed, same: after === until }
+      })))
+      expect(got).toEqual({ renewed: false, same: true })
+    }, SLOW)
+
+    test("a holder stopped inside a write: the server ends its idle transaction after the session's bound (1 s), its shared lock goes, and a take passes", async () => {
+      const name = await schema()
+      const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+        const root = yield* rootOf(name)
+        yield* root`update everchat_lease set owner = 'owner-a', epoch = 1, until = 0 where id = 1`
+        const own = Context.get(yield* Layer.build(session({ socket: one().socket, user: USER, password: Redacted.make(PASSWORD), schema: name, pool: 1 }, 1)), SqlClient.SqlClient)
+        const locked = yield* Deferred.make<void>()
+        const go = yield* Deferred.make<void>()
+        // The holder's write: the fence's shared lock, then no statement.
+        const holder = yield* Effect.forkChild(own.withTransaction(Effect.gen(function*() {
+          yield* own`select owner from everchat_lease where id = 1 lock in share mode`
+          yield* Deferred.succeed(locked, undefined)
+          yield* Deferred.await(go)
+          return yield* own`select 1 as one`
+        })))
+        yield* Deferred.await(locked)
+        const taken = yield* Effect.timeoutOption(statements(yield* client(name, 1), LONG.time).take("owner-b"), 15_000)
+        yield* Deferred.succeed(go, undefined)
+        const ended = yield* Fiber.await(holder)
+        return { taken, holder: Exit.isFailure(ended) ? told(Cause.squash(ended.cause)) : "committed" }
+      })))
+      expect(got).toEqual({ taken: Option.some(Option.some(2)), holder: "SqlError" })
     }, SLOW)
 
     test("different chats write at the same time under one lease: A's write of one chat waits for its row, and A's write of another commits meanwhile", async () => {

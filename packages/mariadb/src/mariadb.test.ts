@@ -86,7 +86,7 @@ const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
 // The lock of a chat's row, as `beforeWrite` sends it, and the lease's
 // fence before it (./lease.ts).
 const LOCK = "select id from everchat_chat where id = ? and tenant = ? for update"
-const FENCE = "select owner, epoch, until > cast(unix_timestamp(now(3)) * 1000 as signed) as live from everchat_lease where id = ? lock in share mode"
+const FENCE = "select owner, epoch, until > cast(unix_timestamp(sysdate(3)) * 1000 as signed) as live from everchat_lease where id = ? lock in share mode"
 
 // A statement's text with its spaces made one.
 const flat = (text: string) => text.replace(/\s+/g, " ").trim()

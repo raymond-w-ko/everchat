@@ -590,7 +590,7 @@ const PINNED: ReadonlyArray<Pin> = [
     text: [
       "Effect.asVoid(sql`",
       "update everchat_lease set until = ${sql.literal(NOW)}",
-      "where id = ${ROW} and owner = ${owner} and epoch = ${epoch}`)"
+      "where id = ${ROW} and owner = ${owner}`)"
     ],
     write: "update",
     table: "everchat_lease",

@@ -45,8 +45,18 @@
 //   chat commits (`200`); root lets the row go, and the first commits.
 // - The hand-over at SIGTERM: B waits for the lease; A is stopped by
 //   SIGTERM (code 130): its chats unloaded, its launch ended (`exit`), and
-//   the lease released; B takes it within a bound (epoch 2) and serves:
+//   the lease released; B takes it within 2 s of the signal (epoch 2),
+//   and serves:
 //   the key again gives `repeat`, and a new message its turn.
+// - A drain at SIGTERM that waits on the store: root holds the row of the
+//   chat; A's unload (its launch's end) waits for it; A exits with code 1
+//   at the bound (the lease's time from the signal); root lets the row
+//   go, and B then takes the lease; A's launch stays open.
+// - A holder stopped inside a write: A's message passes the fence and
+//   waits for the chat's row; A is stopped (SIGSTOP) and root lets the row
+//   go; the server ends A's idle transaction after the session's bound,
+//   and B takes the lease while A is still stopped; A, resumed, exits with
+//   code 1, and its message is not in the log.
 // - The lease lost: root gives the lease to another owner; the first
 //   host's next renew finds it, the host says that the lease is lost and
 //   exits with code 1; a send after that line is refused (`503`, or no
@@ -664,13 +674,16 @@ for (const server of PATHS) {
       await ended(a, chat!, auth, 1)
       const b = begin(at)
       expect(await within(b.told(WAITING), 15_000)).toBe(WAITING)
-      expect(await stop(a, "SIGTERM")).toBe(130)
+      // The bound starts at the signal, so A's drain counts in it. The
+      // lease's `until` (3 s) is far: B's take within 2 s of the signal is
+      // the release's, not the lease's end.
+      const stopped = stop(a, "SIGTERM")
+      const serving = within(b.ready, 2_000)
+      expect(await stopped).toBe(130)
       expect(await a.err).toBe("")
       expect(await launchesOf(at)).toEqual(["1 exit"])
-      // The lease's `until` (3 s) is far: B's take within 2 s is the
-      // release's, not the lease's end.
-      const served = await within(b.ready, 2_000)
-      if (served === "late") throw new Error("B did not take the lease within 2 s of A's end")
+      const served = await serving
+      if (served === "late") throw new Error("B did not take the lease within 2 s of A's SIGTERM")
       expect(await leaseOf(at)).toBe("2 live")
       expect(await send(served, chat!, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: true } })
       expect(await send(served, chat!, auth, "the second message", "key-2")).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
@@ -679,6 +692,75 @@ for (const server of PATHS) {
       expect(await served.err).toBe(WAITING)
       expect(await launchesOf(at)).toEqual(["1 exit", "2 exit"])
       expect(await leaseOf(at)).toBe("2 ended")
+    }, SLOW)
+
+    test("a drain at SIGTERM that waits on the store is bounded by the lease's time: A's unload waits for its chat's row, which root holds; A exits with code 1 at the bound, and B then takes the lease", async () => {
+      const at = await place()
+      const tenant = crypto.randomUUID()
+      const [chat] = await chatsOf(at, tenant, 1)
+      const auth = await token(tenant, [chat!])
+
+      const a = await host(at)
+      expect(await send(a, chat!, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
+      await ended(a, chat!, auth, 1)
+      const b = begin(at)
+      expect(await within(b.told(WAITING), 15_000)).toBe(WAITING)
+      const row = await holdRow(at, chat!)
+      // The drain's end of the launch waits for the chat's row; the bound
+      // (the lease's 3 s) ends A, long before the server's lock's wait
+      // (50 s).
+      a.proc.kill("SIGTERM")
+      await until("A's drain's wait for the chat's row", () => running(USER, CHAT_LOCK))
+      expect(await within(a.exited, 10_000)).toBe(1)
+      // A's statement still waits on the server, with the fence's shared
+      // lock, until root lets the row go (the server sees A's end only
+      // when it answers); then it rolls back with A's connection, and B
+      // takes the lease once its `until` has passed.
+      await row.commit()
+      const served = await within(b.ready, 15_000)
+      if (served === "late") throw new Error("B did not take the lease")
+      expect(await leaseOf(at)).toBe("2 live")
+      expect(await launchesOf(at)).toEqual(["1 open"])
+      expect(await stop(served, "SIGTERM")).toBe(130)
+    }, SLOW)
+
+    test("a holder stopped inside a write: A's message passes the fence, A is stopped (SIGSTOP), and the server ends A's idle transaction after the session's bound; B then takes the lease (epoch 2), and A, resumed, writes nothing and exits with code 1", async () => {
+      const at = await place()
+      const tenant = crypto.randomUUID()
+      const [chat] = await chatsOf(at, tenant, 1)
+      const auth = await token(tenant, [chat!])
+
+      const a = await host(at)
+      expect(await send(a, chat!, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
+      await ended(a, chat!, auth, 1)
+      const b = begin(at)
+      expect(await within(b.told(WAITING), 15_000)).toBe(WAITING)
+
+      // A's message passes the fence and waits for the chat's row; A
+      // stops; root lets the row go, so A's transaction holds the fence's
+      // shared lock with no statement.
+      const row = await holdRow(at, chat!)
+      const sending = send(a, chat!, auth, "the second message", "key-2").catch(() => "no answer")
+      await until("A's wait for the chat's row", () => running(USER, CHAT_LOCK))
+      a.proc.kill("SIGSTOP")
+      await row.commit()
+      // A renews no more, its lease ends, and B's take waits for A's
+      // shared lock until the server ends A's idle transaction (2 s).
+      const served = await within(b.ready, 15_000)
+      if (served === "late") throw new Error("B did not take the lease while A was stopped")
+      expect(await leaseOf(at)).toBe("2 live")
+      a.proc.kill("SIGCONT")
+      expect(await within(a.exited, 15_000)).toBe(1)
+      await sending
+      // A's message rolled back with its connection: the chat's rows are
+      // those before it.
+      expect(await rowsOf(at, chat!)).toEqual([
+        "msg 0 1 the first message",
+        "msg 1 1 the answer to the first message",
+        "turn 1 1 done",
+        "launch 1 open"
+      ])
+      expect(await stop(served, "SIGTERM")).toBe(130)
     }, SLOW)
 
     test("the lease lost: root gives it to another owner; the first host says so and exits with code 1, writing nothing more, its launch left open; then a second host takes it, closes that launch as a crash, and serves the chat", async () => {

@@ -24,16 +24,20 @@
 //              and until > NOW
 //            0 rows: the lease is lost (another took it, or it ended).
 //   release  update everchat_lease set until = NOW
-//            where id = 1 and owner = <owner> and epoch = <epoch>
+//            where id = 1 and owner = <owner>
 //   fence    select owner, epoch, until > NOW as live from everchat_lease
 //            where id = 1 lock in share mode
 //            not this owner, not this epoch, or not live: the write rolls
 //            back, and fails with `LeaseLost`.
 //
-// NOW is `cast(unix_timestamp(now(3)) * 1000 as signed)`: the database's
-// time in ms, the same on every connection of the store (its session sets
-// `time_zone = '+00:00'`, `./session`, so no change of a zone's offset
-// moves it).
+// NOW is `cast(unix_timestamp(sysdate(3)) * 1000 as signed)`: the
+// database's time in ms, the same on every connection of the store (its
+// session sets `time_zone = '+00:00'`, `./session`, so no change of a
+// zone's offset moves it), read when the statement reads it. Not `now(3)`,
+// which MariaDB fixes at the statement's start: a take that waited for a
+// write longer than its time would set an `until` already past, and a
+// renew that waited past `until` would bring back an ended lease
+// (docs/notes.md).
 //
 // Why a shared lock (`lock in share mode`) and not a plain select: a plain
 // select reads the transaction's snapshot, and a writer whose snapshot is
@@ -46,14 +50,18 @@
 // time under one lease.
 //
 // The holding (`takeLease`): the take is tried every `wait` until it passes
-// (`waiting` runs once, at the first that does not); a process serves
-// nothing before. Then a fiber of the caller's scope renews it every
-// `renew`. The time of a holding is known on this machine too: the
-// `deadline` is the time at which the last renew that passed was sent, and
-// `time` after it (the database's `until` is later than that). A renew
-// that fails (a connection's error, a server that does not answer) is
-// tried again every `wait` until the deadline: a hiccup of the database
-// shorter than the lease's time does not stop the work. The loss
+// (`waiting` runs once, at the first that does not), also after a lock's
+// wait past the server's bound, a deadlock, or a connection lost or not
+// made; a process serves nothing before. Then a fiber of the caller's
+// scope renews it every `renew`. The time of a holding is known on this
+// machine too: the `deadline` is the time at which the last renew that
+// passed was sent, and `time` after it (the database's `until` is later
+// than that). A renew that fails (a connection's error) is tried again
+// every `wait`, or every `renew` when that is shorter, until the deadline;
+// one that does not answer is waited for until the deadline: a hiccup of
+// the database shorter than the lease's time does not stop the work. The
+// renews end at the holding's end, a renew in flight stopped (the
+// driver's `KILL QUERY`), so none runs after a loss. The loss
 // (`LeaseLost.how`):
 //
 //   renew   a renew changed no row: another process took the lease, or it
@@ -67,22 +75,29 @@
 // after its chats were unloaded), the lease is released: its `until` is
 // the database's now, so the next process takes it at its next try, and
 // the fence of this one refuses each write from then on (`released`, with
-// no loss).
+// no loss). The release is registered before the first take, so a take
+// whose commit an interruption cut is released too, and it runs after a
+// loss as well: it changes this owner's row only.
 //
 // What the lease does not do: it cannot take back a request that a turn
-// sent to a vendor before the loss; it does not end a write transaction
-// that a stopped holder left open (the take waits for it, until the
-// server ends the holder's connection).
+// sent to a vendor before the loss. A holder that stopped inside a write
+// keeps the fence's shared lock, and the take waits for it, until the
+// server ends the holder's idle transaction: the store's sessions set
+// `idle_transaction_timeout` to `idleOf(time)`, half of the lease's time
+// (`./session`, `sessionText`).
 
 import { Clock, Context, Deferred, Effect, Exit, Fiber, Option, Schema, type Scope } from "effect"
 import { type SqlClient, SqlError } from "effect/sql"
-import { errnoOf, matched } from "./session.ts"
+import { errnoOf, lostConnection, matched } from "./session.ts"
 
 // The key of the lease's one row.
 export const ROW = 1
 
-// The database's time in ms.
-export const NOW = "cast(unix_timestamp(now(3)) * 1000 as signed)"
+// The database's time in ms, when the statement reads it: `sysdate(3)`,
+// not `now(3)`, which MariaDB fixes at the statement's start, so a take or
+// a renew that waited for a lock would compare and set `until` with the
+// time before its wait (docs/notes.md).
+export const NOW = "cast(unix_timestamp(sysdate(3)) * 1000 as signed)"
 
 // The times of a lease, in ms: how long a take or a renew holds it
 // (`time`), how often it is renewed (`renew`), and how often a take or a
@@ -133,13 +148,23 @@ export class Lease extends Context.Service<Lease, {
   readonly lost: Effect.Effect<never, LeaseLost>
 }>()("@everchat/mariadb/lease/Lease") {}
 
+// The bound on an idle transaction of the store's sessions, in whole
+// seconds, for a lease of `time` ms: half of it, 1 s at least
+// (`sessionText` of `./session`). A holder that stopped inside a write
+// keeps the fence's shared lock, and so a take waits, at most that long
+// after the server last heard it.
+export const idleOf = (time: number): number => Math.max(1, Math.ceil(time / 2_000))
+
 // The lease's statements, but the fence's.
 export interface Statements {
   // The epoch that this owner took, or none: another holds it.
   readonly take: (owner: string) => Effect.Effect<Option.Option<number>, SqlError.SqlError | LeaseMissing>
   // Whether the renew changed the row.
   readonly renew: (owner: string, epoch: number) => Effect.Effect<boolean, SqlError.SqlError>
-  readonly release: (owner: string, epoch: number) => Effect.Effect<void, SqlError.SqlError>
+  // Ends this owner's holding, if it has one. The owner is new at each
+  // start, so it names one holding, also one whose take's answer did not
+  // come back.
+  readonly release: (owner: string) => Effect.Effect<void, SqlError.SqlError>
 }
 
 const Epoch = Schema.Struct({ epoch: Schema.Int })
@@ -167,10 +192,10 @@ export const statements = (sql: SqlClient.SqlClient, time: number): Statements =
         where id = ${ROW} and owner = ${owner} and epoch = ${epoch} and until > ${sql.literal(NOW)}`.raw
       return (yield* matched(header)) === 1
     }),
-  release: (owner, epoch) =>
+  release: (owner) =>
     Effect.asVoid(sql`
       update everchat_lease set until = ${sql.literal(NOW)}
-      where id = ${ROW} and owner = ${owner} and epoch = ${epoch}`)
+      where id = ${ROW} and owner = ${owner}`)
 })
 
 // A holding of `owner` and `epoch`, as this process knows it: the service,
@@ -179,13 +204,21 @@ export const statements = (sql: SqlClient.SqlClient, time: number): Statements =
 export const holding = (owner: string, epoch: number) =>
   Effect.gen(function*() {
     const loss = yield* Deferred.make<never, LeaseLost>()
+    // Done at the end of the holding (a loss or the release).
+    const done = yield* Deferred.make<void>()
     // The end of the holding, once it came: each later fence fails with it.
     let ended: LeaseLost | undefined
     const end = (how: LeaseLost["how"]) =>
       Effect.suspend(() => {
         if (ended !== undefined) return Effect.void
         ended = new LeaseLost({ epoch, how })
-        return how === "released" ? Effect.void : Effect.asVoid(Deferred.fail(loss, ended))
+        // The loss first, then the end, which stops the renews (maybe the
+        // fiber that runs this): no interruption comes between the two.
+        return (how === "released" ? Effect.void : Effect.asVoid(Deferred.fail(loss, ended))).pipe(
+          Effect.andThen(Deferred.succeed(done, undefined)),
+          Effect.asVoid,
+          Effect.uninterruptible
+        )
       })
     const fence = (sql: SqlClient.SqlClient): Effect.Effect<void, LeaseLost | SqlError.SqlError> =>
       Effect.suspend(() => {
@@ -204,15 +237,19 @@ export const holding = (owner: string, epoch: number) =>
       lose: (how: "renew" | "late" | "fence") => end(how),
       release: end("released"),
       // Whether the holding ended (lost or released).
-      over: Effect.sync(() => ended !== undefined)
+      over: Effect.sync(() => ended !== undefined),
+      // Ends when the holding ends.
+      done: Deferred.await(done)
     }
   })
 
 // The errors of a take that mean "not now": a wait for a lock that ended
-// (1205: a holder's write that does not commit) or a deadlock (1213).
+// (1205: a holder's write that does not commit), a deadlock (1213), or a
+// connection that was lost or could not be made (`lostConnection`: a
+// hiccup of the database, or a server that restarts).
 const busy = (error: SqlError.SqlError) => {
   const errno = errnoOf(error)
-  return errno === 1205 || errno === 1213
+  return errno === 1205 || errno === 1213 || lostConnection(error)
 }
 
 // Takes the lease with `statements`, waiting while another holds it
@@ -226,13 +263,31 @@ export const takeLease = (
 ): Effect.Effect<typeof Lease.Service, SqlError.SqlError | LeaseMissing, Scope.Scope> =>
   Effect.gen(function*() {
     const owner = crypto.randomUUID()
+    // The holding, once the take's answer came.
+    let held: Effect.Success<ReturnType<typeof holding>> | undefined
+    // The release, registered before the first take: an interruption (a
+    // SIGTERM) while a take commits, whose answer then never comes, still
+    // releases the lease that it took. It runs after the renew's fiber's
+    // end (registered after it), and after a loss too: it changes only this
+    // owner's row, so a lease that another took stays theirs, and one that
+    // this process lost by its own deadline ends at once. A release that
+    // fails is left: the lease then ends at its `until`.
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function*() {
+        if (held !== undefined) yield* held.release
+        yield* Effect.ignore(given.release(owner))
+      })
+    )
     let told = false
     let taken = Option.none<number>()
     let sent = 0
     while (Option.isNone(taken)) {
       sent = yield* Clock.currentTimeMillis
       taken = yield* given.take(owner).pipe(
-        Effect.catchIf((error): error is SqlError.SqlError => SqlError.isSqlError(error) && busy(error), () => Effect.succeed(Option.none<number>()))
+        Effect.catchIf((error): error is SqlError.SqlError => SqlError.isSqlError(error) && busy(error), (error) =>
+          (lostConnection(error)
+            ? Effect.logWarning("a take of the lease lost its connection: it is tried again").pipe(Effect.annotateLogs("source", "lease"))
+            : Effect.void).pipe(Effect.as(Option.none<number>())))
       )
       if (Option.isSome(taken)) break
       if (!told) {
@@ -242,18 +297,10 @@ export const takeLease = (
       yield* Effect.sleep(timing.wait)
     }
     const epoch = taken.value
-    const held = yield* holding(owner, epoch)
-    // The release, registered before the renew's fiber, so that it runs
-    // after that fiber's end. A release that fails is left: the lease then
-    // ends at its `until`.
-    yield* Effect.addFinalizer(() =>
-      Effect.gen(function*() {
-        if (yield* held.over) return
-        yield* held.release
-        yield* Effect.ignore(given.release(owner, epoch))
-      })
-    )
-    yield* Effect.forkScoped(renewing(given, timing, owner, epoch, sent + timing.time, held))
+    held = yield* holding(owner, epoch)
+    // The renews end at the holding's end: a renew in flight at a loss is
+    // stopped (the driver's `KILL QUERY`), so none runs after the loss.
+    yield* Effect.forkScoped(Effect.raceFirst(renewing(given, timing, owner, epoch, sent + timing.time, held), held.done))
     return held.lease
   })
 
@@ -277,11 +324,15 @@ const renewing = (
         const now = yield* Clock.currentTimeMillis
         const left = deadline - now
         if (left <= 0) return yield* held.lose("late")
-        // Run detached, so that a renew that does not answer is not waited
-        // for past the deadline.
-        const fiber = yield* Effect.forkDetach(given.renew(owner, epoch))
+        // Run in a child fiber, so that a renew that does not answer is not
+        // waited for past the deadline; at the loss it is stopped (the
+        // driver's `KILL QUERY`), and so is it when this fiber ends.
+        const fiber = yield* Effect.forkChild(given.renew(owner, epoch))
         const answer = yield* Fiber.await(fiber).pipe(Effect.timeoutOption(left))
-        if (Option.isNone(answer)) return yield* held.lose("late")
+        if (Option.isNone(answer)) {
+          yield* held.lose("late")
+          return yield* Fiber.interrupt(fiber)
+        }
         const exit = answer.value
         if (Exit.isSuccess(exit)) {
           if (!exit.value) return yield* held.lose("renew")
@@ -291,9 +342,11 @@ const renewing = (
         yield* Effect.logWarning(`a renew of the lease of epoch ${epoch} failed: it is tried again until its end`).pipe(
           Effect.annotateLogs("source", "lease")
         )
+        // Tried again at the retry's interval, `wait`, or `renew` when that
+        // is shorter (a `wait` past the deadline would give no second try).
         const after = deadline - (yield* Clock.currentTimeMillis)
         if (after <= 0) return yield* held.lose("late")
-        yield* Effect.sleep(Math.min(timing.wait, after))
+        yield* Effect.sleep(Math.min(timing.wait, timing.renew, after))
       }
     }
   })

@@ -23,7 +23,10 @@
 //   snapshot of the whole transaction buys nothing, and each plain read
 //   sees what committed before it (a pick that another connection made:
 //   `pickOf`). READ COMMITTED needs a binary log by rows; the start's check
-//   (`./check`) refuses a server whose `binlog_format` is STATEMENT. The
+//   (`./check`) refuses a server whose `binlog_format` is STATEMENT. With
+//   `idle` (`sessionOver(idle)`, `session(options, idle)`), it runs
+//   `sessionText(idle)`, `SESSION` and `idle_transaction_timeout`: the
+//   bound of the lease's store on a process stopped inside a write. The
 //   layer keeps the driver's connections that have run `SESSION` (by
 //   mysql2's connection of the pool, its `conn`, held weakly), so a
 //   connection that the pool makes later runs it at its first use, and
@@ -88,6 +91,18 @@ export const SQL_MODE = "STRICT_ALL_TABLES,SIMULTANEOUS_ASSIGNMENT,ERROR_FOR_DIV
 export const SESSION = `set session sql_mode = '${SQL_MODE}', sql_quote_show_create = 1, time_zone = '+00:00', autocommit = 1; ` +
   "set session transaction isolation level read committed"
 
+// The text that sets a connection's session with a bound on an idle
+// transaction: `SESSION`, then `idle_transaction_timeout`, in whole
+// seconds. The server ends the connection (and so rolls its transaction
+// back) when a transaction waits that long with no statement: a process
+// that stopped inside a write (a pause, a frozen machine) then holds the
+// fence's lock, and the chat's, no longer than that. Not
+// `idle_write_transaction_timeout`: on 10.11 and 11.8 a transaction with
+// only locking reads (the fence) is not a write to the server, and it
+// does not end it.
+export const sessionText = (idle: number | undefined): string =>
+  idle === undefined ? SESSION : `${SESSION}; set session idle_transaction_timeout = ${idle}`
+
 // The server's errors whose reason is a `ConstraintError`.
 export const CONSTRAINTS: ReadonlySet<number> = new Set([1451, 1452, 4025])
 
@@ -106,6 +121,30 @@ export const errnoOf = (error: SqlError.SqlError): number | undefined => {
   const cause: unknown = error.reason.cause
   if (typeof cause !== "object" || cause === null || !("errno" in cause)) return undefined
   return typeof cause.errno === "number" ? cause.errno : undefined
+}
+
+// The codes of mysql2 and of the platform for a connection that was lost
+// or could not be made, and the server's numbers of the same (1053 the
+// server's shutdown, 1927 a killed connection, 2002, 2003, 2006 and 2013
+// the client's: no socket, no answer, the server gone, the connection lost
+// in a statement).
+const LOST_CODES: ReadonlySet<string> = new Set([
+  "PROTOCOL_CONNECTION_LOST", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ENOENT", "EHOSTUNREACH", "ENETUNREACH"
+])
+const LOST_ERRNOS: ReadonlySet<number> = new Set([1053, 1927, 2002, 2003, 2006, 2013])
+
+// Whether `error` is of a connection that was lost or could not be made:
+// the driver's `ConnectionError`, mysql2's `fatal`, or one of the codes
+// above. Such an error says nothing of the database's state: a later try
+// may pass.
+export const lostConnection = (error: SqlError.SqlError): boolean => {
+  if (error.reason._tag === "ConnectionError") return true
+  const errno = errnoOf(error)
+  if (errno !== undefined && LOST_ERRNOS.has(errno)) return true
+  const cause: unknown = error.reason.cause
+  if (typeof cause !== "object" || cause === null) return false
+  if ("fatal" in cause && cause.fatal === true) return true
+  return "code" in cause && typeof cause.code === "string" && LOST_CODES.has(cause.code)
 }
 
 // Whether the server ended the transaction with `error`: an error of
@@ -236,14 +275,14 @@ const keyOf = (conn: SqlConnection.Connection): object | undefined => {
 // taking's end (the acquirer's scope, closed before the driver's release)
 // sends a plain `ROLLBACK` when a statement of it was interrupted; its
 // failure is left, and the pool drops the broken connection.
-const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>): SqlConnection.Acquirer =>
+const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>, text: string): SqlConnection.Acquirer =>
   Effect.flatMap(driver.reserve, (conn) => {
     const wrapped = wrap(conn)
     const key = keyOf(conn)
     return Effect.addFinalizer(() => (wrapped.state.interrupted ? Effect.ignore(conn.executeUnprepared("ROLLBACK", [], undefined)) : Effect.void)).pipe(
       Effect.andThen(() => {
         if (key !== undefined && set.has(key)) return Effect.succeed(wrapped)
-        return wrapped.executeUnprepared(SESSION, [], undefined).pipe(
+        return wrapped.executeUnprepared(text, [], undefined).pipe(
           Effect.map(() => {
             if (key !== undefined) set.add(key)
             return wrapped
@@ -254,14 +293,15 @@ const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>): SqlConnect
   })
 
 // The store's client over the driver's client in the context: `SqlClient`
-// alone, over that one pool.
-export const sessionOver: Layer.Layer<SqlClient.SqlClient, never, MysqlClient.MysqlClient> = Layer.effect(
+// alone, over that one pool; with `idle`, the bound in seconds on an idle
+// transaction (`sessionText`), none without.
+export const sessionOver = (idle?: number): Layer.Layer<SqlClient.SqlClient, never, MysqlClient.MysqlClient> => Layer.effect(
   SqlClient.SqlClient,
   Effect.gen(function*() {
     const driver = yield* MysqlClient.MysqlClient
     return yield* SqlClient.make({
       driver: "mysql2",
-      acquirer: acquirer(driver, new WeakSet()),
+      acquirer: acquirer(driver, new WeakSet(), sessionText(idle)),
       compiler: MysqlClient.makeCompiler(),
       releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
       isTransaction,
@@ -270,6 +310,7 @@ export const sessionOver: Layer.Layer<SqlClient.SqlClient, never, MysqlClient.My
   })
 ).pipe(Layer.provide(Reactivity.layer))
 
-// The store's client over the server of `options`: `SqlClient` alone. Its
-// build fails as `client(options)`'s does.
-export const session = (options: Options): Layer.Layer<SqlClient.SqlClient, SqlError.SqlError> => sessionOver.pipe(Layer.provide(client(options)))
+// The store's client over the server of `options`: `SqlClient` alone, with
+// `idle` as `sessionOver`'s. Its build fails as `client(options)`'s does.
+export const session = (options: Options, idle?: number): Layer.Layer<SqlClient.SqlClient, SqlError.SqlError> =>
+  sessionOver(idle).pipe(Layer.provide(client(options)))
