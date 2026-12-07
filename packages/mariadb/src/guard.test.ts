@@ -7,6 +7,10 @@
 //   while the first holds it, another schema's passes, and after the
 //   first's end the lock is free; `held` is true, and false once the
 //   guard's connection is killed (the server then frees the lock);
+// - the watch: a kill of the guard's connection is seen by its events
+//   (`lost` fails with `GuardLost`, how `closed`, with no check), and a
+//   server that stops answering by a check's bound (how `slow`); the scope
+//   then ends with no wait on the stopped server;
 // - the layer: a schema that differs from its files fails the build with
 //   `WrongSchema`, and takes no lock; a second layer on one schema fails
 //   with `GuardTaken`;
@@ -14,12 +18,12 @@
 //   as a crash by the next store of its chat; with the guard lost, it is
 //   refused as live (`LaunchLive`), and the chat keeps its launch.
 //
-// Two processes on one schema: packages/mariadb/tests/hosted.test.ts. With
+// Two processes on one schema: packages/host/tests/hosted.test.ts. With
 // the variable not there (the unit tier, the scoped check), the cases
 // skip, and their name says so; set with no path in it, one case fails.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { Effect, Exit, Layer, Redacted, Scope } from "effect"
+import { Duration, Effect, Exit, Layer, Redacted, Scope } from "effect"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -27,12 +31,15 @@ import { Chats, type LaunchInput, type Pick } from "@everchat/core/store"
 import { make, texts } from "../tests/schema.ts"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
 import { client } from "./client.ts"
-import { lockName, takeGuard } from "./guard.ts"
+import { GuardLost, lockName, takeGuard } from "./guard.ts"
 import { chatsLayer } from "./mariadb.ts"
 
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
 const SLOW = 4 * WAIT_MAX
+// The bound of a case of the watch, which makes no schema of its own but
+// one: a watch that does not see a loss fails it, and does not hang.
+const WATCHED = 20_000
 
 const PICK: Pick = { vendor: "vendor-a", model: "model-a", effort: "medium", speed: "slow" }
 const LAUNCH: LaunchInput = { pid: process.pid, host: "host-a", cwd: "/work", version: "0.0.0-test", runTag: "tag" }
@@ -111,6 +118,68 @@ for (const server of PATHS) {
       expect(await holder(b)).toBe("NULL")
     }, SLOW)
 
+    // The guard of `name`, watched by `watch`, over a client of its own, both
+    // in the scope.
+    const watched = (name: string, watch: { every: Duration.Input; within: Duration.Input }) =>
+      Effect.flatMap(Layer.build(Layer.fresh(client(options(name)))), (context) => takeGuard(name, watch).pipe(Effect.provide(context)))
+    // How `lost` ended within `bound`: its error's `how`, or "not seen".
+    const told = (lost: Effect.Effect<never, GuardLost>, bound: Duration.Input) =>
+      lost.pipe(Effect.flip, Effect.timeoutOption(bound), Effect.map((error) => error._tag === "Some" ? error.value : undefined))
+    const seen = (lost: Effect.Effect<never, GuardLost>, bound: Duration.Input) => Effect.map(told(lost, bound), (error) => error?.how ?? "not seen")
+
+    test("the watch: a kill of the guard's connection is seen by the connection's own events, with no check (one each hour): lost fails with GuardLost, how closed, and names the lock; held is then false, and the lock is free", async () => {
+      const name = await schema()
+      const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+        const guard = yield* watched(name, { every: "1 hour", within: "1 hour" })
+        const before = yield* seen(guard.lost, "200 millis")
+        yield* Effect.promise(async () => one().query(`kill ${await holder(name)}`))
+        const error = yield* told(guard.lost, "5 seconds")
+        const how = error?.how ?? "not seen"
+        const message = error instanceof GuardLost ? error.message : "not GuardLost"
+        return { before, how, message, held: yield* guard.held, freed: yield* Effect.promise(() => holder(name)) }
+      })))
+      expect(got).toEqual({
+        before: "not seen",
+        how: "closed",
+        message: `the lock ${lockName(name)} is lost (its connection ended): this process is no longer the one process on the schema, and stops`,
+        held: false,
+        freed: "NULL"
+      })
+    }, WATCHED)
+
+    test("the watch: a server that stops answering (SIGSTOP), with the connection still open, is seen by the bound of a check: lost fails with GuardLost, how slow; the guard's scope then ends at once, with no wait on the stopped server", async () => {
+      const name = await schema()
+      const server = one()
+      let stopped = false
+      // The server goes on after 8 s whatever the case does: a case that
+      // hangs on the stopped server then fails, and the file's next cases
+      // have their server.
+      const resume = () => {
+        if (stopped) process.kill(server.pid, "SIGCONT")
+        stopped = false
+      }
+      const safety = setTimeout(resume, 8_000)
+      try {
+        const got = await Effect.runPromise(Effect.gen(function*() {
+          const scope = yield* Scope.make()
+          const guard = yield* watched(name, { every: "100 millis", within: "500 millis" }).pipe(Scope.provide(scope))
+          const before = yield* seen(guard.lost, "300 millis")
+          process.kill(server.pid, "SIGSTOP")
+          stopped = true
+          const how = yield* seen(guard.lost, "5 seconds")
+          const start = Date.now()
+          const closed = yield* Scope.close(scope, Exit.void).pipe(Effect.timeoutOption("2 seconds"), Effect.map((done) => done._tag === "Some"))
+          return { before, how, held: yield* guard.held, closed, fast: Date.now() - start < 2_000 }
+        }))
+        expect(got).toEqual({ before: "not seen", how: "slow", held: false, closed: true, fast: true })
+      } finally {
+        clearTimeout(safety)
+        resume()
+      }
+      // The server answers again; the destroyed connection freed the lock.
+      expect(await holder(name)).toBe("NULL")
+    }, WATCHED)
+
     test("the store's layer: a schema that differs from its files fails the build with WrongSchema and takes no lock; a second layer on one schema fails with GuardTaken; after the first's end a new one builds", async () => {
       const wrong = await schema()
       await one().query(`use ${wrong}; alter table everchat_msg add column extra int`)
@@ -155,4 +224,3 @@ for (const server of PATHS) {
     }, SLOW)
   })
 }
-

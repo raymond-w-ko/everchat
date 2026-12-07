@@ -51,7 +51,7 @@ import { chatsLayer, chatsLayerNoDatabase, mariadbDialect } from "./mariadb.ts"
 import { errnoOf, session } from "./session.ts"
 
 // The dialect with a guard that is held.
-const MARIADB = mariadbDialect(Guard.of({ held: Effect.succeed(true) }))
+const MARIADB = mariadbDialect(Guard.of({ held: Effect.succeed(true), lost: Effect.never }))
 
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)

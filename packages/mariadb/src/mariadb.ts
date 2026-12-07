@@ -15,7 +15,8 @@
 //   `texts` (`./check`: the tables' files, the kinds, the binary log),
 //   which fails the build with `WrongSchema` and every difference, and the
 //   guard (`./guard`), which fails it with `GuardTaken` while another
-//   process serves the schema. Then `Chats`.
+//   process serves the schema. Then `Chats`, and the `Guard` with it, so
+//   that a host can end at its loss (`Guard.lost`).
 // - `chatsFromConfig(config, texts)`: the same from the config
 //   (`./config`): the user and the password from `Credentials`, the
 //   certificate authorities' file read by `FileSystem`.
@@ -73,7 +74,7 @@
 // tenant and a chat as texts and makes 16 bytes only of a UUID (`parsed`,
 // in the shared store).
 
-import { Clock, Effect, FileSystem, Layer, Schema } from "effect"
+import { Clock, Context, Effect, FileSystem, Layer, Schema } from "effect"
 import { SqlClient, SqlError } from "effect/sql"
 import { Chats, type Pick, StoreError } from "@everchat/core/store"
 import { chatsOf, type Dialect, only } from "@everchat/sqlite/sql"
@@ -172,20 +173,20 @@ export const chatsLayerNoDatabase: Layer.Layer<Chats, never, SqlClient.SqlClient
 
 // The tag `Chats` over the server of `options`, the product's: the start's
 // check of the schema against `texts` (each table's file, by its name),
-// then the guard of `options.schema`, then `Chats`. The pool has
+// then the guard of `options.schema`, then `Chats`. It gives the guard too,
+// so that a host can end at its loss (`Guard.lost`). The pool has
 // `options.pool` connections for the store, and one more, the guard's. Its
 // build fails with the client's `SqlError`, `WrongSchema` or `GuardTaken`.
 export const chatsLayer = (
   options: Options & { readonly schema: string },
   texts: Readonly<Record<string, string>>
-): Layer.Layer<Chats, SqlError.SqlError | WrongSchema | GuardTaken> =>
-  Layer.effect(
-    Chats,
+): Layer.Layer<Chats | Guard, SqlError.SqlError | WrongSchema | GuardTaken> =>
+  Layer.effectContext(
     Effect.gen(function*() {
       const sql = yield* SqlClient.SqlClient
       yield* check(texts)
       const guard = yield* takeGuard(options.schema)
-      return chatsOf(sql, mariadbDialect(guard))
+      return Context.make(Chats, chatsOf(sql, mariadbDialect(guard))).pipe(Context.add(Guard, guard))
     })
   ).pipe(Layer.provide(sessionOver), Layer.provide(client({ ...options, pool: (options.pool ?? POOL) + 1 })))
 
@@ -199,14 +200,14 @@ export class CaUnreadable extends Schema.TaggedError<CaUnreadable>()("CaUnreadab
   }
 }
 
-// The tag `Chats` from a config (`./config`): `chatsLayer` over its server,
+// The tags `Chats` and `Guard` from a config (`./config`): `chatsLayer` over its server,
 // its schema and its pool, with the user and the password of
 // `Credentials`, and with the text of its certificate authorities' file,
 // when it names one, read by `FileSystem`.
 export const chatsFromConfig = (
   config: Config,
   texts: Readonly<Record<string, string>>
-): Layer.Layer<Chats, SqlError.SqlError | WrongSchema | GuardTaken | CredentialsFailed | CaUnreadable, Credentials | FileSystem.FileSystem> =>
+): Layer.Layer<Chats | Guard, SqlError.SqlError | WrongSchema | GuardTaken | CredentialsFailed | CaUnreadable, Credentials | FileSystem.FileSystem> =>
   Layer.unwrap(Effect.gen(function*() {
     const login = yield* (yield* Credentials).get
     const { server } = config

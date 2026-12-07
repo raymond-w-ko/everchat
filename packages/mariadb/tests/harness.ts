@@ -80,7 +80,7 @@ import { PASSWORD, type Server, USER } from "./server.ts"
 // its own, and the suites open a place's reads inside its store (two
 // layers at once), which the real guard (`../src/guard.ts`, one process
 // for each schema) would refuse; its own tests prove it.
-export const HELD = Layer.succeed(Guard, Guard.of({ held: Effect.succeed(true) }))
+export const HELD = Layer.succeed(Guard, Guard.of({ held: Effect.succeed(true), lost: Effect.never }))
 
 // The tenant of a place's first launch, as the local file's is made once.
 export const TENANT = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c"
