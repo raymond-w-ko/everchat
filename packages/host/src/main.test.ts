@@ -14,7 +14,7 @@ import { Effect, Exit, Redacted } from "effect"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { Credentials } from "@everchat/mariadb/config"
+import { Credentials, NAME_MAX } from "@everchat/mariadb/config"
 import {
   addressOf,
   credentialsFromEnv,
@@ -54,6 +54,23 @@ test("the config decodes as it is written; a fault names its path, the store's w
   )
   expect(outcome(decodeHosted({ listen: HOSTED.listen, origins: [] }))).toBe("the config is refused: store: Missing key")
   expect(outcome(decodeHosted({ ...HOSTED, store: null }))).toBe("the config is refused: store: Expected object")
+})
+
+// A key of the file is the caller's text: the entry prints a refusal on the
+// standard error, so a key with a line break must add no line there, and a
+// long key no more than NAME_MAX characters of it, in the store's part and
+// in the entry's own.
+test("a key that is not plain is quoted, escaped and cut in a refusal: no line break, no long key, in the entry's part and the store's", () => {
+  const injected = "x\nhttp://127.0.0.1:1"
+  const long = "k".repeat(NAME_MAX + 1000)
+  const refusal = outcome(decodeHosted({ ...HOSTED, [injected]: 1, listen: { ...HOSTED.listen, [long]: 2 }, store: { ...STORE, [injected]: 3 } }))
+  expect(refusal).toBe(
+    `the config is refused: "x\\u000ahttp://127.0.0.1:1": Unknown field; listen."${"k".repeat(NAME_MAX)}"...: Unknown field`
+  )
+  expect(outcome(decodeHosted({ ...HOSTED, store: { ...STORE, [injected]: 3, server: { socket: "/s", [long]: 4 } } }))).toBe(
+    `the config is refused: store."x\\u000ahttp://127.0.0.1:1": Unknown field; store.server."${"k".repeat(NAME_MAX)}"...: Unknown field`
+  )
+  expect(refusal).not.toContain("\n")
 })
 
 test("listen.host: a host's name as DNS has it, an IPv4 address or an IPv6 address with no zone, and nothing else; a refusal names the field and never the value", () => {

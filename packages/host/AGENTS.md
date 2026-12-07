@@ -40,7 +40,8 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   `listen.host` is a host's name (labels of letters, digits and `-`, as
   DNS has them) or an IP address, IPv6 with no zone, and nothing else:
   no user, no password, no port, no scheme, no path. A fault names the
-  field, never the value.
+  field, never the value; a name that is not plain is quoted, escaped and
+  cut (`fieldPath` of `@everchat/mariadb/config`).
 - Its environment, each variable deleted once read:
   `EVERCHAT_MARIADB_USER`, `EVERCHAT_MARIADB_PASSWORD` (the store's
   `Credentials`, until AWS Secrets Manager), `EVERCHAT_HOST_SECRET` (the

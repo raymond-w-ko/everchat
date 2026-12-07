@@ -26,7 +26,8 @@
 // No field turns it off: `tls` is required with `host`, and a field that
 // is not in this list is refused, at any depth (`rejectUnauthorized`,
 // `verify`, `insecure` too), as are `tls: false` and a `tls` with a socket.
-// A fault names the field's path and what is wrong, never a value.
+// A fault names the field's path and what is wrong, never a value; a
+// field's name that is not plain is quoted, escaped and cut (`fieldName`).
 //
 // `Credentials`: the user and the password, through one interface (the
 // design's: the first implementation reads AWS Secrets Manager, a later
@@ -106,7 +107,30 @@ const format = SchemaIssue.makeFormatterStandardSchemaV1({
   leafHook: (issue) => (issue._tag === "UnexpectedKey" ? "Unknown field" : SchemaIssue.defaultLeafHook(issue))
 })
 
-const line = (path: ReadonlyArray<PropertyKey>, what: string) => (path.length === 0 ? what : path.map(String).join(".") + ": " + what)
+// The most characters of a field's name that a fault shows.
+export const NAME_MAX = 64
+
+// A field's name as a fault shows it. A plain name (a letter or `_`, then
+// letters, digits or `_`, at most `NAME_MAX`) and an index stay as they
+// are. Any other name is the caller's text: it is quoted, each character
+// outside printable ASCII, and `"` and `\`, escaped (`\u000a`), and cut
+// at `NAME_MAX` characters, with `...` after the quote. So a name with a
+// line break, a sign of the terminal or a fake path adds no line and no
+// field to the fault.
+export const fieldName = (part: PropertyKey): string => {
+  if (typeof part === "number") return String(part)
+  if (typeof part === "symbol") return "?"
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(part) && part.length <= NAME_MAX) return part
+  const shown = part.slice(0, NAME_MAX).replace(/[^\x20-\x7e]|["\\]/g, (one) =>
+    one === "\"" || one === "\\" ? "\\" + one : "\\u" + one.charCodeAt(0).toString(16).padStart(4, "0"))
+  return "\"" + shown + "\"" + (part.length > NAME_MAX ? "..." : "")
+}
+
+// A field's path as a fault shows it: each name by `fieldName`, joined by
+// `.`.
+export const fieldPath = (path: ReadonlyArray<PropertyKey>): string => path.map(fieldName).join(".")
+
+const line = (path: ReadonlyArray<PropertyKey>, what: string) => (path.length === 0 ? what : fieldPath(path) + ": " + what)
 
 // The config of `input` (a value of JSON), or its faults; a fault's path
 // starts with `at`, the config's place in a larger file.

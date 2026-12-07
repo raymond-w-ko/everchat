@@ -2,11 +2,12 @@
 // the two forms of a server, the TLS settings and their refusals (no TLS
 // over TCP, TLS turned off or not verified, by any field), the schema's
 // name and the pool's size, the faults' texts (a path and what is wrong,
-// never a value), and the fixed credentials.
+// never a value; a name that is not plain quoted, escaped and cut), and the
+// fixed credentials.
 
 import { expect, test } from "bun:test"
 import { Effect, Exit, Redacted } from "effect"
-import { type Config, ConfigRefused, Credentials, decodeConfig, POOL_MAX } from "./config.ts"
+import { type Config, ConfigRefused, Credentials, decodeConfig, fieldName, fieldPath, NAME_MAX, POOL_MAX } from "./config.ts"
 
 // The decoded config, or the faults of its refusal.
 const decoded = (input: unknown): Config | ReadonlyArray<string> => {
@@ -77,6 +78,30 @@ test("the schema's name, the pool's size, a field more and the whole: each fault
   const text = JSON.stringify(exit) + String(Exit.isFailure(exit) ? exit.cause : "")
   expect(text).not.toContain("secret host")
   expect(text).not.toContain("/secret/path")
+})
+
+// A field's name is the caller's text. One that is not plain is quoted,
+// each character outside printable ASCII escaped, and cut at NAME_MAX
+// characters, so a key with a line break, a sign of the terminal or a fake
+// path adds no line and no field to the fault.
+test("a field's name that is not plain is quoted, escaped and cut: a key with a line break adds no line, a long key is bounded", () => {
+  const injected = "x\neverchat host: listening at http://evil.test"
+  const faults = decoded({ ...SOCKET, [injected]: 1 })
+  expect(faults).toEqual(['"x\\u000aeverchat host: listening at http://evil.test": Unknown field'])
+  expect(String(faults)).not.toContain("\n")
+  const long = "k".repeat(NAME_MAX + 1000)
+  expect(decoded({ ...SOCKET, server: { socket: "/s", [long]: 1 } })).toEqual([`server."${"k".repeat(NAME_MAX)}"...: Unknown field`])
+  expect(decoded({ ...SOCKET, ["a".repeat(NAME_MAX)]: 1 })).toEqual([`${"a".repeat(NAME_MAX)}: Unknown field`])
+  expect(decoded({ ...SOCKET, "a.b": 1, 'q"\\': 2, "\u001b[2J\r": 3, "\u2028\u{1f600}": 4, "": 5, "1x": 6 })).toEqual([
+    '"a.b": Unknown field',
+    '"q\\"\\\\": Unknown field',
+    '"\\u001b[2J\\u000d": Unknown field',
+    '"\\u2028\\ud83d\\ude00": Unknown field',
+    '"": Unknown field',
+    '"1x": Unknown field'
+  ])
+  expect([fieldName(0), fieldName("pool"), fieldName("_x9"), fieldName(Symbol("s"))]).toEqual(["0", "pool", "_x9", "?"])
+  expect(fieldPath(["store", "server", "x\ny"])).toBe('store.server."x\\u000ay"')
 })
 
 test("the fixed credentials give the user and the password that they were made with", async () => {

@@ -535,7 +535,11 @@ TLS over TCP is always on and verified ("Files and entries", `./client`):
 `tls` is required with `host`, `tls: false` is refused, and a field that is
 not in the list is refused at any depth (`rejectUnauthorized`, `verify`,
 `insecure` too). A fault is the field's path and what is wrong, never a
-value. The server's name is checked against its certificate, so a
+value. A field's name is the caller's text: one that is not plain (a
+letter or `_`, then letters, digits or `_`, at most `NAME_MAX`, 64) is
+quoted, escaped (each character outside printable ASCII as `\uXXXX`) and
+cut at 64 characters (`fieldName`, `fieldPath`), so a key with a line
+break adds no line where the fault is printed. The server's name is checked against its certificate, so a
 deployment names its server by the name of its certificate, not by an
 address.
 

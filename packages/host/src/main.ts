@@ -83,7 +83,7 @@ import { HttpServer } from "effect/http"
 import * as net from "node:net"
 import * as os from "node:os"
 import { Chats, type Pick } from "@everchat/core/store"
-import { type Config as StoreConfig, Credentials, CredentialsFailed, decodeConfig } from "@everchat/mariadb/config"
+import { type Config as StoreConfig, Credentials, CredentialsFailed, decodeConfig, fieldPath } from "@everchat/mariadb/config"
 import { Guard, GuardLost } from "@everchat/mariadb/guard"
 import { chatsFromConfig } from "@everchat/mariadb/store"
 import { TABLES } from "@everchat/mariadb/tables"
@@ -162,6 +162,8 @@ const format = SchemaIssue.makeFormatterStandardSchemaV1({
 
 // The config of the hosted entry of `input` (a value of JSON), or why not:
 // each fault the field's path and what is wrong, the store's with `store.`.
+// A name of the file's own is shown by `fieldPath` (quoted, escaped and
+// cut), so a key with a line break adds no line to the standard error.
 export const decodeHosted = (input: unknown): Effect.Effect<Hosted, HostRefused> =>
   Effect.gen(function*() {
     const decoded = Schema.decodeUnknownExit(HostedSchema)(input, { errors: "all", onExcessProperty: "error" })
@@ -170,7 +172,7 @@ export const decodeHosted = (input: unknown): Effect.Effect<Hosted, HostRefused>
       const faults = error === undefined
         ? ["Expected one object"]
         : format(error.issue).issues.map((issue) => {
-          const at = (issue.path ?? []).map((part) => String(typeof part === "object" ? part.key : part)).join(".")
+          const at = fieldPath((issue.path ?? []).map((part) => (typeof part === "object" ? part.key : part)))
           return at === "" ? issue.message : at + ": " + issue.message
         })
       return yield* new HostRefused({ reason: "the config is refused: " + faults.join("; ") })
