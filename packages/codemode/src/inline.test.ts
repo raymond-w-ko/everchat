@@ -7,7 +7,8 @@
 import { expect, test } from "bun:test"
 import { loadQuickJSWasm } from "./pi/index.ts"
 import { Deferred, Effect, Exit, Fiber, Layer } from "effect"
-import { newFile, options, PICK, rows } from "@everchat/sqlite/testing"
+import { newFile, options, rows } from "@everchat/sqlite/testing"
+import { startTurn } from "@everchat/sqlite/contract/writes"
 import { type Caller, type Declaration, ENGINE_GLOBALS, type Entry, FunctionError, Functions, INHERITED, make, pending, RESERVED, RESERVED_WORDS, Shortened } from "@everchat/core/functions"
 import { given } from "@everchat/core/limit"
 import { Sandbox, STOPPED } from "@everchat/core/sandbox"
@@ -75,7 +76,7 @@ const withSandbox = <A, E>(
   const body = Effect.gen(function*() {
     const db = yield* Store
     const box = yield* Sandbox
-    const turn = yield* db.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+    const turn = yield* startTurn(db, { head: "{}", firstMsg: 0 })
     const run = (program: string) =>
       Effect.gen(function*() {
         const call = yield* db.startCall({ turn: turn.id, vendorId: "call_" + ++n, fn: "run", input: program })

@@ -13,11 +13,27 @@ import type { Change, Chats, LaunchInput, Options, Pick, Reads, Store } from "@e
 
 export const PICK: Pick = { vendor: "openai", model: "gpt-test", effort: "medium", speed: "slow" }
 
-// A launch's input for the tests, with `launch` over the fixed one.
+// A seeded generator (mulberry32): the same seed, the same sequence. The
+// seeded tests of the rules (`@everchat/core`, wake.test.ts) and of the two
+// stores (`@everchat/mariadb`, compare.test.ts) share it.
+export const seeded = (seed: number) => {
+  let a = seed >>> 0
+  const next = () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  const pick = <A>(from: ReadonlyArray<A>): A => from[Math.floor(next() * from.length)]!
+  return { next, pick }
+}
+
 // A change for `Store.commit`: none of the memory's rows and no event, but
 // what is given.
 export const change = (given: Partial<Change>): Change => ({ messages: [], key: null, nodes: [], views: [], usage: [], event: null, ...given })
 
+// A launch's input for the tests, with `launch` over the fixed one.
 export const options = (launch: Partial<LaunchInput> = {}): Options => ({
   launch: { pid: process.pid, host: "test-host", cwd: "/work", version: "0.0.0-test", runTag: "tag", ...launch },
   pick: PICK

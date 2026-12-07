@@ -9,7 +9,8 @@
 import * as assert from "node:assert/strict"
 import { test } from "node:test"
 import { Cause, Effect, Exit, Layer } from "effect"
-import { compactor, newFile, options, PICK } from "@everchat/local/testing"
+import { compactor, newFile, options } from "@everchat/local/testing"
+import { startTurn } from "@everchat/sqlite/contract/writes"
 import { CALLED, type Caller, DATE, type Declaration, type Entry, Functions, HOSTED, hostedLayer, ENGINE_GLOBALS, INHERITED, make, pending, refusals, RESERVED, RESERVED_WORDS, RESULT, Shortened, shownInput, TYPE_MAX, visible, waits, WAITS_INPUT, wakeNote, wallClock, ZOOM } from "./functions.ts"
 import { globalOf, head, spreads } from "./head.ts"
 import { given, MAX } from "./limit.ts"
@@ -48,7 +49,7 @@ test("the hosted set declares zoom, date and result, in this order, and runs eac
     assert.match(String(yield* call("date", 1)), /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/)
 
     const store = yield* Store
-    const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+    const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
     const done = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "" })
     yield* store.endCall(done, { status: "done", output: "the output", shown: 10 })
     assert.equal(yield* call("result", done), "the output")
@@ -59,7 +60,7 @@ test("result gives a call's whole output from the store, and says when there is 
   const file = newFile()
   await withHosted(file, Effect.gen(function*() {
     const store = yield* Store
-    const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+    const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
     const done = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "" })
     const open = yield* store.startCall({ turn: turn.id, vendorId: "call_2", fn: "run", input: "" })
     const whole = "a long result\n".repeat(5000)
@@ -88,7 +89,7 @@ test("result(id, from, to) gives the characters from `from` to before `to`: no r
   const file = newFile()
   await withHosted(file, Effect.gen(function*() {
     const store = yield* Store
-    const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+    const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
     const ended = (output: string) =>
       Effect.gen(function*() {
         const id = yield* store.startCall({ turn: turn.id, vendorId: "call_" + output.length, fn: "run", input: "" })

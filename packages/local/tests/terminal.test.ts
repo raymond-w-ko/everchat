@@ -23,7 +23,8 @@ import { type Listing, type Row as WakeRow, type Stopped, type Switched, Wakeups
 import { visible, waits as waitsNote } from "@everchat/core/functions"
 import { threadLayer } from "@everchat/codemode/thread"
 import { type TurnEvent, Turns } from "@everchat/core/turn"
-import { compactor, newFile, options, PICK as PICKED, reply, rows, wireError } from "./help.ts"
+import { compactor, newFile, options, reply, rows, wireError } from "./help.ts"
+import { append, startTurn } from "@everchat/sqlite/contract/writes"
 import { KEYS, Screen } from "./screen.ts"
 import { head } from "@everchat/core/head"
 
@@ -596,21 +597,21 @@ test("no message is shown twice or left out, whenever its event comes: before th
     // subscription: the event is lost, so the log must be read after.
     (store, publish) =>
       Effect.gen(function*() {
-        const [early] = yield* store.append([{ kind: "user", text: "the first" }])
+        const [early] = yield* append(store, [{ kind: "user", text: "the first" }])
         yield* publish({ type: "accepted", n: 1, messages: [early!] })
       }),
     // One just after the subscription: it is in the log that the terminal
     // reads, and its event comes too.
     (store, publish) =>
       Effect.gen(function*() {
-        const [late] = yield* store.append([{ kind: "asst", text: "The second." }])
+        const [late] = yield* append(store, [{ kind: "asst", text: "The second." }])
         yield* publish({ type: "message", n: 2, message: late! })
       })
   )
   await withFake(file, screen, fake, Effect.gen(function*() {
     yield* sees(screen, "The second.", "idle")
     // One with no event at all, then one with an event.
-    const more = yield* (yield* Store).append([{ kind: "note", text: "a quiet note" }, { kind: "asst", text: "The fourth." }])
+    const more = yield* append(yield* Store, [{ kind: "note", text: "a quiet note" }, { kind: "asst", text: "The fourth." }])
     yield* fake.made.publish({ type: "message", n: 4, message: more[1]! })
     yield* sees(screen, "The fourth.")
     // The event of the quiet one comes late.
@@ -626,8 +627,8 @@ test("a turn that runs at the launch is shown at work, also when the terminal ge
   const screen = new Screen(60, 20)
   const fake = fakeTurns((store) =>
     Effect.gen(function*() {
-      yield* store.append([{ kind: "user", text: "work on it" }])
-      yield* store.startTurn({ pick: PICKED, head: "{}", firstMsg: 0 })
+      yield* append(store, [{ kind: "user", text: "work on it" }])
+      yield* startTurn(store, { head: "{}", firstMsg: 0 })
     })
   )
   await withFake(file, screen, fake, Effect.gen(function*() {
@@ -1025,7 +1026,7 @@ test("the note of a waiting call whose arguments have U+E0041 and U+009B, as the
   const note = waitsNote(approval(1, { input: "[\"ok\u{e0041}\u{e0042}\",\"\u009b31mred\"]" }))
   await withFake(file, screen, fake, Effect.gen(function*() {
     yield* sees(screen, "idle")
-    const pages = yield* (yield* Store).append([
+    const pages = yield* append(yield* Store, [
       { kind: "tool", text: "await acme.send('ok')" },
       { kind: "echo", text: "{\"pending\":1}" },
       { kind: "note", text: note }

@@ -25,31 +25,34 @@
 // more than the chat's highest `n` in that table, from 1 (`next`). A table's
 // own coordinates go on from 0, as before: a message's `i`, a turn's item's
 // `n` in its turn, a message's image's `n` in its message. An event's `n`
-// is the chat's counter `seq` plus 1 (`addEvent`). The database makes no
+// is the chat's counter `seq` plus 1 (`eventStep`). The database makes no
 // number but the ids of a chat, a pick and a kind. The store gives a row's `n` as its `id` (`seq` for a
 // diagnostic), and a chat's UUID, 16 bytes in the file, as text.
 //
 // One form of each statement for SQLite and MariaDB (docs/design.md, "The
 // database"; lead, ec-dwjz, R2). Every statement, now and later, keeps
 // these rules:
-// - No `update ... returning` (MariaDB refuses it). A write that needs the
-//   rows that it changes first selects their keys (and what it gives back)
-//   with the update's conditions, the dialect's `forUpdate` after the
-//   select's text,
-//   then updates by those keys, both in one transaction.
-// - No scalar `min(a, b)` or `max(a, b)`: a `case`, null when either side
-//   is null, as SQLite's functions give.
+// - A write is plain: an insert, or an update or a delete by its key, with
+//   bound values and no expression on a stored column. A rule of a row
+//   that changes (a state, a count, a test of the row) is a pure function
+//   of the core (`@everchat/core/rules`, `@everchat/core/wake`), which the
+//   store calls between the read of the row by its key and the update of
+//   the columns that changed (`transition`), under the chat's lock.
+// - No `update ... returning` (MariaDB refuses it).
 // - A list of pairs is `(a, b) in ((?, ?), ...)`, not `in (values ...)`.
 // - A `sum` is cast to a whole number (`cast(... as signed)`): MariaDB's is
 //   a decimal.
-// - No `set` reads a column that an earlier assignment of the same `set`
-//   wrote: SQLite reads the old row, MariaDB the new value. Bind the value
-//   from the selected row, or assign that column last.
+// - A number that the store writes passes the core's check first
+//   (`numberFault`): every store refuses the same numbers, before the
+//   transaction. Those that do not pass it (ec-10.4): the times that the
+//   store reads from its clock and the sizes that it counts from a text;
+//   a diagnostic's `created`, which the logger gives from its clock
+//   (`addDiagnostics`); and a launch's `pid`, from the process
+//   (`LaunchInput`). None comes from a model or a person.
 
 import { Clock, Effect, Exit, Option, Schema } from "effect"
-import { SqlClient, SqlError, type Statement } from "effect/sql"
+import { SqlClient, SqlError } from "effect/sql"
 import {
-  ANSWER_MAX,
   type Answered,
   type Approval,
   type ApprovalAnswer,
@@ -67,18 +70,15 @@ import {
   LaunchLive,
   type Keyed,
   type MadeWake,
-  type Settled,
   type Message,
   type NewCall,
   type NewDiagnostic,
   type NewEvent,
-  type NewImage,
   type NewMessage,
   type NewNode,
   type NewProgram,
   type NoteWrite,
   type OfferWrite,
-  type NewTurn,
   type NewUsage,
   type NewWake,
   NoChat,
@@ -89,8 +89,6 @@ import {
   type Reading,
   SENDER_KEY,
   TOLD,
-  WAIT,
-  WHO_MAX,
   Store,
   StoreError,
   type Turn,
@@ -100,18 +98,19 @@ import {
   type UnsettledWake,
   type View,
   ViewName,
-  WAKE_FAILURES,
-  WAKE_TEXT_MAX,
+  WAIT,
   type Wake,
   type WakeEnd,
   type WakeFilter,
-  WAKE_MISSED_MAX,
   type WakeOf,
   type WakePend,
   type WakeRead,
   type WakeStop,
   WakeWhy
 } from "@everchat/core/store"
+import * as Rules from "@everchat/core/rules"
+import { type CallRow as CallState, type ChatSwitch, firstFault, numberFault, refused, type Ruled, type TurnState } from "@everchat/core/rules"
+import * as Wakes from "@everchat/core/wake"
 
 // Rows, as SQLite gives them
 // --------------------------
@@ -343,13 +342,6 @@ const KEYS_PER_QUERY = 10_000
 export const failed = (op: string) => <A, E, R>(self: Effect.Effect<A, E, R>) =>
   Effect.mapError(self, (cause) => new StoreError({ op, cause }))
 
-// The smaller and the larger of two numbers, null when either is null, as
-// SQLite's `min(a, b)` and `max(a, b)` give (the rule at the store's head).
-const least = (sql: SqlClient.SqlClient, a: Statement.Fragment | number, b: Statement.Fragment | number) =>
-  sql`case when ${a} <= ${b} then ${a} when ${a} > ${b} then ${b} end`
-const greatest = (sql: SqlClient.SqlClient, a: Statement.Fragment | number, b: Statement.Fragment | number) =>
-  sql`case when ${a} >= ${b} then ${a} when ${a} < ${b} then ${b} end`
-
 // The one row of a query that must give one row. None, or more than one, is
 // a defect: a read that lost its chat's `=` could still give the right row
 // first, by the order of the file, and pass.
@@ -408,8 +400,6 @@ const chatOf = (sql: SqlClient.SqlClient, tenant: string, chat: string) =>
 // only place where SQLite and MariaDB differ. A store reads one, at its
 // build (`Dialect`, below), and uses it for all of its life.
 //
-// - `forUpdate`: the text after the `select` of the keys that an `update`
-//   then changes (the rule at the store's head).
 // - `pickOf`: the id of a pick in the shared list, made when it is not
 //   there.
 // - `putView`: a view's row, made or changed by its key `(chat, name)`.
@@ -433,7 +423,6 @@ const chatOf = (sql: SqlClient.SqlClient, tenant: string, chat: string) =>
 //   MariaDB the lease's epoch), and a failure of it writes nothing and
 //   fails the launch or the make.
 export interface Dialect {
-  readonly forUpdate: string
   readonly pickOf: (sql: SqlClient.SqlClient, pick: Pick) => Effect.Effect<number, SqlError.SqlError>
   readonly putView: (sql: SqlClient.SqlClient, row: ViewWrite) => Effect.Effect<void, SqlError.SqlError>
   readonly version: (sql: SqlClient.SqlClient) => Effect.Effect<number, SqlError.SqlError | StoreError>
@@ -979,9 +968,247 @@ export const reading = (sql: SqlClient.SqlClient, dialect: Dialect, { chat: id, 
   }
 }
 
+// The numbers that a write takes (`numberFault` of the core), checked
+// before its transaction: every store refuses the same ones. A number that
+// is only compared (a row's key in a `where`) needs none: no row has it.
+const messageFault = (message: NewMessage) =>
+  firstFault([
+    numberFault("a message's turn", message.turn, "whole"),
+    numberFault("a message's call", message.call, "whole"),
+    ...(message.images ?? []).map((image) => numberFault("a message's image", image, "whole"))
+  ])
+const nodeFault = (node: NewNode) => firstFault([numberFault("a node's level", node.l, "int32"), numberFault("a node's i", node.i, "whole")])
+const usageFault = (usage: NewUsage) =>
+  firstFault([
+    numberFault("a usage's turn", usage.turn, "whole"),
+    numberFault("a usage's node", usage.node?.[0], "whole"),
+    numberFault("a usage's node", usage.node?.[1], "whole"),
+    numberFault("a usage's input", usage.input, "whole"),
+    numberFault("a usage's cache read", usage.cacheRead, "whole"),
+    numberFault("a usage's cache write", usage.cacheWrite, "whole"),
+    numberFault("a usage's output", usage.output, "whole"),
+    numberFault("a usage's searches", usage.searches, "whole"),
+    numberFault("a usage's micros", usage.micros, "whole"),
+    numberFault("a usage's expected", usage.expected, "whole")
+  ])
+
+// The transition
+// --------------
+
+// A table whose rows change by a rule of the core (`transition`): its
+// read of one row by its key, as the rule takes it, and the fields that a
+// rule may change, each with its column. A field that is not here is
+// written once, by the row's insert: a rule that changes one is a defect.
+interface Changing<Row> {
+  readonly table: string
+  // The key: `chat`, a row of the chat by its number (`chat`, `n`);
+  // `tenant`, the chat's own row by its tenant and its id.
+  readonly key: "chat" | "tenant"
+  readonly read: (sql: SqlClient.SqlClient, bound: Bound, n: number) => Effect.Effect<Row | undefined, SqlError.SqlError | Schema.SchemaError>
+  readonly columns: ReadonlyArray<readonly [keyof Row & string, string]>
+}
+
+// A turn's row as its end changes it.
+const TurnStateRow = Schema.Struct({
+  id: Schema.Int,
+  status: Schema.Literals(["running", "done", "stopped", "failed"]),
+  ended: Schema.NullOr(Schema.Int),
+  why: Schema.NullOr(Schema.String)
+})
+const decodeTurnStates = Schema.decodeUnknownEffect(Schema.Array(TurnStateRow))
+
+const CallStateRow = Schema.Struct({ ...CallRow.fields, pgid: Schema.NullOr(Schema.Int) })
+const decodeCallStates = Schema.decodeUnknownEffect(Schema.Array(CallStateRow))
+
+const TURNS: Changing<TurnState> = {
+  table: "everchat_turn",
+  key: "chat",
+  read: (sql, { chat }, n) =>
+    Effect.map(Effect.flatMap(sql.unsafe("select n as id, status, ended, why from everchat_turn where chat = ? and n = ?", [chat, n]), decodeTurnStates), (rows) => rows[0]),
+  columns: [["status", "status"], ["ended", "ended"], ["why", "why"]]
+}
+
+const CALLS: Changing<CallState> = {
+  table: "everchat_call",
+  key: "chat",
+  read: (sql, { chat }, n) =>
+    Effect.map(
+      Effect.flatMap(
+        sql.unsafe(
+          "select n as id, turn, parent, vendor_id as vendorId, fn, input, output, status, size, shown, created, ended, pgid from everchat_call where chat = ? and n = ?",
+          [chat, n]
+        ),
+        decodeCallStates
+      ),
+      (rows) => rows[0]
+    ),
+  columns: [["status", "status"], ["output", "output"], ["size", "size"], ["shown", "shown"], ["pgid", "pgid"], ["ended", "ended"]]
+}
+
+const APPROVALS: Changing<Approval> = {
+  table: "everchat_approval",
+  key: "chat",
+  read: (sql, { chat }, n) => Effect.map(approvalRows(sql, chat, " and a.n = ?", [n]), (rows) => rows[0]),
+  columns: [
+    ["status", "status"],
+    ["who", "who"],
+    ["answer", "answer"],
+    ["answered", "answered"],
+    ["output", "output"],
+    ["ended", "ended"],
+    ["msg", "msg"],
+    ["updated", "updated"]
+  ]
+}
+
+const WAKES: Changing<Wake> = {
+  table: "everchat_wake",
+  key: "chat",
+  read: (sql, { chat }, n) => Effect.map(wakeRows(sql, chat, " and n = ?", [n]), (rows) => rows[0]),
+  columns: [
+    ["due", "due"],
+    ["slot", "slot"],
+    ["pending", "pending"],
+    ["missed", "missed"],
+    ["fired", "fired"],
+    ["lastTurn", "last_turn"],
+    ["settled", "settled"],
+    ["failed", "failed"],
+    ["stopped", "stopped"],
+    ["why", "why"],
+    ["stopCall", "stop_call"],
+    ["updated", "updated"]
+  ]
+}
+
+const ChatSwitchRow = Schema.Struct({ wakeups: Schema.Literals([0, 1]), updated: Schema.Int })
+const decodeSwitches = Schema.decodeUnknownEffect(Schema.Array(ChatSwitchRow))
+
+// The chat's own row, by its tenant and its id: the number is the chat's.
+const CHATS: Changing<ChatSwitch> = {
+  table: "everchat_chat",
+  key: "tenant",
+  read: (sql, { tenant }, id) =>
+    Effect.map(
+      Effect.flatMap(sql`select wakeups, updated from everchat_chat where tenant = ${tenant} and id = ${id}`, decodeSwitches),
+      (rows) => (rows[0] === undefined ? undefined : { wakeups: rows[0].wakeups === 1, updated: rows[0].updated })
+    ),
+  columns: [["wakeups", "wakeups"], ["updated", "updated"]]
+}
+
+// What a transition did: no row of that key (`none`); the rule refused,
+// with the row as it is and the reason (`refused`); or the row changed,
+// from `before` to `row`, as written (`changed`).
+type Moved<Row> =
+  | { readonly _tag: "none" }
+  | { readonly _tag: "refused"; readonly row: Row; readonly why: string }
+  | { readonly _tag: "changed"; readonly before: Row; readonly row: Row }
+
+// A value as a column takes it: a flag as 0 or 1.
+const column = (value: unknown) => (value === true ? 1 : value === false ? 0 : value)
+
+// The one write of a row that changes by a rule (lead, ec-10): only inside
+// the transaction of a write (`writer`), whose first statement locked the
+// chat (the dialect's `beforeWrite`; on SQLite the transaction holds the
+// file). It reads the row by its key, with no lock of its own (the chat's
+// holds it: every write of the chat takes it first), calls the rule, and
+// updates by the key only the columns that changed, as bound values; a rule
+// that changes no column writes nothing. The rule is pure and synchronous.
+// Its time is the clock's after the read (ec-10.4): a read that took a
+// while is judged at the time when its row was known, as an answer at
+// WAIT whose read ends past it expires.
+export const transition = <Row extends object>(
+  sql: SqlClient.SqlClient,
+  bound: Bound,
+  table: Changing<Row>,
+  n: number,
+  rule: (row: Row, at: number) => Ruled<Row>
+) =>
+  Effect.gen(function*() {
+    const row = yield* table.read(sql, bound, n)
+    if (row === undefined) return { _tag: "none" } as Moved<Row>
+    const at = yield* Clock.currentTimeMillis
+    const ruled = rule(row, at)
+    if (ruled._tag === "refused") return { _tag: "refused", row, why: ruled.why } as Moved<Row>
+    const next = ruled.row
+    const after = next as Record<string, unknown>
+    const set = yield* changedColumns(table, row, next)
+    if (set.length > 0) {
+      const key = table.key === "tenant" ? "tenant = ? and id = ?" : "chat = ? and n = ?"
+      yield* sql.unsafe(`update ${table.table} set ${set.map(([, name]) => `${name} = ?`).join(", ")} where ${key}`, [
+        ...set.map(([field]) => column(after[field])),
+        table.key === "tenant" ? bound.tenant : bound.chat,
+        n
+      ])
+    }
+    return { _tag: "changed", before: row, row: next } as Moved<Row>
+  })
+
+// The columns of `table` that a rule changed from `before` to `after`;
+// a rule that changed a field that no column of `columns` names (one that
+// is written once) is a defect.
+const changedColumns = <Row extends object>(table: Changing<Row>, before: Row, after: Row) => {
+  const was = before as Record<string, unknown>
+  const now = after as Record<string, unknown>
+  const fields = new Set<string>(table.columns.map(([field]) => field))
+  const kept = Object.keys(now).find((field) => !fields.has(field) && !Object.is(now[field], was[field]))
+  return kept !== undefined
+    ? Effect.die(new Error(`a rule changed ${kept} of ${table.table}, which is written once`))
+    : Effect.succeed(table.columns.filter(([field]) => !Object.is(now[field], was[field])))
+}
+
+// The most keys of one update of many rows (`transitionAll`): a bound on
+// the statement's values, far under each database's own.
+export const BATCH = 500
+
+// The one write of many rows of a chat that change by one rule (ec-10.6):
+// as `transition`, but over `rows`, which the caller read in the write's
+// transaction with one select of its candidates. The clock is read once,
+// after that read; the rule judges each row in memory; the rows whose
+// changed columns and values are the same go in one update by their keys
+// (`where chat = ? and n in (...)`, bound values), at most BATCH keys each.
+// So a change of many rows is one select and a few updates, whatever its
+// count. It gives the rows that changed, as written, in the order of
+// `rows`; a refused row is left as it is.
+export const transitionAll = <Row extends { readonly id: number }>(
+  sql: SqlClient.SqlClient,
+  bound: Bound,
+  table: Changing<Row>,
+  rows: ReadonlyArray<Row>,
+  rule: (row: Row, at: number) => Ruled<Row>
+) =>
+  Effect.gen(function*() {
+    if (table.key !== "chat") return yield* Effect.die(new Error(`${table.table} changes one row at a time`))
+    const at = yield* Clock.currentTimeMillis
+    const moved: Array<Row> = []
+    const groups = new Map<string, { readonly set: ReadonlyArray<readonly [string, string]>; readonly values: ReadonlyArray<unknown>; readonly keys: Array<number> }>()
+    for (const row of rows) {
+      const ruled = rule(row, at)
+      if (ruled._tag === "refused") continue
+      const set = yield* changedColumns(table, row, ruled.row)
+      moved.push(ruled.row)
+      if (set.length === 0) continue
+      const after = ruled.row as Record<string, unknown>
+      const values = set.map(([field]) => column(after[field]))
+      const key = JSON.stringify([set.map(([, name]) => name), values])
+      const group = groups.get(key) ?? { set, values, keys: [] }
+      group.keys.push(row.id)
+      groups.set(key, group)
+    }
+    for (const { keys, set, values } of groups.values()) {
+      for (let from = 0; from < keys.length; from += BATCH) {
+        const batch = keys.slice(from, from + BATCH)
+        yield* sql.unsafe(
+          `update ${table.table} set ${set.map(([, name]) => `${name} = ?`).join(", ")} where chat = ? and n in (${batch.map(() => "?").join(", ")})`,
+          [...values, bound.chat, ...batch]
+        )
+      }
+    }
+    return moved
+  })
+
 // The store
 // ---------
-
 
 // A new chat of `tenant` (16 bytes), with its first pick: the tenant's row
 // when it is not there (a select, then an insert; never a REPLACE), and the
@@ -1091,17 +1318,6 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   // The chat's row
   // --------------
 
-  const setPick = Effect.fn("Store.setPick")(function*(pick: Pick) {
-    yield* write("transaction", Effect.gen(function*() {
-      const id = yield* pickId(pick)
-      yield* sql`update everchat_chat set pick = ${id}, updated = ${yield* now} where tenant = ${tenant} and id = ${chat}`
-    }))
-  }, failed("setPick"))
-
-  const setGoal = Effect.fn("Store.setGoal")(function*(goal: string | null) {
-    yield* write("statement", sql`update everchat_chat set goal = ${goal === null ? null : goal.toWellFormed()}, updated = ${yield* now} where tenant = ${tenant} and id = ${chat}`)
-  }, failed("setGoal"))
-
   // Each member that another event's transaction also writes has its
   // statements as a step (`...Step`): the member runs its step in a
   // transaction of its own (`write`), and `commit`, `beginTurn`,
@@ -1117,22 +1333,19 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
     yield* write("statement", draftStep(draft))
   }, failed("setDraft"))
 
-  const setTaken = Effect.fn("Store.setTaken")(function*(i: number) {
-    yield* write("statement", takenStep(i))
-  }, failed("setTaken"))
+  // A transition of a row of the chat (`transition`), at the clock's time
+  // after its read.
+  const move = <Row extends object>(table: Changing<Row>, n: number, rule: (row: Row, at: number) => Ruled<Row>) =>
+    transition(sql, { tenant, chat }, table, n, rule)
 
-  // A write of the value that the chat has changes nothing, `updated` too.
+  // A check of the core (`...Fault`) before a write: its fault fails it.
+  const checked = (fault: string | null) => (fault === null ? Effect.void : Effect.fail(new Error(fault)))
+
+  // The chat's switch (`switchWakeups`): a write of the value that the chat
+  // has changes nothing, `updated` too.
   const wakeupsStep = (on: boolean) =>
-    Effect.gen(function*() {
-      const value = on ? 1 : 0
-      const keys = yield* sql<{ id: number }>`
-        select id from everchat_chat where tenant = ${tenant} and id = ${chat} and wakeups <> ${value}${sql.literal(dialect.forUpdate)}`
-      if (keys.length === 0) return false
-      yield* sql`
-        update everchat_chat set wakeups = ${value}, updated = ${yield* now}
-        where tenant = ${tenant} and ${sql.in("id", keys.map((key) => key.id))}`
-      return true
-    })
+    Effect.flatMap(move(CHATS, chat, (row, at) => Rules.switchWakeups(row, on, at)), (moved) =>
+      moved._tag === "none" ? Effect.die(new Error("the store's chat has no row")) : Effect.succeed(moved._tag === "changed"))
 
   const setWakeups = Effect.fn("Store.setWakeups")(function*(on: boolean) {
     return yield* write("transaction", wakeupsStep(on))
@@ -1191,12 +1404,6 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
       return written
     })
 
-  const append = Effect.fn("Store.append")(function*(messages: ReadonlyArray<NewMessage>, given?: string | null) {
-    const key = given ?? null
-    yield* keyCheck(messages, key)
-    return yield* write("transaction", appendStep(messages, key))
-  }, failed("append"))
-
   // The tree
   // --------
 
@@ -1213,33 +1420,11 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
       return written
     })
 
-  const putNodes = Effect.fn("Store.putNodes")(function*(nodes: ReadonlyArray<NewNode>) {
-    return yield* write("transaction", nodesStep(nodes))
-  }, failed("putNodes"))
-
   // The views
   // ---------
 
   const viewStep = (view: View) =>
     Effect.flatMap(now, (at) => dialect.putView(sql, { chat, name: view.name, parts: JSON.stringify(view.parts), batch: view.batch ? 1 : 0, created: at, updated: at }))
-
-  const putView = Effect.fn("Store.putView")(function*(view: View) {
-    yield* write("statement", viewStep(view))
-  }, failed("putView"))
-
-  // The images
-  // ----------
-
-  const putImage = Effect.fn("Store.putImage")(function*(image: NewImage) {
-    return yield* write("transaction", Effect.gen(function*() {
-      const have = yield* sql<{ n: number }>`select n from everchat_image where chat = ${chat} and name = ${image.name}`
-      if (have[0] !== undefined) return have[0].n
-      const n = yield* next(sql, chat, "everchat_image")
-      const { bytes, height, name, source, type, width } = image
-      yield* sql`insert into everchat_image ${sql.insert({ chat, n, name, type, width, height, source, created: yield* now, bytes })}`
-      return n
-    }))
-  }, failed("putImage"))
 
   // The heads
   // ---------
@@ -1253,10 +1438,6 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
       yield* sql`insert into everchat_head ${sql.insert({ chat, n, hash, body, created: yield* now })}`
       return n
     })
-
-  const putHead = Effect.fn("Store.putHead")(function*(body: string) {
-    return yield* write("transaction", headStep(body))
-  }, failed("putHead"))
 
   // The usage
   // ---------
@@ -1287,28 +1468,17 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
       }`
     })
 
-  const addUsage = Effect.fn("Store.addUsage")(function*(usage: NewUsage) {
-    yield* write("transaction", usageStep(usage))
-  }, failed("addUsage"))
-
   // Turns
   // -----
 
-  // The ceiling is checked before the transaction, as `answerApproval`
-  // checks its bounds; the schema's checks are the second guard.
-  const ceilingCheck = (steps: number | null, tokens: number | null) => {
-    const whole = (value: number | null) => value !== null && Number.isSafeInteger(value) && value > 0
-    return (steps === null) !== (tokens === null) || (steps !== null && !(whole(steps) && whole(tokens)))
-      ? Effect.fail(new Error(`a turn's ceiling is both steps and tokens, each a whole number over 0, or neither, not ${steps} steps and ${tokens} tokens`))
-      : Effect.void
-  }
+  // The ceiling is checked before the transaction (`ceilingFault`), as
+  // `answerApproval` checks its bounds.
+  const ceilingCheck = (steps: number | null, tokens: number | null) => checked(Rules.ceilingFault(steps, tokens))
 
   // `pick` null: the launch's, else the chat's, read here.
-  const turnStep = (turn: Omit<NewTurn, "pick"> & { readonly pick: Pick | null }) =>
+  const turnStep = (turn: TurnStart, firstMsg: number) =>
     Effect.gen(function*() {
-      const pick = turn.pick !== null
-        ? yield* pickId(turn.pick)
-        : launch.pick !== undefined
+      const pick = launch.pick !== undefined
         ? yield* pickId(launch.pick)
         : (yield* only(yield* sql<{ pick: number }>`select pick from everchat_chat where tenant = ${tenant} and id = ${chat}`)).pick
       const head = yield* headStep(turn.head)
@@ -1317,11 +1487,10 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
         sql.insert({
           chat,
           n,
-          agent: turn.agent ?? null,
           status: "running",
           pick,
           head,
-          first_msg: turn.firstMsg,
+          first_msg: firstMsg,
           launch: launch.id,
           created: yield* now,
           steps: turn.steps ?? null,
@@ -1331,20 +1500,10 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
       return yield* only(yield* turnRows(sql, chat, " and t.n = ?", [n]))
     })
 
-  const startTurn = Effect.fn("Store.startTurn")(function*(turn: NewTurn) {
-    yield* ceilingCheck(turn.steps ?? null, turn.tokens ?? null)
-    return yield* write("transaction", turnStep(turn))
-  }, failed("startTurn"))
-
+  // The end of a turn that runs (`endTurn`); a turn that has ended, or is
+  // not there, stays as it is.
   const endStep = (id: number, status: "done" | "stopped" | "failed", why: string | null) =>
-    Effect.flatMap(now, (at) =>
-      sql`
-        update everchat_turn set status = ${status}, ended = ${at}, why = ${why === null ? null : why.toWellFormed()}
-        where chat = ${chat} and n = ${id} and status = 'running'`)
-
-  const endTurn = Effect.fn("Store.endTurn")(function*(id: number, status: "done" | "stopped" | "failed", why: string | null = null) {
-    yield* write("statement", endStep(id, status, why))
-  }, failed("endTurn"))
+    Effect.asVoid(move(TURNS, id, (row, at) => Rules.endTurn(row, status, why === null ? null : why.toWellFormed(), at)))
 
   // A turn's items: its own coordinate `n`, from 0 in each turn, as a
   // message's `i` (docs/schema.html, section 1: a key of a chat's own
@@ -1359,6 +1518,7 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
     })
 
   const addTurnItem = Effect.fn("Store.addTurnItem")(function*(turn: number, kind: "user" | "turn" | "back", body: string) {
+    yield* checked(numberFault("a turn", turn, "whole"))
     return yield* write("transaction", itemStep(turn, kind, body))
   }, failed("addTurnItem"))
 
@@ -1385,361 +1545,216 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
       return n
     })
 
+  const callFault = (call: { readonly turn: number; readonly parent?: number | null | undefined }) =>
+    firstFault([numberFault("a call's turn", call.turn, "whole"), numberFault("a call's parent", call.parent, "whole")])
+
   const startCall = Effect.fn("Store.startCall")(function*(call: NewCall) {
+    yield* checked(callFault(call))
     return yield* write("transaction", callStep(call))
   }, failed("startCall"))
 
-  const callEndStep = (id: number, end: CallEnd) =>
-    Effect.gen(function*() {
-      const output = end.output.toWellFormed()
-      const size = bytes(output)
-      yield* sql`
-        update everchat_call set status = ${end.status}, output = ${output}, size = ${size}, shown = ${end.shown ?? size}, pgid = null, ended = ${yield* now}
-        where chat = ${chat} and n = ${id} and status = 'running'`
-    })
+  // The end of a call that runs (`endCall`); a call that has ended, or is
+  // not there, stays as it is.
+  const callEndStep = (id: number, end: CallEnd) => {
+    const output = end.output.toWellFormed()
+    return Effect.asVoid(move(CALLS, id, (row, at) => Rules.endCall(row, { ...end, output }, bytes(output), at)))
+  }
 
   const endCall = Effect.fn("Store.endCall")(function*(id: number, end: CallEnd) {
-    yield* write("statement", callEndStep(id, end))
+    yield* checked(numberFault("a call's shown", end.shown, "whole"))
+    yield* write("transaction", callEndStep(id, end))
   }, failed("endCall"))
 
   const setCallPgid = Effect.fn("Store.setCallPgid")(function*(id: number, pgid: number) {
-    yield* write("statement", sql`update everchat_call set pgid = ${pgid} where chat = ${chat} and n = ${id} and status = 'running'`)
+    yield* checked(numberFault("a process group", pgid, "int32"))
+    yield* write("transaction", move(CALLS, id, (row) => Rules.setPgid(row, pgid)))
   }, failed("setCallPgid"))
 
-  // The approval's `turn`, `fn` and `input` are read from the call's row,
-  // in the transaction that closes it: the call that a yes runs is the
-  // call that was recorded. The select of the close's key names `running`
-  // too, and must find one row, which the close changes by that key.
+  // The approval's `turn`, `fn` and `input` are the call's row's, read in
+  // the transaction that closes it (`pendCall` of the core): the call that a
+  // yes runs is the call that was recorded. The caller's `output` runs only
+  // for a call that may wait (`waitFault` of the core), after the read: a
+  // call that is not there, a program and a call that does not run fail
+  // with their `StoreError`, and never call it.
   const pendCall = Effect.fn("Store.pendCall")(function*(id: number, output: (approval: number) => string) {
     return yield* write("transaction", Effect.gen(function*() {
-      const rows = yield* sql<{ turn: number; parent: number | null; fn: string; input: string; status: string }>`
-        select turn, parent, fn, input, status from everchat_call where chat = ${chat} and n = ${id}`
-      const row = rows[0]
-      if (row === undefined) return yield* Effect.fail(new Error(`the chat has no call ${id}`))
-      if (row.parent === null) return yield* Effect.fail(new Error(`the call ${id} is a program, and only a function's call waits for an answer`))
-      if (row.status !== "running") return yield* Effect.fail(new Error(`the call ${id} is ${row.status}, not running`))
       const n = yield* next(sql, chat, "everchat_approval")
-      const at = yield* now
+      const moved = yield* move(CALLS, id, (row, at) => {
+        const fault = Rules.waitFault(row)
+        if (fault !== null) return refused(fault)
+        const text = output(n).toWellFormed()
+        return Rules.pendCall(row, text, bytes(text), at)
+      })
+      if (moved._tag === "none") return yield* Effect.fail(new Error(`the chat has no call ${id}`))
+      if (moved._tag === "refused") return yield* Effect.fail(new Error(moved.why))
+      const made = Rules.newApproval(moved.before, n, moved.row.ended!)
       yield* sql`insert into everchat_approval ${
-        sql.insert({ chat, n, turn: row.turn, call: id, fn: row.fn, input: row.input, status: "pending", created: at, updated: at })
+        sql.insert({ chat, n, turn: made.turn, call: made.call, fn: made.fn, input: made.input, status: made.status, created: made.created, updated: made.updated })
       }`
-      const text = output(n).toWellFormed()
-      const size = bytes(text)
-      const key = yield* Effect.flatMap(
-        sql<{ n: number }>`select n from everchat_call where chat = ${chat} and n = ${id} and status = 'running'${sql.literal(dialect.forUpdate)}`,
-        only
-      )
-      yield* sql`
-        update everchat_call set status = 'pending', output = ${text}, size = ${size}, shown = ${size}, pgid = null, ended = ${at}
-        where chat = ${chat} and n = ${key.n}`
       return n
     }))
   }, failed("pendCall"))
 
-  // The approvals' changes. Each reads the time once, and each update, or
-  // the select of the keys that it changes, names the state that it
-  // changes from, so that a row changes only by rule 2 (docs/schema.html,
-  // everchat_approval) even when two writers race. The rows that an update
-  // changed are read again, in the same transaction.
-  const approvalsIn = (ns: ReadonlyArray<number>) =>
-    ns.length === 0 ? Effect.succeed([]) : approvalRows(sql, chat, ` and a.n in (${ns.map(() => "?").join(", ")}) order by a.n`, ns)
-  const oneApproval = (n: number) => Effect.map(approvalRows(sql, chat, " and a.n = ?", [n]), (rows) => Option.fromUndefinedOr(rows[0]))
+  // The approvals' changes (the rules of `@everchat/core/rules`), each a
+  // transition of the row by its key. A change of many rows
+  // (`expireApprovals`, `cutApprovals`) reads its candidates whole with one
+  // select by the index (chat, status, created) (`where`, after the chat),
+  // then changes them with `transitionAll`; the rule is the final check of
+  // each row. The rows are read whole, not only the rule's columns: each
+  // candidate is a row that changes, and the caller gets it whole (the
+  // notes of `approval.ts`), so a narrower select would read the same rows
+  // again. The order of their ids is made in memory, so that the plan
+  // stays the index's range.
+  const moveAll = (where: string, params: ReadonlyArray<number>, rule: (row: Approval, at: number) => Ruled<Approval>) =>
+    Effect.gen(function*() {
+      const rows = (yield* approvalRows(sql, chat, where, params)).sort((a, b) => a.id - b.id)
+      return yield* transitionAll(sql, { tenant, chat }, APPROVALS, rows, rule)
+    })
 
   // The bounds are checked before the transaction: a value out of them
   // writes nothing. An approval that has waited more than `WAIT` is expired
   // here, at its answer, with no timer.
-  const answerApproval = Effect.fn("Store.answerApproval")(function*(n: number, answer: ApprovalAnswer) {
-    const who = answer.who.toWellFormed()
-    const text = answer.text === undefined || answer.text === null ? null : answer.text.toWellFormed()
-    if (who.length < 1 || who.length > WHO_MAX) {
-      return yield* Effect.fail(new Error(`who answers is a text of 1 to ${WHO_MAX} characters, not ${who.length}`))
-    }
-    if (text !== null && text.length > ANSWER_MAX) {
-      return yield* Effect.fail(new Error(`an answer's text has at most ${ANSWER_MAX} characters, not ${text.length}`))
-    }
+  const answerApproval = Effect.fn("Store.answerApproval")(function*(n: number, given: ApprovalAnswer) {
+    const who = given.who.toWellFormed()
+    const text = given.text === undefined || given.text === null ? null : given.text.toWellFormed()
+    yield* checked(Rules.answerFault(who, text))
     return yield* write("transaction", Effect.gen(function*() {
-      const found = yield* oneApproval(n)
-      if (Option.isNone(found)) return { _tag: "none" } as Answered
-      const row = found.value
-      if (row.status !== "pending") return { _tag: "closed", approval: row } as Answered
-      const at = yield* now
-      if (at - row.created > WAIT) {
-        yield* sql`
-          update everchat_approval set status = 'expired', answered = ${at}, updated = ${at}
-          where chat = ${chat} and n = ${n} and status = 'pending'`
-        return { _tag: "expired", approval: Option.getOrThrow(yield* oneApproval(n)) } as Answered
+      const moved = yield* move(APPROVALS, n, (row, at) => Rules.answer(row, { yes: given.yes, who, text }, at))
+      switch (moved._tag) {
+        case "none":
+          return { _tag: "none" } as Answered
+        case "refused":
+          return { _tag: "closed", approval: moved.row } as Answered
+        case "changed":
+          return { _tag: moved.row.status === "expired" ? "expired" : "answered", approval: moved.row } as Answered
       }
-      yield* sql`
-        update everchat_approval set status = ${answer.yes ? "yes" : "no"}, who = ${who}, answer = ${text}, answered = ${at}, updated = ${at}
-        where chat = ${chat} and n = ${n} and status = 'pending'`
-      return { _tag: "answered", approval: Option.getOrThrow(yield* oneApproval(n)) } as Answered
     }))
   }, failed("answerApproval"))
 
+  // Only the pending rows made before the cutoff (`WAIT` before now, a
+  // bound value) are read, by the index's range (ec-10.4, ec-10.6): a
+  // fresh approval costs the expiry nothing, under the chat's lock. The
+  // rule `expire` judges each at the clock's time after the read; all of
+  // them go in one update (`transitionAll`).
   const expireApprovals = Effect.fn("Store.expireApprovals")(function*() {
-    return yield* write("transaction", Effect.gen(function*() {
-      const at = yield* now
-      const changed = (yield* sql<{ n: number }>`
-        select n from everchat_approval
-        where chat = ${chat} and status = 'pending' and ${at} - created > ${WAIT}${sql.literal(dialect.forUpdate)}`).map((row) => row.n)
-      if (changed.length > 0) {
-        yield* sql`
-          update everchat_approval set status = 'expired', answered = ${at}, updated = ${at}
-          where chat = ${chat} and ${sql.in("n", changed)}`
-      }
-      return yield* approvalsIn(changed)
-    }))
+    return yield* write("transaction", Effect.flatMap(now, (at) => moveAll(" and a.status = 'pending' and a.created < ?", [at - WAIT], Rules.expire)))
   }, failed("expireApprovals"))
 
   const startApproval = Effect.fn("Store.startApproval")(function*(n: number) {
-    return yield* write("transaction", Effect.gen(function*() {
-      const at = yield* now
-      const changed = yield* sql<{ n: number }>`
-        select n from everchat_approval where chat = ${chat} and n = ${n} and status = 'yes'${sql.literal(dialect.forUpdate)}`
-      if (changed.length === 0) return Option.none<Approval>()
-      yield* sql`
-        update everchat_approval set status = 'running', updated = ${at}
-        where chat = ${chat} and ${sql.in("n", changed.map((row) => row.n))}`
-      return yield* oneApproval(n)
-    }))
+    return yield* write("transaction", Effect.map(move(APPROVALS, n, Rules.startApproval), (moved) => (moved._tag === "changed" ? Option.some(moved.row) : Option.none<Approval>())))
   }, failed("startApproval"))
 
   const endApproval = Effect.fn("Store.endApproval")(function*(n: number, end: ApprovalEnd) {
-    return yield* write("transaction", Effect.gen(function*() {
-      const at = yield* now
-      const changed = yield* sql<{ n: number }>`
-        select n from everchat_approval where chat = ${chat} and n = ${n} and status = 'running'${sql.literal(dialect.forUpdate)}`
-      if (changed.length === 0) return Option.none<Approval>()
-      yield* sql`
-        update everchat_approval set status = ${end.status}, output = ${end.output.toWellFormed()}, ended = ${at}, updated = ${at}
-        where chat = ${chat} and ${sql.in("n", changed.map((row) => row.n))}`
-      return yield* oneApproval(n)
-    }))
+    const output = end.output.toWellFormed()
+    return yield* write(
+      "transaction",
+      Effect.map(move(APPROVALS, n, (row, at) => Rules.endApproval(row, { status: end.status, output }, at)), (moved) =>
+        moved._tag === "changed" ? Option.some(moved.row) : Option.none<Approval>())
+    )
   }, failed("endApproval"))
 
   const cutApprovals = Effect.fn("Store.cutApprovals")(function*(output: string) {
-    return yield* write("transaction", Effect.gen(function*() {
-      const at = yield* now
-      const changed = (yield* sql<{ n: number }>`
-        select n from everchat_approval where chat = ${chat} and status = 'running'${sql.literal(dialect.forUpdate)}`).map((row) => row.n)
-      if (changed.length > 0) {
-        yield* sql`
-          update everchat_approval set status = 'cut', output = ${output.toWellFormed()}, ended = ${at}, updated = ${at}
-          where chat = ${chat} and ${sql.in("n", changed)}`
-      }
-      return yield* approvalsIn(changed)
-    }))
+    const text = output.toWellFormed()
+    return yield* write(
+      "transaction",
+      moveAll(" and a.status = 'running'", [], (row, at) => Rules.endApproval(row, { status: "cut", output: text }, at))
+    )
   }, failed("cutApprovals"))
 
   // The message is the chat's own: the reference (chat, msg) refuses
   // another chat's.
   const tellStep = (n: number, msg: number) =>
-    Effect.gen(function*() {
-      const found = yield* oneApproval(n)
-      if (Option.isNone(found)) return yield* Effect.fail(new Error(`the chat has no approval ${n}`))
-      const row = found.value
-      if (!TOLD.includes(row.status)) return yield* Effect.fail(new Error(`the approval ${n} is ${row.status}, and has no end to tell`))
-      if (row.msg !== null) return yield* Effect.fail(new Error(`the approval ${n} was told already, at message ${row.msg}`))
-      const key = yield* Effect.flatMap(
-        sql<{ n: number }>`
-          select n from everchat_approval
-          where chat = ${chat} and n = ${n} and msg is null and ${sql.in("status", TOLD)}${sql.literal(dialect.forUpdate)}`,
-        only
-      )
-      yield* sql`update everchat_approval set msg = ${msg}, updated = ${yield* now} where chat = ${chat} and n = ${key.n}`
-    })
-
-  const tellApproval = Effect.fn("Store.tellApproval")(function*(n: number, msg: number) {
-    yield* write("transaction", tellStep(n, msg))
-  }, failed("tellApproval"))
+    Effect.flatMap(move(APPROVALS, n, (row, at) => Rules.tellApproval(row, msg, at)), (moved) =>
+      moved._tag === "none"
+        ? Effect.fail(new Error(`the chat has no approval ${n}`))
+        : moved._tag === "refused"
+        ? Effect.fail(new Error(moved.why))
+        : Effect.void)
 
   // Wake-ups
   // --------
 
-  // The text's bounds are checked before the transaction, as
-  // `answerApproval` checks its own: a text out of them writes nothing.
-  // The active rows are counted in the transaction of the insert. The store
-  // computes no slot: `due` is the `first` that the caller gives.
+  // The make (`newWake` of the core): its text and numbers are checked
+  // before the transaction (`makeFault`), as `answerApproval` checks its
+  // own: a value out of them writes nothing. The active rows are counted in
+  // the transaction of the insert. The store computes no slot: `due` is the
+  // `first` that the caller gives.
   const makeWake = Effect.fn("Store.makeWake")(function*(wake: NewWake, limit: number) {
     const text = wake.text.toWellFormed()
-    if (text.length < 1 || text.length > WAKE_TEXT_MAX) {
-      return yield* Effect.fail(new Error(`a wake-up's text is a text of 1 to ${WAKE_TEXT_MAX} characters, not ${text.length}`))
-    }
+    yield* checked(Wakes.makeFault(wake, text))
     return yield* write("transaction", Effect.gen(function*() {
       const [active] = yield* sql<{ n: number }>`select count(*) as n from everchat_wake where chat = ${chat} and stopped is null`
-      if (active!.n >= limit) return { _tag: "full" } as MadeWake
+      if (Wakes.full(active!.n, limit)) return { _tag: "full" } as MadeWake
       const n = yield* next(sql, chat, "everchat_wake")
-      const at = yield* now
+      const row = Wakes.newWake({ ...wake, text, cron: wake.cron === undefined || wake.cron === null ? null : wake.cron.toWellFormed(), zone: wake.zone.toWellFormed() }, n, yield* now)
       yield* sql`insert into everchat_wake ${
         sql.insert({
           chat,
           n,
-          text,
-          cron: wake.cron === undefined || wake.cron === null ? null : wake.cron.toWellFormed(),
-          at: wake.at ?? null,
-          zone: wake.zone.toWellFormed(),
-          first: wake.first,
-          turn: wake.turn ?? null,
-          call: wake.call ?? null,
-          due: wake.first,
-          created: at,
-          updated: at
+          text: row.text,
+          cron: row.cron,
+          at: row.at,
+          zone: row.zone,
+          first: row.first,
+          turn: row.turn,
+          call: row.call,
+          due: row.due,
+          created: row.created,
+          updated: row.updated
         })
       }`
-      const [made] = yield* wakeRows(sql, chat, " and n = ?", [n])
-      return { _tag: "made", wake: made! } as MadeWake
+      return { _tag: "made", wake: row } as MadeWake
     }))
   }, failed("makeWake"))
 
-  // The firer's write. Each condition is in the select of the row's key
-  // (the row active, the chat's wake-ups on, the slot after `slot` and
-  // after the waiting `pending`), and the update by that key follows in the
-  // same transaction, so no write comes between the test and the write; a
-  // row that fails one is left as it was, and the answer is false. The
-  // row's check (`pending > slot`) stays the second guard. `missed` is
-  // assigned before `pending`, so it reads the old `pending` on both
-  // databases. Its two minimums are `case`s: null when either side is
-  // null, as SQLite's `min` gives.
+  // The firer's write (`pend` of the core), with the chat's switch read in
+  // the same transaction, after the chat's lock; a row that the rule
+  // refuses is left as it was, and the answer is false.
   const pendWake = Effect.fn("Store.pendWake")(function*(n: number, pend: WakePend) {
+    yield* checked(Wakes.pendFault(pend))
     return yield* write("transaction", Effect.gen(function*() {
-      const changed = yield* sql<{ n: number }>`
-        select n from everchat_wake
-        where chat = ${chat} and n = ${n} and stopped is null
-          and exists (select 1 from everchat_chat where id = ${chat} and wakeups = 1)
-          and (slot is null or ${pend.pending} > slot) and (pending is null or ${pend.pending} > pending)${sql.literal(dialect.forUpdate)}`
-      if (changed.length === 0) return false
-      yield* sql`
-        update everchat_wake
-        set missed = case when pending is null then ${least(sql, pend.missed, WAKE_MISSED_MAX)}
-                          else ${least(sql, sql`missed + 1 + ${pend.missed}`, WAKE_MISSED_MAX)} end,
-            pending = ${pend.pending}, due = ${pend.due}, updated = ${yield* now}
-        where chat = ${chat} and ${sql.in("n", changed.map((row) => row.n))}`
-      return true
+      const on = yield* CHATS.read(sql, { tenant, chat }, chat)
+      if (on === undefined) return yield* Effect.die(new Error("the store's chat has no row"))
+      const moved = yield* move(WAKES, n, (row, at) => Wakes.pend(row, on.wakeups, pend, at))
+      return moved._tag === "changed"
     }))
   }, failed("pendWake"))
 
-  // An offer's write, in its transaction (a savepoint inside it), as
-  // `tellApproval` is: the row is read and tested first, and the select of
-  // its key names the same conditions and must find one row, which the
-  // update then changes by that key. It writes only the
-  // row's own columns, and no check of the table refuses them for a row
-  // that `pendingWake` gave (docs/wakeups.md, section 2; lead, ec-e75r,
-  // D1), the row read with the same lock held:
-  // - `(stopped is null) = (why is null)`: a reminder sets both.
-  // - `stop_call is null or (why is not null and why = 'unwake')`: an
-  //   active row has no `stop_call` (only `unwake` sets it, and stops the
-  //   row).
-  // - `stopped is null or (due is null and pending is null)`: a reminder
-  //   that stops clears both, and `missed`, as a stop does, also when the
-  //   firer gave it a `due` or a newer slot waits: a reminder has one slot
-  //   (lead, ec-muncvc, ruling 4a); a routine does not stop.
-  // - `pending is null or slot is null or pending > slot`: `slot` becomes
-  //   `read.pending`; the fire goes (`pending` null), or a newer slot
-  //   waits, which is after `read.pending`, since a `pendWake` takes only a
-  //   slot after the waiting one.
-  // - `last_turn is not null or settled = 1`: `last_turn` is `turn`, which
-  //   the offer wrote before (its reference to the chat's turn holds).
-  // - `missed`, `fired`, `failed` 0 or more: `fired` grows, `missed` goes no
-  //   lower than 0, `failed` is not written.
-  // - The guards: no column of the make, nor the chat or `n`, is written.
+  // An offer's write, in its transaction (`fire` of the core): a row that
+  // the rule refuses, or that is not there, fails the offer's commit.
   const fireStep = (n: number, turn: number, read: WakeRead) =>
-    Effect.gen(function*() {
-      const [row] = yield* wakeRows(sql, chat, " and n = ?", [n])
-      if (row === undefined) return yield* Effect.fail(new Error(`the chat has no wake-up ${n}`))
-      if (row.stopped !== null) return yield* Effect.fail(new Error(`the wake-up ${n} stopped, and has no fire`))
-      if (!row.settled) return yield* Effect.fail(new Error(`the wake-up ${n}'s last fire is not settled`))
-      if (row.pending === null || row.pending < read.pending || (row.slot !== null && read.pending <= row.slot)) {
-        return yield* Effect.fail(new Error(`the wake-up ${n} has no fire of the slot ${read.pending} waiting`))
-      }
-      const at = yield* now
-      const key = yield* Effect.flatMap(
-        sql<{ n: number }>`
-          select n from everchat_wake
-          where chat = ${chat} and n = ${n} and stopped is null and settled = 1
-            and pending >= ${read.pending} and (slot is null or ${read.pending} > slot)${sql.literal(dialect.forUpdate)}`,
-        only
-      )
-      yield* sql`
-        update everchat_wake
-        set slot = ${read.pending}, fired = fired + 1, last_turn = ${turn}, settled = 0,
-            missed = case when cron is null or pending = ${read.pending} then 0
-                          when missed >= ${WAKE_MISSED_MAX} then missed
-                          else ${greatest(sql, sql`missed - ${read.missed} - 1`, 0)} end,
-            pending = case when cron is null or pending = ${read.pending} then null else pending end,
-            due = case when cron is null then null else due end,
-            stopped = case when cron is null then ${at} end,
-            why = case when cron is null then 'fired' end,
-            updated = ${at}
-        where chat = ${chat} and n = ${key.n}`
-    })
+    Effect.flatMap(move(WAKES, n, (row, at) => Wakes.fire(row, turn, read, at)), (moved) =>
+      moved._tag === "none"
+        ? Effect.fail(new Error(`the chat has no wake-up ${n}`))
+        : moved._tag === "refused"
+        ? Effect.fail(new Error(moved.why))
+        : Effect.void)
 
-  const fireWake = Effect.fn("Store.fireWake")(function*(n: number, turn: number, read: WakeRead) {
-    yield* write("transaction", fireStep(n, turn, read))
-  }, failed("fireWake"))
-
-  // The firer's count of a wake turn's end (docs/wakeups.md, section 7): a
-  // transaction of its own, or a savepoint in a note's (the stop at
-  // `WAKE_FAILURES`), as `tellApproval` is. The select of the row's key
-  // holds its tests (the row's `last_turn` is `turn`, its end not counted),
-  // so a late or a second settle changes nothing. The stop is in the same
-  // update: when `end` is `failed` and the count reaches
-  // `WAKE_FAILURES`, an active row stops, why `failed`, with nothing left
-  // to fire, which the check `stopped is null or (due is null and pending
-  // is null)` asks for; a stopped row keeps its first `stopped` and `why`.
-  // The row's tests are in the select of its key, with its `failed` and
-  // `stopped`; the update by that key follows in the same transaction, and
-  // binds the new `failed` and whether the row stops, both from the
-  // selected row: the update reads no column that it writes (the rule at
-  // the store's head), and the answer tells whether this call stopped it.
-  // The chat's switch is not read (lead, ec-hvsq7, M13).
+  // The firer's count of a wake turn's end (`settle` of the core): a
+  // transaction of its own, or a step of a note's. A late or a second settle
+  // changes nothing; the answer tells whether it counted the end.
   const settleStep = (n: number, turn: number, end: WakeEnd) =>
-    Effect.gen(function*() {
-      if (end !== "done" && end !== "failed" && end !== "kept") return yield* Effect.die(new Error(`a wake turn's end is done, failed or kept, not ${String(end)}`))
-      const [row] = yield* sql<{ n: number; failed: number; stopped: number | null }>`
-        select n, failed, stopped from everchat_wake
-        where chat = ${chat} and n = ${n} and last_turn = ${turn} and settled = 0${sql.literal(dialect.forUpdate)}`
-      if (row === undefined) return { settled: false, stopped: false } satisfies Settled
-      const at = yield* now
-      const failed = end === "done" ? 0 : end === "failed" ? row.failed + 1 : row.failed
-      const stops = row.stopped === null && end === "failed" && failed >= WAKE_FAILURES
-      const stop = stops ? sql`, due = null, pending = null, missed = 0, why = 'failed', stopped = ${at}` : sql.literal("")
-      yield* sql`
-        update everchat_wake set failed = ${failed}, settled = 1${stop}, updated = ${at}
-        where chat = ${chat} and n = ${row.n}`
-      return { settled: true, stopped: stops } satisfies Settled
-    })
+    Effect.map(move(WAKES, n, (row, at) => Wakes.settle(row, turn, end, at)), (moved) => moved._tag === "changed")
+
+  const endCheck = (end: WakeEnd) =>
+    end !== "done" && end !== "failed" && end !== "kept" ? Effect.die(new Error(`a wake turn's end is done, failed or kept, not ${String(end)}`)) : Effect.void
 
   const settleWake = Effect.fn("Store.settleWake")(function*(n: number, turn: number, end: WakeEnd) {
-    if (end !== "done" && end !== "failed" && end !== "kept") return yield* Effect.die(new Error(`a wake turn's end is done, failed or kept, not ${String(end)}`))
+    yield* endCheck(end)
     return yield* write("transaction", settleStep(n, turn, end))
   }, failed("settleWake"))
 
-  // A stop by the model (`unwake`, with its call) or by the person: a
-  // transaction of its own, or a savepoint in a note's. The select of the
-  // row's key holds its test (the row active), and the update by that key
-  // follows; a row that is not active is left as it was, and the answer is
-  // false. A call goes only with
-  // `unwake` (the check `stop_call is null or (why is not null and why =
-  // 'unwake')` is the second guard).
+  // A stop by the model (`unwake`, with its call) or by the person (`stop`
+  // of the core): a transaction of its own, or a step of a note's. A row
+  // that is not active, or not there, is left as it was, and the answer is
+  // false.
   const stopCheck = (why: WakeStop, call: number | null) =>
     why !== "unwake" && why !== "person"
       ? Effect.die(new Error(`a wake-up is stopped by unwake or the person, not ${String(why)}`))
-      : why === "person" && call !== null
-      ? Effect.fail(new Error("the person's stop of a wake-up has no call"))
-      : Effect.void
+      : checked(Wakes.stopFault(why, call))
 
   const stopStep = (n: number, why: WakeStop, call: number | null) =>
-    Effect.gen(function*() {
-      const at = yield* now
-      const changed = yield* sql<{ n: number }>`
-        select n from everchat_wake where chat = ${chat} and n = ${n} and stopped is null${sql.literal(dialect.forUpdate)}`
-      if (changed.length === 0) return false
-      yield* sql`
-        update everchat_wake
-        set stopped = ${at}, why = ${why}, stop_call = ${call}, due = null, pending = null, missed = 0, updated = ${at}
-        where chat = ${chat} and ${sql.in("n", changed.map((row) => row.n))}`
-      return true
-    })
+    Effect.map(move(WAKES, n, (row, at) => Wakes.stop(row, why, call, at)), (moved) => moved._tag === "changed")
 
   const stopWake = Effect.fn("Store.stopWake")(function*(n: number, why: WakeStop, call: number | null = null) {
     yield* stopCheck(why, call)
@@ -1776,10 +1791,6 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
       return n
     })
 
-  const addEvent = Effect.fn("Store.addEvent")(function*(event: NewEvent) {
-    return yield* write("transaction", eventStep(event))
-  }, failed("addEvent"))
-
   // The writes of one event
   // -----------------------
 
@@ -1798,6 +1809,7 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
           if (turn === null) return yield* Effect.die(new Error("a wake-up's fire is the write of an offer, which starts a turn"))
           return yield* fireStep(own.wake, turn, own.read)
         case "settleWake":
+          yield* endCheck(own.end)
           yield* settleStep(own.wake, own.turn, own.end)
           return
         case "stopWake":
@@ -1813,7 +1825,7 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   // A turn and its `start` event, as steps.
   const beginStep = (start: TurnStart, firstMsg: number) =>
     Effect.gen(function*() {
-      const turn = yield* turnStep({ ...start, firstMsg, pick: null })
+      const turn = yield* turnStep(start, firstMsg)
       return { turn, n: yield* eventStep({ type: "start", turn: turn.id }) }
     })
 
@@ -1837,7 +1849,16 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   const commit = Effect.fn("Store.commit")(function*(change: Change) {
     const event = change.event
     yield* as("append")(keyCheck(change.messages, change.key))
+    yield* as("append")(checked(firstFault(change.messages.map(messageFault))))
+    yield* as("putNodes")(checked(firstFault(change.nodes.map(nodeFault))))
+    yield* as("addUsage")(checked(firstFault(change.usage.map(usageFault))))
     if (event !== null && event._tag !== "logged" && event.turn !== null) yield* as("startTurn")(ceilingCheck(event.turn.steps ?? null, event.turn.tokens ?? null))
+    if (event !== null && event._tag === "offered" && event.write._tag === "fireWake") yield* as("fireWake")(checked(Wakes.readFault(event.write.read)))
+    for (const then of event !== null && event._tag === "logged" ? event.then : []) {
+      if (then._tag === "addUsage") yield* as("addUsage")(checked(usageFault(then.usage)))
+      if (then._tag === "addTurnItem") yield* as("addTurnItem")(checked(numberFault("a turn", then.turn, "whole")))
+      if (then._tag === "endCall") yield* as("endCall")(checked(numberFault("a call's shown", then.end.shown, "whole")))
+    }
     return yield* write("transaction", Effect.gen(function*() {
       const written = change.messages.length === 0 && change.key === null ? [] : yield* as("append")(appendStep(change.messages, change.key))
       if (written[0] !== undefined && change.from !== undefined && written[0].i !== change.from) {
@@ -1853,7 +1874,7 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
       const pages = Effect.forEach(written, (message) => event1({ type: "message", msg: message.i, msgLast: message.i }))
       const begin = (start: TurnStart, first: number) =>
         Effect.gen(function*() {
-          const begun = yield* as("startTurn")(turnStep({ ...start, firstMsg: first, pick: null }))
+          const begun = yield* as("startTurn")(turnStep(start, first))
           turn = begun
           events.push(yield* event1({ type: "start", turn: begun.id }))
           return begun.id
@@ -1904,10 +1925,23 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
 
   const beginTurn = Effect.fn("Store.beginTurn")(function*(start: TurnStart, firstMsg: number) {
     yield* ceilingCheck(start.steps ?? null, start.tokens ?? null)
+    yield* checked(numberFault("a turn's first message", firstMsg, "whole"))
     return yield* write("transaction", beginStep(start, firstMsg))
   }, failed("beginTurn"))
 
+  // The cut turn's `start` (`resumeTurn`), after a check of its row: a
+  // turn that is not there, or does not run, fails, and nothing is written.
+  const resumeTurn = Effect.fn("Store.resumeTurn")(function*(turn: number) {
+    return yield* write("transaction", Effect.gen(function*() {
+      const row = yield* TURNS.read(sql, { tenant, chat }, turn)
+      if (row === undefined) return yield* Effect.fail(new Error(`the chat has no turn ${turn}`))
+      yield* checked(Rules.resumeFault(row))
+      return yield* eventStep({ type: "start", turn })
+    }))
+  }, failed("resumeTurn"))
+
   const startProgram = Effect.fn("Store.startProgram")(function*(program: NewProgram) {
+    yield* checked(callFault(program))
     return yield* write("transaction", Effect.gen(function*() {
       const id = yield* callStep(program)
       return { id, n: yield* eventStep({ type: "call", turn: program.turn, call: id }) }
@@ -1915,6 +1949,7 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   }, failed("startProgram"))
 
   const takeIn = Effect.fn("Store.takeIn")(function*(turn: number, body: string, last: number) {
+    yield* checked(firstFault([numberFault("a turn", turn, "whole"), numberFault("the last message taken", last, "whole")]))
     return yield* write("transaction", Effect.gen(function*() {
       const n = yield* itemStep(turn, "user", body)
       yield* takenStep(last)
@@ -1957,21 +1992,11 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
     launch,
     commit,
     beginTurn,
+    resumeTurn,
     startProgram,
     takeIn,
-    setPick,
-    setGoal,
     setDraft,
-    setTaken,
     setWakeups,
-    append,
-    putNodes,
-    putView,
-    putImage,
-    putHead,
-    addUsage,
-    startTurn,
-    endTurn,
     addTurnItem,
     startCall,
     endCall,
@@ -1982,13 +2007,10 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
     startApproval,
     endApproval,
     cutApprovals,
-    tellApproval,
     makeWake,
     pendWake,
-    fireWake,
     settleWake,
     stopWake,
-    addEvent,
     addDiagnostics,
     dropDiagnostics
   })

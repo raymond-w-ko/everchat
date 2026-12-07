@@ -12,6 +12,7 @@ import { Effect } from "effect"
 import { Statement } from "effect/sql"
 import { storeLayer } from "../src/sqlite.ts"
 import { type Change, type Options, Store } from "@everchat/core/store"
+import { append } from "./contract/writes.ts"
 
 const [mode, file] = process.argv.slice(2)
 if (mode === undefined || file === undefined) throw new Error("usage: child.ts <mode> <database file>")
@@ -26,7 +27,7 @@ const say = (text: string) => Effect.sync(() => console.log(text))
 const program = Effect.gen(function*() {
   const store = yield* Store
   if (mode === "count") {
-    yield* store.append([{ kind: "user", text: "from the executable" }])
+    yield* append(store, [{ kind: "user", text: "from the executable" }])
     yield* say(`count ${yield* store.count}`)
     return
   }

@@ -49,6 +49,7 @@ import { Sandbox } from "@everchat/core/sandbox"
 import { Chats, Store, StoreError } from "@everchat/core/store"
 import { Turns } from "@everchat/core/turn"
 import { fakeWire, newFile, PICK, reply } from "@everchat/local/testing"
+import { append, startTurn } from "@everchat/sqlite/contract/writes"
 import { chatsLayer } from "@everchat/sqlite/bun"
 import type { Channel } from "./channel.ts"
 import { Host } from "./host.ts"
@@ -320,9 +321,8 @@ const joined = (channel: Channel<LoadedChat>, given: number) =>
 const crashed = (b: Built, pages: number, char: string) =>
   before(b, (store) =>
     Effect.gen(function*() {
-      const [said] = yield* store.append([{ kind: "user", text: "run it" }])
-      const turn = yield* store.startTurn({ pick: PICK, head: JSON.stringify(head(HOSTED)), firstMsg: said!.i })
-      yield* store.addEvent({ type: "start", turn: turn.id })
+      const [said] = yield* append(store, [{ kind: "user", text: "run it" }])
+      const turn = yield* startTurn(store, { head: JSON.stringify(head(HOSTED)), firstMsg: said!.i })
       yield* store.startCall({ turn: turn.id, vendorId: "c1", fn: "run", input: char.repeat(pages * 30_000) })
       return (yield* store.chat).seq
     }))
@@ -528,7 +528,7 @@ test("risk 2 no more: a log that waits for the memory's own lock behind a compac
       m.wait = (op, start, loaded) => {
         if (loaded || start >= t0 + 19_985) return NEARLY
         if (op === "launch") return NEARLY
-        if (op === "addEvent") restarted = true
+        if (op === "resumeTurn") restarted = true
         return restarted ? fill(t0 + 19_990, start) : 0
       }
       return [t0 + 19_985]

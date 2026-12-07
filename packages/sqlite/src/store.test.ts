@@ -28,6 +28,7 @@ import {
   withClock
 } from "../tests/contract/store1.ts"
 import { asUuid, keyedSay, LAUNCH, storeCases2, TENANT_A, TENANT_B } from "../tests/contract/store2.ts"
+import { append, putNodes, putView, startTurn } from "../tests/contract/writes.ts"
 import { readsCases } from "../tests/contract/reads.ts"
 import { SqlClient, Statement } from "effect/sql"
 import * as Database from "./database.ts"
@@ -101,8 +102,8 @@ test("through the store's own connection, a REPLACE of a message, a node and an 
   const errors = await withConnection(file, Effect.gen(function*() {
     const store = yield* Store
     const sql = yield* SqlClient.SqlClient
-    yield* store.append([{ kind: "user", text: "kept" }])
-    yield* store.putNodes([{ l: 0, i: 0, text: "user: kept" }])
+    yield* append(store, [{ kind: "user", text: "kept" }])
+    yield* putNodes(store, [{ l: 0, i: 0, text: "user: kept" }])
     const [chat] = yield* sql<{ id: number; tenant: Uint8Array; uuid: Uint8Array; pick: number }>`select id, tenant, uuid, pick from everchat_chat`
     const { id, pick, tenant, uuid } = chat!
     // No statement of the store writes an event yet: one row, by hand. It
@@ -167,7 +168,7 @@ test("the reads refuse a database of another version of the program", async () =
 
 test("the reads' connection cannot write", async () => {
   const file = newFile()
-  await withStore(file, Store.use((store) => store.append([{ kind: "user", text: "one" }])))
+  await withStore(file, Store.use((store) => append(store, [{ kind: "user", text: "one" }])))
   const failed = await Effect.runPromise(
     Effect.gen(function*() {
       const sql = yield* SqlClient.SqlClient
@@ -327,24 +328,25 @@ test("Chats: an opening interrupted at any point leaves no launch, or one that e
 // Events
 // ------
 
-test("addEvent: one interrupted at any point, with no transaction of the caller's, leaves no row or its whole event; the chat's rows of everchat_event are its seq, and the next event takes seq + 1", async () => {
-  // addEvent is a transaction of its own: its row and the chat's new `seq`
-  // go together. Each round forks a new addEvent in a fiber that yields
+test("resumeTurn: one interrupted at any point, with no transaction of the caller's, leaves no row or its whole event; the chat's rows of everchat_event are its seq, and the next event takes seq + 1", async () => {
+  // resumeTurn is a transaction of its own: its `start` row and the chat's
+  // new `seq` go together. Each round forks a new resumeTurn in a fiber that yields
   // after every three operations (`MaxOpsBeforeYield` 3, the least that
   // lets it run one), and interrupts it after `k` yields of this fiber, from
   // 0 on: the rounds reach each of its yields (before its transaction,
-  // between its select, its insert and its update, at the commit and after
+  // between its reads, its insert and its update, at the commit and after
   // it), until a round in which it ends before the interruption. The
   // statements of bun:sqlite run in one operation, so the points are the
   // same in each run. After each round a second connection reads the chat's
-  // events and its `seq`, and the next addEvent of this fiber takes
+  // events and its `seq`, and the next resumeTurn of this fiber takes
   // `seq + 1`. Without its transaction, a round stops it between its
   // insert and its update, and leaves the row `n` with `seq` at `n - 1`.
   const file = newFile()
   const rounds = await withStore(file, Effect.gen(function*() {
     const store = yield* Store
-    yield* store.append([{ kind: "user", text: "one" }])
-    const event = store.addEvent({ type: "message", msg: 0, msgLast: 0 })
+    // A running turn, whose own `start` is the chat's event 1.
+    const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
+    const event = store.resumeTurn(turn.id)
     const observer = new Sqlite(file, { readonly: true })
     const state = () => ({
       events: (observer.query("select n from everchat_event order by n").all() as Array<{ n: number }>).map((row) => row.n),
@@ -370,14 +372,14 @@ test("addEvent: one interrupted at any point, with no transaction of the caller'
   }))
   const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, k) => from + k)
   // Each round: the events run from 1 to seq with no gap, the interrupted
-  // addEvent wrote its whole event or nothing, and the next one is seq + 1.
+  // resumeTurn wrote its whole event or nothing, and the next one is seq + 1.
   expect(rounds.filter((round) => round.events.join() !== range(1, round.seq).join() || round.seq - round.before > 1 || round.next !== round.seq + 1))
     .toEqual([])
   // The rounds reach both sides of the commit: the first stops it before
   // its transaction, many stop it inside, which writes nothing, some stop
   // it after its commit, and the last lets it end.
   const interrupted = rounds.filter((round) => !round.ended)
-  expect(rounds[0]).toMatchObject({ ended: false, before: 0, seq: 0 })
+  expect(rounds[0]).toMatchObject({ ended: false, before: 1, seq: 1 })
   expect(interrupted.filter((round) => round.seq === round.before).length).toBeGreaterThan(20)
   expect(interrupted.filter((round) => round.seq === round.before + 1).length).toBeGreaterThan(0)
   expect(rounds.at(-1)).toMatchObject({ ended: true })
@@ -474,15 +476,15 @@ test("the limit store: under a write lock that another connection holds, a write
   const got = await Effect.runPromise(Effect.gen(function*() {
     const store = yield* Store
     const other = holdLock(file)
-    const write = yield* timedError(store.setGoal("mine"))
-    const append = yield* timedError(store.append([{ kind: "user", text: "mine" }]))
+    const write = yield* timedError(store.setDraft("mine"))
+    const appended = yield* timedError(append(store, [{ kind: "user", text: "mine" }]))
     other.run("rollback")
     other.close()
-    return { write, append, goal: (yield* store.chat).goal, count: yield* store.count }
+    return { write, append: appended, draft: (yield* store.chat).draft, count: yield* store.count }
   }).pipe(Effect.provide(limited(file))))
-  waitedLimit(got.write, "setGoal")
-  waitedLimit(got.append, "append")
-  expect(got.goal).toBeNull()
+  waitedLimit(got.write, "setDraft")
+  waitedLimit(got.append, "commit")
+  expect(got.draft).toBeNull()
   expect(got.count).toBe(0)
   expect(rows(file, "select count(*) as n from everchat_msg")).toEqual([{ n: 0 }])
 })
@@ -513,22 +515,22 @@ test("the limit store: when the lock is free again, the next call of the same st
   const got = await Effect.runPromise(Effect.gen(function*() {
     const store = yield* Store
     const other = holdLock(file)
-    const failed = yield* timedError(store.setGoal("mine"))
+    const failed = yield* timedError(store.setDraft("mine"))
     other.run("rollback")
     other.close()
-    yield* store.setGoal("next")
+    yield* store.setDraft("next")
     yield* store.commit(change({ messages: [{ kind: "user", text: "next" }], event: { _tag: "logged", then: [] } }))
     const snapshot = yield* store.snapshot(store.chat)
-    return { failed, goal: snapshot.goal, count: yield* store.count }
+    return { failed, draft: snapshot.draft, count: yield* store.count }
   }).pipe(Effect.provide(limited(file))))
-  waitedLimit(got.failed, "setGoal")
+  waitedLimit(got.failed, "setDraft")
   // Each of the three calls waited for no lock, and that is proved with no
   // clock: the lock is free before the first, and no other connection has
   // the file open, so a wait could end only at store, with StoreError, and
-  // the run would fail. The write and the transaction ran (the goal, the
+  // the run would fail. The write and the transaction ran (the draft, the
   // count). No bound of time is put on them: a write's time is the disk's,
   // and on a loaded machine that is not short.
-  expect(got.goal).toBe("next")
+  expect(got.draft).toBe("next")
   expect(got.count).toBe(1)
 })
 
@@ -552,12 +554,12 @@ test("the limit store: each layer over a file refuses a store of 0 at its start,
 
 test("the limit store: the reads' connection waits for no writer: under a held write lock it opens, reads and takes a snapshot at once, and sees the last commit", async () => {
   const file = newFile()
-  await withStore(file, Store.use((store) => store.setGoal("committed")))
+  await withStore(file, Store.use((store) => store.setDraft("committed")))
   const other = holdLock(file)
   try {
     const got = await Effect.runPromise(timedValue(Effect.gen(function*() {
       const reads = yield* Reads
-      return [(yield* reads.chat).goal, (yield* reads.snapshot(reads.chat)).goal, yield* reads.count]
+      return [(yield* reads.chat).draft, (yield* reads.snapshot(reads.chat)).draft, yield* reads.count]
     })).pipe(Effect.provide(readsLayer(file, { store: LIMIT }))))
     expect(got.value).toEqual(["committed", "committed", 0])
     expect(got.ms).toBeLessThan(LIMIT)
@@ -1067,23 +1069,121 @@ test("the limit store: the store's launch, after the open, is a call of its own:
 
 // The one wait of a call that store does not bound: the store has one connection,
 // and a call waits for it while another call of the same process holds
-// it, here a commit held 600 ms at its insert of a message. The holder's
-// own time bounds that wait, not the store's timer (database.ts).
-test("the limit store: a call waits for the connection while a transaction of the same process holds it, past store, and then runs", async () => {
+// it, here a commit held at its insert of its event, after its message's
+// insert, until the test lets it go. The holder's own time bounds that
+// wait, not the store's timer (database.ts): the call waits for the one
+// connection, not on the file, so the driver's wait on a locked file does
+// not start, and Effect's clock, moved on past store, cuts nothing. The
+// case waits on no real clock.
+//
+// The proof that the second write waits to run, from the database (lead,
+// ec-10.6): the store has one connection, so a statement of the waiting
+// call could run only on it, inside the holder's open transaction. While
+// the holder holds, a read on that connection, inside that transaction
+// (the holder's own fiber, at its hold), sees the holder's uncommitted
+// message and no draft; a read on a third connection sees neither. So the
+// update of the draft has not run: not on the store's connection, where
+// the holder's read would see it, and not committed anywhere. The
+// transformer of the waiting call sees its statement as it is made, before
+// the call takes the connection, so `said` shows only that the call got
+// that far.
+test("the limit store: a call waits for the connection while a transaction of the same process holds it, past store, and then runs; while held, the holder's connection sees its own message and no draft, and a third connection sees neither", async () => {
   const file = newFile()
   const got = await Effect.runPromise(Effect.gen(function*() {
     const store = yield* Store
-    const held: Statement.Transformer = (statement) =>
-      statement.compile()[0].startsWith("insert into everchat_msg") ? Effect.as(Effect.sleep("600 millis"), statement) : Effect.succeed(statement)
-    const holder = yield* Effect.forkChild(Effect.provideService(store.commit(change({ messages: [{ kind: "user", text: "held" }] })), Statement.CurrentTransformer, held))
-    yield* Effect.sleep("20 millis")
-    const write = yield* timedValue(store.setGoal("after the holder"))
+    const reached = yield* Deferred.make<void>()
+    const probe = yield* Deferred.make<void>()
+    const inside = yield* Deferred.make<ReadonlyArray<unknown>>()
+    const release = yield* Deferred.make<void>()
+    // The holder: at its event's insert, it says so, waits for the probe,
+    // reads the chat on its own connection in its own transaction, and
+    // waits for the release.
+    const held: Statement.Transformer = (statement, sql) =>
+      statement.compile()[0].startsWith("insert into everchat_event")
+        ? Effect.gen(function*() {
+          yield* Deferred.succeed(reached, undefined)
+          yield* Deferred.await(probe)
+          const seen = yield* Effect.orDie(sql`select (select count(*) from everchat_msg) as messages, (select draft from everchat_chat) as draft`)
+          yield* Deferred.succeed(inside, seen)
+          yield* Deferred.await(release)
+          return statement
+        })
+        : Effect.succeed(statement)
+    const holder = yield* Effect.forkChild(
+      Effect.provideService(store.commit(change({ messages: [{ kind: "user", text: "held" }], event: { _tag: "accepted", turn: null } })), Statement.CurrentTransformer, held)
+    )
+    yield* Deferred.await(reached)
+    const said: Array<string> = []
+    const heard: Statement.Transformer = (statement) =>
+      Effect.sync(() => {
+        said.push(statement.compile()[0])
+        return statement
+      })
+    // The waiting call's fiber says that it has started, then calls.
+    const started = yield* Deferred.make<void>()
+    const write = yield* Effect.forkChild(
+      Effect.andThen(Deferred.succeed(started, undefined), Effect.provideService(store.setDraft("after the holder"), Statement.CurrentTransformer, heard))
+    )
+    yield* Deferred.await(started)
+    for (let k = 0; k < 20; k++) yield* Effect.yieldNow
+    yield* TestClock.adjust(`${10 * LIMIT} millis`)
+    for (let k = 0; k < 20; k++) yield* Effect.yieldNow
+    yield* Deferred.succeed(probe, undefined)
+    const holders = yield* Deferred.await(inside)
+    const whileHeld = {
+      said: [...said],
+      waiting: write.pollUnsafe() === undefined,
+      holding: holder.pollUnsafe() === undefined,
+      holders,
+      third: rows(file, "select (select count(*) from everchat_msg) as messages, (select draft from everchat_chat) as draft")
+    }
+    yield* Deferred.succeed(release, undefined)
     yield* Fiber.join(holder)
-    return { write: write.ms, goal: (yield* store.chat).goal }
-  }).pipe(Effect.provide(limited(file))))
-  expect(got.write).toBeGreaterThan(LIMIT)
-  expect(got.write).toBeLessThan(1500)
-  expect(got.goal).toBe("after the holder")
+    yield* Fiber.join(write)
+    return { whileHeld, said, draft: (yield* store.chat).draft, count: yield* store.count }
+  }).pipe(Effect.provide(TestClock.layer()), Effect.provide(limited(file))))
+  // Held past store: the call started and still waits, with no error; the
+  // holder's connection sees its own message only, the third neither.
+  expect(got.whileHeld).toEqual({
+    said: ["update everchat_chat set draft = ?, updated = ? where tenant = ? and id = ?"],
+    waiting: true,
+    holding: true,
+    holders: [{ messages: 1, draft: null }],
+    third: [{ messages: 0, draft: null }]
+  })
+  // Let go, the holder commits, and then the call runs, once.
+  expect(got.said).toEqual(["update everchat_chat set draft = ?, updated = ? where tenant = ? and id = ?"])
+  expect(got.draft).toBe("after the holder")
+  expect(got.count).toBe(1)
+})
+
+// The expiry's plan (ec-10.6): the store's own select of the candidates,
+// as it ran, with its values, goes to SQLite's `explain query plan`. Its
+// one step is a search of the index (chat, status, created) by its range:
+// the chat, the status and the time's cutoff, so a fresh approval or one of
+// another state is not visited. With the index of mark 8, (chat, status),
+// the plan is a search by (chat=? AND status=?), and this case fails.
+test("expireApprovals: the select of the candidates searches the index everchat_approval_pending by its range, chat, status and created", async () => {
+  const file = newFile()
+  const ran: Array<{ text: string; params: ReadonlyArray<unknown> }> = []
+  const heard: Statement.Transformer = (statement) =>
+    Effect.sync(() => {
+      const [text, params] = statement.compile()
+      if (text.trimStart().startsWith("select") && text.includes("everchat_approval")) ran.push({ text, params })
+      return statement
+    })
+  await withStore(file, Effect.gen(function*() {
+    const store = yield* Store
+    yield* store.expireApprovals().pipe(Effect.provideService(Statement.CurrentTransformer, heard))
+  }))
+  expect(ran.length).toBe(1)
+  const db = new Sqlite(file, { readonly: true })
+  try {
+    const plan = db.query<{ detail: string }, Array<string | number>>("explain query plan " + ran[0]!.text).all(...(ran[0]!.params as Array<number>))
+    expect(plan.map((step) => step.detail)).toEqual(["SEARCH a USING INDEX everchat_approval_pending (chat=? AND status=? AND created<?)"])
+  } finally {
+    db.close()
+  }
 })
 
 // The dialect and the writes
@@ -1157,24 +1257,27 @@ type StoreService = typeof Store.Service
 type Writes = Exclude<keyof StoreService, keyof Reading | "launch">
 
 const SLOT = 1_800_000_000_000
-const OTHER_PICK = { ...PICK, model: "gpt-other" }
 
 // One call of each member that writes, in this order on one chat: each
 // call's rows are there for the calls after it, and each call writes (or
 // is a write that finds nothing to change). The type lists every member
 // that is not a read, so a new member needs its call here.
 const WRITE_CALLS: { readonly [K in Writes]: (s: StoreService) => Effect.Effect<unknown, unknown> } = {
-  setPick: (s) => s.setPick(OTHER_PICK),
-  setGoal: (s) => s.setGoal("a goal"),
   setDraft: (s) => s.setDraft("a draft"),
-  append: (s) => s.append([{ kind: "user", text: "hello" }], "key-1"),
-  setTaken: (s) => s.setTaken(0),
-  putNodes: (s) => s.putNodes([{ l: 0, i: 0, text: "a node" }]),
-  putView: (s) => s.putView({ name: "chat", parts: [[0, 0]], batch: false }),
-  putImage: (s) => s.putImage({ name: "an image", type: "image/png", width: 1, height: 1, source: "person", bytes: new Uint8Array([1]) }),
-  putHead: (s) => s.putHead("{\"a\":1}"),
-  startTurn: (s) => s.startTurn({ pick: PICK, head: "{\"a\":2}", firstMsg: 0 }),
-  addUsage: (s) => s.addUsage({ served: "turn", turn: 1, pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }),
+  // A keyed message of the person, its node, the views, a usage, and the
+  // turn 1 with its head and its `start`.
+  commit: (s) =>
+    s.commit(change({
+      messages: [{ kind: "user", text: "hello" }],
+      key: "key-1",
+      nodes: [{ l: 0, i: 0, text: "a node" }],
+      views: [{ name: "chat", parts: [[0, 0]], batch: false }, { name: "seen", parts: [[0, 0]], batch: false }],
+      usage: [{ served: "compaction", node: [0, 0], pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }],
+      event: { _tag: "accepted", turn: { head: "{\"a\":2}" } }
+    })),
+  beginTurn: (s) => s.beginTurn({ head: "{\"a\":3}" }, 0),
+  resumeTurn: (s) => s.resumeTurn(1),
+  takeIn: (s) => s.takeIn(1, "a taken item", 0),
   addTurnItem: (s) => s.addTurnItem(1, "user", "an item"),
   startCall: (s) => Effect.andThen(s.startCall({ turn: 1, vendorId: "v1", fn: "run", input: "a program" }), s.startCall({ turn: 1, parent: 1, fn: "send", input: "[]" })),
   setCallPgid: (s) => s.setCallPgid(2, 4242),
@@ -1182,31 +1285,18 @@ const WRITE_CALLS: { readonly [K in Writes]: (s: StoreService) => Effect.Effect<
   answerApproval: (s) => s.answerApproval(1, { yes: true, who: "the person" }),
   startApproval: (s) => s.startApproval(1),
   endApproval: (s) => s.endApproval(1, { status: "done", output: "sent" }),
-  tellApproval: (s) => s.tellApproval(1, 0),
   expireApprovals: (s) => s.expireApprovals(),
   cutApprovals: (s) => s.cutApprovals("cut"),
   endCall: (s) => s.endCall(1, { status: "done", output: "ran" }),
+  startProgram: (s) => s.startProgram({ turn: 1, vendorId: "v2", fn: "run", input: "another program" }),
   makeWake: (s) => s.makeWake({ text: "wake", cron: "0 9 * * *", zone: "Europe/Berlin", first: SLOT }, 20),
   pendWake: (s) => s.pendWake(1, { pending: SLOT, missed: 0, due: SLOT + 1 }),
-  fireWake: (s) => s.fireWake(1, 1, { pending: SLOT, missed: 0 }),
+  // No fire went: a write that finds nothing to change.
   settleWake: (s) => s.settleWake(1, 1, "done"),
   stopWake: (s) => s.stopWake(1, "person"),
   setWakeups: (s) => s.setWakeups(false),
-  addEvent: (s) => s.addEvent({ type: "accepted", msg: 0, msgLast: 0 }),
-  commit: (s) =>
-    s.commit(change({
-      messages: [{ kind: "note", text: "a commit", turn: 1 }],
-      nodes: [{ l: 0, i: 1, text: "a committed node" }],
-      views: [{ name: "seen", parts: [[0, 0]], batch: false }],
-      usage: [{ served: "compaction", node: [0, 1], pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }],
-      event: { _tag: "logged", then: [{ _tag: "addTurnItem", turn: 1, kind: "back", body: "a committed item" }, { _tag: "setWakeups", on: true }] }
-    })),
-  beginTurn: (s) => s.beginTurn({ head: "{\"a\":3}" }, 0),
-  startProgram: (s) => s.startProgram({ turn: 1, vendorId: "v2", fn: "run", input: "another program" }),
-  takeIn: (s) => s.takeIn(1, "a taken item", 1),
   addDiagnostics: (s) => s.addDiagnostics([{ level: "info", source: "test", text: "a line", created: 1 }]),
-  dropDiagnostics: (s) => s.dropDiagnostics(2),
-  endTurn: (s) => s.endTurn(1, "done")
+  dropDiagnostics: (s) => s.dropDiagnostics(2)
 }
 
 // One call of each read.
@@ -1370,9 +1460,8 @@ test("no read runs beforeWrite: each member of the reads, swept, on a chat with 
   expect(got.seen).toBe(0)
 })
 
-test("SQLite's dialect: no beforeWrite; setDraft and putView are each the one statement of before this bead, in no transaction (no begin); the store's layers read it by default", async () => {
+test("SQLite's dialect: no beforeWrite; setDraft is the one statement of before this bead, in no transaction (no begin), and a commit's view the one upsert of before, in the commit's transaction; the store's layers read it by default", async () => {
   expect(SQLITE.beforeWrite).toBeUndefined()
-  expect(SQLITE.forUpdate).toBe("")
   const file = newFile()
   const got = await withDialect(file, null, Effect.gen(function*() {
     const store = yield* Store
@@ -1380,14 +1469,14 @@ test("SQLite's dialect: no beforeWrite; setDraft and putView are each the one st
     const draft: Array<Said> = []
     yield* listened(sql, draft, store.setDraft("a draft"))
     const view: Array<Said> = []
-    yield* listened(sql, view, store.putView({ name: "chat", parts: [[0, 0]], batch: false }))
-    yield* listened(sql, view, store.putView({ name: "chat", parts: [[0, 1]], batch: true }))
+    yield* listened(sql, view, putView(store, { name: "chat", parts: [[0, 0]], batch: false }))
+    yield* listened(sql, view, putView(store, { name: "chat", parts: [[0, 1]], batch: true }))
     return { draft, view, dialect: yield* Dialect }
   }))
   expect(got.dialect).toBe(SQLITE)
   expect(got.draft).toEqual([{ text: "update everchat_chat set draft = ?, updated = ? where tenant = ? and id = ?", inTransaction: false }])
   const upsert = "\n      insert into everchat_view (\"chat\",\"name\",\"parts\",\"batch\",\"created\",\"updated\") VALUES (?,?,?,?,?,?)\n      on conflict (chat, name) do update\n      set parts = excluded.parts, batch = excluded.batch, updated = excluded.updated"
-  expect(got.view).toEqual([{ text: upsert, inTransaction: false }, { text: upsert, inTransaction: false }])
+  expect(got.view).toEqual([{ text: upsert, inTransaction: true }, { text: upsert, inTransaction: true }])
 })
 
 // One transaction, and the writes with no chat (lead, ec-9qt2rc, W5, W6)
@@ -1442,7 +1531,7 @@ const launched = <A, E>(file: string, dialect: Dialect | null, transformer: Stat
   return Effect.runPromise(Effect.exit(dialect === null ? run : Effect.provideService(run, Dialect, dialect)))
 }
 
-test("one transaction (W5): a statement member (setGoal) and a transaction member (startTurn, after its head's insert) that fail after beforeWrite wrote its row leave neither beforeWrite's row nor a row of the member; written whole, each keeps its row", async () => {
+test("one transaction (W5): a statement member (setDraft) and a transaction member (beginTurn, after its head's insert) that fail after beforeWrite wrote its row leave neither beforeWrite's row nor a row of the member; written whole, each keeps its row", async () => {
   const file = newFile()
   const { dialect } = counting(true)
   const got = await withDialect(file, dialect, Effect.gen(function*() {
@@ -1450,49 +1539,49 @@ test("one transaction (W5): a statement member (setGoal) and a transaction membe
     const sql = yield* SqlClient.SqlClient
     // The launch's own row (W6).
     const start = yield* beforeRows(sql)
-    // setGoal, a statement member: its one statement fails.
-    const goal: Array<Said> = []
-    const goalExit = yield* Effect.exit(Effect.provideService(store.setGoal("a goal"), Statement.CurrentTransformer, hearing(goal, (text) => text === GOAL)))
-    const afterGoal = { rows: yield* beforeRows(sql), goal: (yield* store.chat).goal }
-    // startTurn, a transaction member: the statement after its head's insert fails.
+    // setDraft, a statement member: its one statement fails.
+    const draft: Array<Said> = []
+    const draftExit = yield* Effect.exit(Effect.provideService(store.setDraft("a draft"), Statement.CurrentTransformer, hearing(draft, (text) => text === DRAFT)))
+    const afterDraft = { rows: yield* beforeRows(sql), draft: (yield* store.chat).draft }
+    // beginTurn, a transaction member: the statement after its head's insert fails.
     const turn: Array<Said> = []
     const turnExit = yield* Effect.exit(Effect.provideService(
-      store.startTurn({ pick: PICK, head: "{\"w\":5}", firstMsg: 0 }),
+      store.beginTurn({ head: "{\"w\":5}" }, 0),
       Statement.CurrentTransformer,
       hearing(turn, (_text, said) => said.some((one) => one.text.startsWith(INSERT_HEAD)))
     ))
     const afterTurn = { rows: yield* beforeRows(sql), heads: yield* countIn(sql, "everchat_head"), turns: yield* countIn(sql, "everchat_turn") }
     // Whole: each write keeps beforeWrite's row and its own.
-    yield* store.setGoal("a goal")
-    yield* store.startTurn({ pick: PICK, head: "{\"w\":5}", firstMsg: 0 })
+    yield* store.setDraft("a draft")
+    yield* store.beginTurn({ head: "{\"w\":5}" }, 0)
     return {
       start,
-      goal: goal.map((one) => one.text),
-      goalInTransaction: goal.every((one) => one.inTransaction),
-      goalFailed: Exit.isFailure(goalExit) ? String((Cause.squash(goalExit.cause) as StoreError).op) : "it did not fail",
-      afterGoal,
+      draft: draft.map((one) => one.text),
+      draftInTransaction: draft.every((one) => one.inTransaction),
+      draftFailed: Exit.isFailure(draftExit) ? String((Cause.squash(draftExit.cause) as StoreError).op) : "it did not fail",
+      afterDraft,
       turn: turn.slice(0, 2).map((one) => one.text),
       turnHead: turn.filter((one) => one.text.startsWith(INSERT_HEAD)).length,
       turnLast: turn[turn.length - 1]?.text,
       turnInTransaction: turn.every((one) => one.inTransaction),
       turnFailed: Exit.isFailure(turnExit) ? String((Cause.squash(turnExit.cause) as StoreError).op) : "it did not fail",
       afterTurn,
-      whole: { rows: yield* beforeRows(sql), goal: (yield* store.chat).goal, heads: yield* countIn(sql, "everchat_head"), turns: yield* countIn(sql, "everchat_turn") }
+      whole: { rows: yield* beforeRows(sql), draft: (yield* store.chat).draft, heads: yield* countIn(sql, "everchat_head"), turns: yield* countIn(sql, "everchat_turn") }
     }
   }))
   expect(got).toEqual({
     start: 1,
-    goal: [BEFORE, BEFORE_ROW, BROKEN],
-    goalInTransaction: true,
-    goalFailed: "setGoal",
-    afterGoal: { rows: 1, goal: null },
+    draft: [BEFORE, BEFORE_ROW, BROKEN],
+    draftInTransaction: true,
+    draftFailed: "setDraft",
+    afterDraft: { rows: 1, draft: null },
     turn: [BEFORE, BEFORE_ROW],
     turnHead: 1,
     turnLast: BROKEN,
     turnInTransaction: true,
-    turnFailed: "startTurn",
+    turnFailed: "beginTurn",
     afterTurn: { rows: 1, heads: 0, turns: 0 },
-    whole: { rows: 3, goal: "a goal", heads: 1, turns: 1 }
+    whole: { rows: 3, draft: "a draft", heads: 1, turns: 1 }
   })
 })
 
@@ -1861,7 +1950,7 @@ test("SQLite's dialect (W6): the launch's transaction, Chats.make and Chats.stor
 // The error of a member whose beforeWrite refused: the member's own
 // StoreError, the refusal as its cause.
 const refusedBy = (error: unknown, op: string) => error instanceof StoreError && error.op === op && error.cause === refusal
-const GOAL = "update everchat_chat set goal = ?, updated = ? where tenant = ? and id = ?"
+const DRAFT = "update everchat_chat set draft = ?, updated = ? where tenant = ? and id = ?"
 
 // The writes of one event: all or none (store.ts, "One event, one transaction")
 // ---------------------------------------------------------------------------
@@ -1906,8 +1995,8 @@ const SLOT_AT = 1_800_000_000_000
 // waits.
 const prepared = Effect.gen(function*() {
   const store = yield* Store
-  yield* store.append([{ kind: "user", text: "first" }])
-  const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+  yield* append(store, [{ kind: "user", text: "first" }])
+  const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
   const program = yield* store.startCall({ turn: turn.id, vendorId: "v1", fn: "run", input: "a program" })
   const fn = yield* store.startCall({ turn: turn.id, parent: program, fn: "send", input: "[]" })
   const approval = yield* store.pendCall(fn, (n) => `waits ${n}`)

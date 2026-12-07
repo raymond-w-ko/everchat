@@ -43,7 +43,7 @@
 // - The 7 days (`WAIT`) are checked at a load and at an answer; nothing
 //   waits in memory, so an unload, a crash or an upgrade loses no approval.
 //   `waiting` leaves out a `pending` row whose 7 days are over, by the
-//   store's own test (`now - created > WAIT`, with Effect's `Clock`), and
+//   store's own rule (`waitedOut` of rules.ts, with Effect's `Clock`), and
 //   writes nothing: the expiry and its note stay at an answer and at a load.
 // - A load (the layer's build), in this order: a run that an earlier launch
 //   left (`running`) is `cut`, never run again; the approvals past their 7
@@ -55,7 +55,8 @@
 import { Clock, Context, Effect, Layer, Option, Queue } from "effect"
 import { type Caller, FunctionError, Functions, Shortened, shownInput } from "./functions.ts"
 import { Limit } from "./limit.ts"
-import { type Answered, type Approval, type ApprovalAnswer, type ApprovalEnd, Store, type StoreError, WAIT } from "./store.ts"
+import { waitedOut } from "./rules.ts"
+import { type Answered, type Approval, type ApprovalAnswer, type ApprovalEnd, Store, type StoreError } from "./store.ts"
 import { CUT_FUNCTION, type Offer, Source, Turns } from "./turn.ts"
 
 const diagnostic = Effect.annotateLogs("source", "approval")
@@ -214,11 +215,12 @@ export class Approvals extends Context.Service<Approvals, {
           return got
         })
 
-      // The pending rows whose 7 days are not over, by the store's test.
+      // The pending rows whose 7 days are not over, by the rule that the
+      // store's expiry uses (`waitedOut`).
       const waiting = Effect.gen(function*() {
         const rows = yield* store.approvals(["pending"])
         const at = yield* Clock.currentTimeMillis
-        return rows.filter((one) => !(at - one.created > WAIT))
+        return rows.filter((one) => !waitedOut(one, at))
       })
 
       return Approvals.of({ waiting, answer })

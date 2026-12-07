@@ -28,30 +28,32 @@
 //   the sequence made (a row's number that is there, one that is not, one
 //   of another kind), read from SQLite's store before the step; and, one
 //   time in ten, the step before it again. A `commit` writes the parts of
-//   one event (`aChange`), and one time in five its last write fails (a
-//   told approval that is not there). A `say` is a keyed message as the
-//   program writes it: a `commit` of its pages and its `accepted` event.
-//   Each seed has a focus by its number
+//   one event (`aChange`): pages, nodes, views, a usage, and an event of
+//   each kind (none, `logged` with each kind of its writes, `accepted`,
+//   `offered` with a wake-up's fire or a told approval); one time in five
+//   its last write fails (a told approval that is not there). A `say` is a
+//   keyed message as the program writes it: a `commit` of its pages and its
+//   `accepted` event. Each seed has a focus by its number
 //   (`FOCI`: the approvals, the wake-ups, the tree, the turns, the
 //   messages), whose steps take the ways of its rows more often (`WAYS`,
-//   `next`): a function's call to `pendCall`, an approval answered, started,
-//   ended and told of its end less often; a wake-up made, its fire waiting
-//   and fired; so that each list that the end reads has two rows and more
-//   (`LISTS`). The ways steer on purpose by the chat's state (two running
-//   turns of each agent, two answered yes, two stopped rows, a node and a
-//   key that are new), so that a seed of a focus reaches each of its
-//   lists most often, not by chance (the floor's rule, at `LISTED`). The
-//   generator's times stay safe integers (`atMost`).
+//   `generate`): a function's call to `pendCall`, an approval answered,
+//   started, ended and told of its end less often (a note's commit); a
+//   wake-up made, its fire waiting and fired (an offer's commit); so that
+//   each list that the end reads has two rows and more (`LISTS`). The ways
+//   steer on purpose by the chat's state (running turns, two answered yes,
+//   two stopped rows, a node and a key that are new), so that a seed of a
+//   focus reaches each of its lists most often, not by chance (the floor's
+//   rule, at `LISTED`).
 // - The tokens (`TEXTS` and the lists beside it). Texts that are empty,
 //   that end with a space, that differ only in a letter's case or in an
 //   accent (composed and not), with an emoji (4 bytes in UTF-8), a quote
 //   and a backslash, a NUL character, a lone surrogate; texts at a
 //   member's bound of length and one over it (`WHO_MAX`, `ANSWER_MAX`,
 //   `WAKE_TEXT_MAX`, the sender's key), and at the length of the column on
-//   MariaDB, in letters and in emoji; numbers 0, 1, -1, the bounds of a
-//   32-bit integer and the largest safe integer (but for the five
-//   arguments of `NAMED`, kept below 2^31); bytes with every value from 0
-//   to 255; the same key, name or number two times in a row.
+//   MariaDB, in letters and in emoji; numbers 0, 1, -1, a fraction, the
+//   bounds of a 32-bit integer and one past each, the largest safe integer
+//   and one past it, and times past it (`NUMBERS`, and each generator's
+//   own); the same key, name or number two times in a row.
 // - The comparison. After each call the two exits are equal: a success by
 //   its value (`canon`: a `Uint8Array`, a `Buffer` too, by its bytes; an
 //   `Option` by its tag and value), a failure by every reason of its
@@ -63,10 +65,9 @@
 //   `Chats.reads`), with the arguments that the sequence makes meaningful
 //   (each row's number that it made, and one that it did not), gives
 //   equal answers, but those of `NOT_COMPARED` (`version`, R5). `keyed`
-//   reads the keys that the seed gave and their near forms, but those of
-//   another form (`NOT_READ_KEYS`). The values that a database makes and
-//   that the two cannot share are in `UNSHARED`, compared by their form
-//   only.
+//   reads the keys that the seed gave and their near forms, of the form
+//   and not. The values that a database makes and that the two cannot
+//   share are in `UNSHARED`, compared by their form only.
 // - A failure's message names the version, the seed, the step (with the
 //   clock), the member with its arguments, the two answers, and the steps
 //   of the seed up to it: a fixed case is the seed's sequence cut to the
@@ -74,11 +75,11 @@
 //   failure of either store at any place (the making of the chat, the
 //   oracle's reads before a step, the end's reads) is reported in the
 //   same way, with its place and its own text, and the group's other seeds
-//   still run and report. The one that it found, ruled by the
-//   lead (O9) a named difference until a check of the shared store fixes
-//   it: MariaDB's 32-bit columns (`NAMED`), which refuse a number from
-//   2^31 on that SQLite keeps; its fixed cases assert the difference as it
-//   is, so they fail on the day that the stores agree.
+//   still run and report. The one that it found, MariaDB's 32-bit columns,
+//   which refused a number from 2^31 on that SQLite kept (lead, O9), the
+//   shared store now refuses on both, before the transaction, with a
+//   fraction and a number past 2^53 (ec-2.1); its fixed cases (`FIXED`)
+//   assert that both refuse with the same error, and write nothing.
 // - The variable, as in `client.test.ts`: not set, one skipped case with a
 //   printed line (the unit tier, the scoped check); set with no path, a
 //   failing case; else, for each version, one case for each `GROUP`
@@ -99,7 +100,6 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { Cause, Context, Effect, Exit, Layer, Option, Redacted } from "effect"
-import { SqlError } from "effect/sql"
 import { TestClock } from "effect/testing"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -114,25 +114,27 @@ import {
   Kind,
   type LaunchInput,
   type NewMessage,
+  type NewNode,
+  type NewUsage,
   type Pick,
   type Reading,
-  SENDER_KEY,
   type Store,
   StoreError,
   type Then,
   TOLD,
   type Turn,
+  type View,
   WAIT,
   WAKE_TEXT_MAX,
   type Wake,
   WHO_MAX
 } from "@everchat/core/store"
 import { chatsLayer as sqliteChatsLayer } from "@everchat/sqlite/bun"
+import { change } from "@everchat/sqlite/contract/harness"
 import { SEEDS, seeded } from "@everchat/sqlite/contract/store2"
 import { make, texts } from "../tests/schema.ts"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
 import { chatsLayer as mariadbChatsLayer } from "./mariadb.ts"
-import { errnoOf } from "./session.ts"
 
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
@@ -207,7 +209,7 @@ const TEXTS: ReadonlyArray<string> = [
   "a ",
   "A",
   "é", // é, composed
-  "é", // é, a letter and its accent
+  "é", // é, a letter and its accent
   "É",
   "ß",
   "SS",
@@ -230,34 +232,21 @@ const ANSWERS: ReadonlyArray<string | null | undefined> = [undefined, null, ...T
 const WAKE_TEXTS: ReadonlyArray<string> = [...TEXTS, repeat("x", WAKE_TEXT_MAX), repeat("x", WAKE_TEXT_MAX + 1), repeat(emoji, WAKE_TEXT_MAX / 2), "\ud800"]
 // Sender's keys: of the form (visible ASCII, 1 to 128) and not.
 const KEYS: ReadonlyArray<string> = ["k", "K", "k2", repeat("a", 128), repeat("a", 129), "", "k ", "q'\"\\`", "~!", "é", "k\u0000", "\u007f"]
-const NUMBERS: ReadonlyArray<number> = [0, 1, 2, -1, 2 ** 31 - 1, 2 ** 31, MAX]
 
-// The named differences (lead, O9): the arguments that the store on
-// MariaDB refuses and SQLite keeps, which the generator keeps below 2^31.
-// Each is a column of 32 bits on MariaDB (`int(11)`): a number from 2^31 on
-// fails there with the server's error 1264 (out of range, under the
-// session's strict `sql_mode`), as a `StoreError` of the member, while
-// SQLite stores it, and the member takes it. The fix is a check of the
-// shared store, before the transaction, for both stores: a later bead's.
-// Until then the fixed cases (`FIXED`) assert the difference as it is, and
-// fail on the day that the stores agree.
-const BITS_32 = 2 ** 31
-const OUT_OF_RANGE = 1264
-const NAMED: ReadonlyArray<{ readonly member: Member; readonly argument: string; readonly column: string }> = [
-  { member: "putImage", argument: "width", column: "everchat_image.width" },
-  { member: "putImage", argument: "height", column: "everchat_image.height" },
-  { member: "putNodes", argument: "a node's l", column: "everchat_node.l" },
-  { member: "startTurn", argument: "steps (of the ceiling)", column: "everchat_turn.steps" },
-  { member: "setCallPgid", argument: "pgid", column: "everchat_call.pgid" }
-]
-const below32 = (list: ReadonlyArray<number>) => list.filter((n) => n < BITS_32)
-const ALL_BYTES = Uint8Array.from({ length: 256 }, (_, k) => k)
+// Numbers: 0, 1, -1, a fraction, the bounds of a 32-bit integer and one
+// past each, and the largest safe integer and one past it. A store refuses
+// the same ones as the other, before its transaction (`numberFault` of the
+// core): a fraction and a number past 2^53 for each number that it writes,
+// and one past the 32-bit bounds for a column of 32 bits on MariaDB (a
+// node's level, a turn's steps, a call's process group).
+const INT32 = 2 ** 31
+const NUMBERS: ReadonlyArray<number> = [0, 1, 2, -1, 0.5, INT32 - 1, INT32, -INT32, -INT32 - 1, MAX, MAX + 1]
 const KIND_NAMES: ReadonlyArray<Kind> = Kind.literals
 const PICKS: ReadonlyArray<Pick> = [
   PICK,
   { vendor: "Vendor-A", model: "model-a", effort: "medium", speed: "slow" },
   { vendor: "vendor-a ", model: "model-a", effort: "medium", speed: "slow" },
-  { vendor: "vé", model: "modél", effort: "", speed: emoji },
+  { vendor: "vé", model: "modél", effort: "", speed: emoji },
   { vendor: repeat("v", 64), model: repeat(emoji, 128), effort: repeat("e", 32), speed: repeat(emoji, 32) },
   { vendor: "a\u0000b", model: "it's \\", effort: "high", speed: "fast" }
 ]
@@ -266,16 +255,13 @@ const PICKS: ReadonlyArray<Pick> = [
 // -------------
 
 // A step's name: a member that writes, or `say`, which is no member: a
-// keyed message as the program writes it (`Turns.say`), in one
-// `transaction` of the store, the `append` with its key and the `accepted`
-// event on its first page. A keyed `append` with no event stays a step of
-// its own, less often: `keyed` of its key dies, on both stores.
+// keyed message as the program writes it (`Turns.say`), a `commit` of its
+// pages with the key and the `accepted` event on its first page.
 type Name = Member | "say"
 
 // A call of a member that writes, as data: a fixed case is a list of them.
-// `pendCall`'s text is a template, its `{n}` the approval's number; the
-// store's `transaction` holds two calls; `say` holds the `append`'s two
-// arguments.
+// `pendCall`'s text is a template, its `{n}` the approval's number; `say`
+// holds the pages and the key.
 interface Step {
   readonly at: number // the clock, from T0
   readonly member: Name
@@ -291,7 +277,6 @@ interface Seen {
   readonly calls: ReadonlyArray<Call>
   readonly approvals: ReadonlyArray<Approval>
   readonly wakes: ReadonlyArray<Wake>
-  readonly images: ReadonlyArray<{ readonly id: number; readonly name: string }>
   readonly heads: ReadonlyArray<{ readonly id: number; readonly body: string }>
   readonly nodes: ReadonlyArray<readonly [number, number]>
 }
@@ -302,12 +287,6 @@ const look = (reads: Reading) =>
     const last = count === 0 ? [] : yield* reads.messages(count - 1, count)
     const turns = yield* reads.turns(null, 1000)
     const calls = (yield* Effect.forEach(turns, (turn) => reads.calls(turn.id))).flat()
-    const images: Array<{ id: number; name: string }> = []
-    for (let n = 1;; n++) {
-      const image = yield* reads.image(n)
-      if (Option.isNone(image)) break
-      images.push({ id: n, name: image.value.name })
-    }
     const heads: Array<{ id: number; body: string }> = []
     for (let n = 1;; n++) {
       const head = yield* reads.head(n)
@@ -323,7 +302,6 @@ const look = (reads: Reading) =>
       calls,
       approvals: yield* reads.approvals(),
       wakes: yield* reads.wakes(),
-      images,
       heads,
       nodes
     }
@@ -335,12 +313,12 @@ type Random = ReturnType<typeof seeded>
 const chance = (random: Random, p: number) => random.next() < p
 const between = (random: Random, low: number, high: number) => low + Math.floor(random.next() * (high - low + 1))
 
-// A row's number: one that is there (mostly), one that is not, or one of
-// another kind.
+// A row's number: one that is there (mostly), one that is not (past 32
+// bits, past 2^53 and a fraction too), or one of another kind.
 const anId = (random: Random, have: ReadonlyArray<number>, other: ReadonlyArray<number> = []) =>
   have.length > 0 && chance(random, 0.7)
     ? random.pick(have)
-    : random.pick([0, Math.max(0, ...have) + 1, MAX, -1, ...(other.length > 0 ? [random.pick(other)] : [])])
+    : random.pick([0, Math.max(0, ...have) + 1, INT32, MAX, MAX + 1, 0.5, -1, ...(other.length > 0 ? [random.pick(other)] : [])])
 
 // A row's number of `rows` (the rows in the state that the member
 // changes, as the program picks them), most often; else `anId`.
@@ -374,7 +352,6 @@ interface Context_ {
 const turnIds = (c: Context_) => c.seen.turns.map((turn) => turn.id)
 const callIds = (c: Context_) => c.seen.calls.map((call) => call.id)
 const programIds = (c: Context_) => c.seen.calls.filter((call) => call.parent === null).map((call) => call.id)
-const messageIds = (c: Context_) => Array.from({ length: c.seen.count }, (_, k) => k)
 const approvalIds = (c: Context_) => c.seen.approvals.map((approval) => approval.id)
 const wakeIds = (c: Context_) => c.seen.wakes.map((wake) => wake.id)
 
@@ -386,18 +363,12 @@ const newMessage = (c: Context_): NewMessage => {
     more: random.pick([undefined, false, false, true]),
     line: random.pick([undefined, null, random.pick(TEXTS)]),
     // In a seed of the messages, a turn and a call less often, so that the
-    // message is kept (its images: `imagesOf`).
+    // message is kept.
     turn: maybe(random, c.focus === "messages" ? 0.1 : 0.3, () => anId(random, turnIds(c), callIds(c))),
     call: maybe(random, c.focus === "messages" ? 0.05 : 0.2, () => anId(random, callIds(c), turnIds(c))),
-    images: maybe(random, c.focus === "messages" ? 0.7 : 0.2, () => {
-      const have = c.seen.images.map((image) => image.id)
-      // Two images that are there, most often when there are two.
-      if (have.length >= 2 && chance(random, c.focus === "messages" ? 0.8 : 0.6)) {
-        const first = random.pick(have)
-        return [first, random.pick(have.filter((id) => id !== first))]
-      }
-      return Array.from({ length: between(random, 0, 2) }, () => anId(random, have))
-    })
+    // No member writes an image: a message's images refer to none, and its
+    // write fails, so they come seldom.
+    images: maybe(random, 0.05, () => Array.from({ length: between(random, 0, 2) }, () => random.pick([0, 1, MAX, 0.5])))
   }
 }
 
@@ -411,15 +382,14 @@ const aKey = (c: Context_) =>
     ? `m${c.keys.length}`
     : c.random.pick(KEYS)
 
-// A node's (l, i): one that is there, or another; for `putNodes`, its `l`
-// below 2^31 (`NAMED`).
-const aPart = (c: Context_, below = false): readonly [number, number] =>
+// A node's (l, i): one that is there, or another, its `l` of `levels`.
+const aPart = (c: Context_, levels: ReadonlyArray<number> = [0, 1, 2, MAX]): readonly [number, number] =>
   c.seen.nodes.length > 0 && chance(c.random, 0.6)
     ? c.random.pick(c.seen.nodes)
-    : [c.random.pick(below ? [0, 1, 2, BITS_32 - 1] : [0, 1, 2, MAX]), c.random.pick([0, 1, 3, MAX])]
+    : [c.random.pick(levels), c.random.pick([0, 1, 3, MAX])]
 
-// The agents whose running turns the end reads (`runningTurns`).
-const AGENTS: ReadonlyArray<number | null> = [null, 1, MAX]
+// A node's level of every kind: of 32 bits, past them, a fraction, past 2^53.
+const LEVELS: ReadonlyArray<number> = [0, 1, 2, INT32 - 1, INT32, -INT32 - 1, 0.5, MAX, MAX + 1]
 
 const aCeiling = (random: Random) =>
   random.pick<{ steps?: number | null; tokens?: number | null }>([
@@ -428,91 +398,55 @@ const aCeiling = (random: Random) =>
     { steps: null, tokens: null },
     { steps: 1, tokens: 1 },
     { steps: 20, tokens: 100_000 },
-    { steps: 2 ** 31 - 1, tokens: 2 ** 31 },
-    { steps: BITS_32 - 1, tokens: MAX },
+    { steps: INT32 - 1, tokens: INT32 },
+    { steps: INT32, tokens: MAX },
+    { steps: MAX, tokens: MAX + 1 },
     { steps: 0, tokens: 1 },
     { steps: 5 },
     { steps: 1.5, tokens: 2 }
   ])
 
-// The generator's times (`pending`, `due`, `first`, `at`, a slot made of
-// a row's slot) stay in the members' domain: a safe integer, at most MAX;
-// where one adds to a value at MAX it stays at MAX. SQLite's store keeps a
-// `pending` past MAX and cannot read it back; no caller of the program
-// gives one (a slot is at or before now); and the check of such numbers in
-// the shared store is a later change's.
-const atMost = (n: number) => Math.min(n, MAX)
-
 // The slots that a `pendWake` may give a row: before, at and after its
-// slot, its waiting pending and its due, and now.
+// slot, its waiting pending and its due, and now; past 2^53 too, where one
+// adds to a value at MAX.
 const slots = (row: Wake | undefined, now: number) =>
-  [row?.slot, row?.pending, row?.due, now].filter((base): base is number => base !== null && base !== undefined).flatMap((base) => [base - H, base - 1, base, base + 1, base + H].map(atMost))
+  [row?.slot, row?.pending, row?.due, now].filter((base): base is number => base !== null && base !== undefined).flatMap((base) => [base - H, base - 1, base, base + 1, base + H])
 
-type Generator = (c: Context_) => ReadonlyArray<unknown>
+// The parts of a commit (`aChange`), and of the commits of the ways (`WAYS`)
+// ----------------------------------------------------------------------
 
-// One generator for each member that writes: its arguments.
-const GENERATORS: Record<Member, Generator> = {
-  commit: (c) => [aChange(c)],
-  beginTurn: (c) => [{ head: c.random.pick(["{}", ...TEXTS]), ...aCeiling(c.random) }, c.random.pick([0, c.seen.count, MAX, -1])],
-  startProgram: (c) => [{ turn: anId(c.random, turnIds(c), callIds(c)), vendorId: `call_${c.seen.calls.length}`, fn: "run", input: c.random.pick(TEXTS) }],
-  takeIn: (c) => [
-    prefer(c.random, c.seen.turns.filter((turn) => turn.status === "running").map((turn) => turn.id), turnIds(c), callIds(c)),
-    c.random.pick(TEXTS),
-    c.random.pick([-1, 0, 1, c.seen.count - 1, c.seen.count, MAX])
-  ],
-  setPick: ({ random }) => [random.pick(PICKS)],
-  setGoal: ({ random }) => [random.pick([null, ...TEXTS])],
-  setDraft: ({ random }) => [random.pick([null, ...TEXTS])],
-  setTaken: (c) => [c.random.pick([-1, 0, 1, c.seen.count - 1, c.seen.count, MAX])],
-  setWakeups: ({ random }) => [random.pick([true, false])],
-  append: (c) => {
-    const messages = Array.from({ length: c.random.pick([0, 1, 1, 1, 2, 3]) }, () => newMessage(c))
-    return chance(c.random, 0.5) ? [messages, c.random.pick([undefined, null, aKey(c)])] : [messages]
-  },
-  putNodes: (c) => {
-    // In a seed of the tree, most often new nodes of the three lowest
-    // levels, each at the first index that its level has free (none that
-    // is there, which fails the write), so that each level holds two nodes
-    // and more (`nodesIn`), level 0 its nodes 1 and 2 too.
-    const tree = c.focus === "tree"
-    const taken = new Set(c.seen.nodes.map(([l, i]) => `${l} ${i}`))
-    const fresh = (l: number) => {
-      let i = 0
-      while (taken.has(`${l} ${i}`)) i++
-      taken.add(`${l} ${i}`)
-      return [l, i] as const
-    }
-    const newOnly = tree && chance(c.random, 0.85)
-    return [
-      Array.from({ length: newOnly ? between(c.random, 1, 3) : between(c.random, 0, 3) }, () => {
-        const [l, i] = newOnly ? fresh(c.random.pick([0, 0, 1, 2])) : chance(c.random, tree ? 0.2 : 0.5) ? aPart(c, true) : [c.random.pick([0, 0, 1, 2]), between(c.random, 0, tree ? 2 : 3)]
-        return { l, i, text: c.random.pick(TEXTS) }
-      })
-    ]
-  },
-  putView: (c) => [{
-    name: c.random.pick(["chat", "seen"] as const),
-    parts: Array.from({ length: between(c.random, 0, 3) }, () => aPart(c)),
-    batch: c.random.pick([true, false])
-  }],
-  putImage: (c) => [{
-    // A name that is there, another letter case of one, or a token.
-    name: c.seen.images.length > 0 && chance(c.random, 0.5)
-      ? c.random.pick([(name: string) => name, swapCase])(c.random.pick(c.seen.images).name)
-      : c.random.pick(upTo(64)),
-    type: c.random.pick(["image/png", "", "Image/PNG", repeat("t", 127), repeat(emoji, 127)]),
-    width: c.random.pick(below32(NUMBERS)),
-    height: c.random.pick(below32(NUMBERS)),
-    source: c.random.pick(["person", "tool"] as const),
-    bytes: c.random.pick([ALL_BYTES, new Uint8Array(0), Uint8Array.of(0), Uint8Array.of(255, 0, 255), Uint8Array.from({ length: 33 }, () => between(c.random, 0, 255))])
-  }],
-  putHead: (c) => [c.seen.heads.length > 0 && chance(c.random, 0.3) ? c.random.pick(c.seen.heads).body : c.random.pick(["{}", ...TEXTS])],
-  addUsage: (c) => {
-    // In a seed of the tree or of the turns, small counts, whose sums
-    // `usageTotals` reads back; else the tokens, the largest too.
-    const small = c.focus === "tree" || c.focus === "turns"
-    const count = () => c.random.pick(small ? [0, 1, 2, 1000] : NUMBERS)
-    return [{
+// Nodes. In a seed of the tree, most often new nodes of the three lowest
+// levels, each at the first index that its level has free (none that is
+// there, which fails the write), so that each level holds two nodes and
+// more (`nodesIn`), level 0 its nodes 1 and 2 too.
+const aNodes = (c: Context_): Array<NewNode> => {
+  const tree = c.focus === "tree"
+  const taken = new Set(c.seen.nodes.map(([l, i]) => `${l} ${i}`))
+  const fresh = (l: number) => {
+    let i = 0
+    while (taken.has(`${l} ${i}`)) i++
+    taken.add(`${l} ${i}`)
+    return [l, i] as const
+  }
+  const newOnly = tree && chance(c.random, 0.85)
+  return Array.from({ length: between(c.random, 1, 3) }, () => {
+    const [l, i] = newOnly ? fresh(c.random.pick([0, 0, 1, 2])) : chance(c.random, tree ? 0.2 : 0.5) ? aPart(c, LEVELS) : [c.random.pick([0, 0, 1, 2]), between(c.random, 0, tree ? 2 : 3)]
+    return { l, i, text: c.random.pick(TEXTS) }
+  })
+}
+
+const aView = (c: Context_): View => ({
+  name: c.random.pick(["chat", "seen"] as const),
+  parts: Array.from({ length: between(c.random, 0, 3) }, () => aPart(c)),
+  batch: c.random.pick([true, false])
+})
+
+const aUsage = (c: Context_): NewUsage => {
+  // In a seed of the tree or of the turns, small counts, whose sums
+  // `usageTotals` reads back; else the tokens, the largest too.
+  const small = c.focus === "tree" || c.focus === "turns"
+  const count = () => c.random.pick(small ? [0, 1, 2, 1000] : NUMBERS)
+  return {
     served: c.random.pick(["turn", "compaction", "goal"] as const),
     // Most often a turn that is there, as the turn loop gives it: in a seed
     // of the turns, its first turn half the time (two rows of usage of one
@@ -540,35 +474,62 @@ const GENERATORS: Record<Member, Generator> = {
     searches: c.random.pick([undefined, ...(small ? [0, 1] : NUMBERS)]),
     micros: c.random.pick([undefined, null, ...(small ? [0, 1, 1000] : NUMBERS)]),
     expected: c.random.pick([undefined, null, ...(small ? [0, 1, 1000] : NUMBERS)])
-  }]
-  },
-  startTurn: (c) => {
-    const running = c.seen.turns.filter((turn) => turn.status === "running")
-    // In a seed of the turns, most often the agent of `AGENTS` with the
-    // fewest running turns, and a ceiling that the store takes: two
-    // running turns of each (`runningTurns`). Else half the time the agent
-    // of a turn that runs.
-    const fewest = () => {
-      const counts = AGENTS.map((agent) => running.filter((turn) => turn.agent === agent).length)
-      return c.random.pick(AGENTS.filter((_, k) => counts[k] === Math.min(...counts)))
+  }
+}
+
+// The end of a turn (a logged event's `endTurn`): most often one that runs.
+const anEnd = (c: Context_): Then => {
+  const running = c.seen.turns.filter((turn) => turn.status === "running").map((turn) => turn.id)
+  return {
+    _tag: "endTurn",
+    turn: anId(c.random, running.length > 0 && chance(c.random, 0.8) ? running : turnIds(c), callIds(c)),
+    status: c.random.pick(["done", "stopped", "failed"] as const),
+    why: chance(c.random, 0.7) ? c.random.pick([null, ...TEXTS]) : null
+  }
+}
+
+// A wake-up's fire (an offer's write): most often a row whose fire waits
+// and whose last fire is settled, one that fires; in a seed of the
+// wake-ups, most often with the read of the fire that the row waits for.
+const aFire = (c: Context_) => {
+  const waiting = c.seen.wakes.filter((wake) => wake.pending !== null && wake.settled)
+  const row = waiting.length > 0 && chance(c.random, 0.8) ? c.random.pick(waiting) : undefined
+  const pending = row?.pending ?? c.now
+  const exact = c.focus === "wakes" && chance(c.random, 0.85)
+  return {
+    _tag: "fireWake" as const,
+    wake: row?.id ?? anId(c.random, wakeIds(c)),
+    read: {
+      pending: exact ? pending : c.random.pick([pending, pending, pending - 1, pending + 1, MAX + 1, 0.5]),
+      missed: exact ? row?.missed ?? 0 : c.random.pick([row?.missed ?? 0, 0, 1, 1000, -1, 0.5])
     }
+  }
+}
+
+type Generator = (c: Context_) => ReadonlyArray<unknown>
+
+// One generator for each member that writes: its arguments.
+const GENERATORS: Record<Member, Generator> = {
+  commit: (c) => [aChange(c)],
+  beginTurn: (c) => {
+    // In a seed of the turns, most often a ceiling that the store takes, so
+    // that two turns and more run (`runningTurns`).
     const steered = c.focus === "turns" && chance(c.random, 0.85)
     return [{
-      agent: steered
-        ? fewest()
-        : running.length > 0 && chance(c.random, 0.5)
-        ? c.random.pick(running).agent
-        : c.random.pick(c.focus === "turns" ? [null, 1, MAX, MAX] : [undefined, null, 1, 2, MAX]),
-      pick: c.random.pick(PICKS),
       head: c.seen.heads.length > 0 && chance(c.random, 0.3) ? c.random.pick(c.seen.heads).body : c.random.pick(["{}", ...TEXTS]),
-      firstMsg: c.random.pick([0, c.seen.count, MAX, -1]),
       ...(steered ? c.random.pick([{}, { steps: 20, tokens: 100_000 }]) : aCeiling(c.random))
-    }]
+    }, c.random.pick([0, c.seen.count, MAX, MAX + 1, 0.5, -1])]
   },
-  endTurn: (c) => {
-    const running = c.seen.turns.filter((turn) => turn.status === "running").map((turn) => turn.id)
-    return [anId(c.random, running.length > 0 && chance(c.random, 0.8) ? running : turnIds(c), callIds(c)), c.random.pick(["done", "stopped", "failed"] as const), ...(chance(c.random, 0.7) ? [c.random.pick([null, ...TEXTS])] : [])]
-  },
+  // Most often a turn that runs: the restart of a cut turn.
+  resumeTurn: (c) => [prefer(c.random, c.seen.turns.filter((turn) => turn.status === "running").map((turn) => turn.id), turnIds(c), callIds(c))],
+  startProgram: (c) => [{ turn: anId(c.random, turnIds(c), callIds(c)), vendorId: `call_${c.seen.calls.length}`, fn: "run", input: c.random.pick(TEXTS) }],
+  takeIn: (c) => [
+    prefer(c.random, c.seen.turns.filter((turn) => turn.status === "running").map((turn) => turn.id), turnIds(c), callIds(c)),
+    c.random.pick(TEXTS),
+    c.random.pick([-1, 0, 1, c.seen.count - 1, c.seen.count, MAX, MAX + 1, 0.5])
+  ],
+  setDraft: ({ random }) => [random.pick([null, ...TEXTS])],
+  setWakeups: ({ random }) => [random.pick([true, false])],
   addTurnItem: (c) => [
     prefer(c.random, c.seen.turns.filter((turn) => turn.status === "running").map((turn) => turn.id), turnIds(c), callIds(c)),
     c.random.pick(["user", "turn", "back"] as const),
@@ -610,7 +571,7 @@ const GENERATORS: Record<Member, Generator> = {
       ...(chance(c.random, 0.5) ? { shown: c.random.pick(NUMBERS) } : {})
     }]
   },
-  setCallPgid: (c) => [anId(c.random, callIds(c), turnIds(c)), c.random.pick(below32(NUMBERS))],
+  setCallPgid: (c) => [anId(c.random, callIds(c), turnIds(c)), c.random.pick(NUMBERS)],
   pendCall: (c) => {
     const functions = c.seen.calls.filter((call) => call.parent !== null && call.status === "running").map((call) => call.id)
     return [anId(c.random, functions.length > 0 && chance(c.random, 0.9) ? functions : callIds(c), turnIds(c)), c.random.pick(["approval {n}", "", `${emoji} {n} {n}`, "a\u0000{n}"])]
@@ -627,16 +588,16 @@ const GENERATORS: Record<Member, Generator> = {
   startApproval: (c) => [prefer(c.random, inState(c, "yes"), approvalIds(c), callIds(c))],
   endApproval: (c) => [prefer(c.random, inState(c, "running"), approvalIds(c), callIds(c)), { status: c.random.pick(["done", "failed", "cut"] as const), output: c.random.pick(TEXTS) }],
   cutApprovals: (c) => [c.random.pick(TEXTS)],
-  tellApproval: (c) => [prefer(c.random, untold(c), approvalIds(c), callIds(c)), anId(c.random, messageIds(c))],
   makeWake: (c) => {
     const { random } = c
     const routine = chance(random, 0.5)
     // Some rows as the program makes them (a text, a cron or a time, and a
     // zone that are well formed, a first slot near now, and room for them):
     // half, and more in a seed of the approvals or of the wake-ups, so that
-    // the wake-ups' reads compare lists; the others of the tokens.
+    // the wake-ups' reads compare lists; the others of the tokens, past
+    // 2^53 and a fraction too.
     const formed = chance(random, c.focus === "approvals" ? 0.8 : c.focus === "wakes" ? 0.7 : 0.5)
-    const first = random.pick(formed ? [c.now - 2 * H, c.now - H, c.now, c.now + H] : [c.now - 2 * H, c.now - H, c.now, c.now + H, c.now + 3 * H, MAX])
+    const first = random.pick(formed ? [c.now - 2 * H, c.now - H, c.now, c.now + H] : [c.now - 2 * H, c.now - H, c.now, c.now + H, c.now + 3 * H, MAX, MAX + 1, c.now + 0.5])
     const right = formed || chance(random, 0.9)
     // A formed row names a turn and a call that are there, or neither (the
     // table's check: both or none), and its `at` is its first slot.
@@ -652,7 +613,7 @@ const GENERATORS: Record<Member, Generator> = {
     return [{
       text: formed ? random.pick(["a", "A", "a ", "é", emoji]) : random.pick(WAKE_TEXTS),
       ...(routine === right ? { cron: formed ? random.pick(["0 * * * *", "0 9 * * 1-5"]) : random.pick(["0 * * * *", "0 9 * * 1-5", ...upTo(256)]) } : {}),
-      ...(routine !== right || !right ? { at: formed ? first : random.pick([first, atMost(first + 1)]) } : {}),
+      ...(routine !== right || !right ? { at: formed ? first : random.pick([first, first + 1]) } : {}),
       zone: formed ? random.pick(["Europe/Berlin", "UTC"]) : random.pick(["Europe/Berlin", "UTC", "europe/berlin", ...upTo(128)]),
       first,
       ...(by === "both" ? { turn: call?.turn ?? anId(random, turnIds(c)), call: call?.id ?? anId(random, callIds(c)) } : {}),
@@ -667,24 +628,11 @@ const GENERATORS: Record<Member, Generator> = {
     // In a seed of the wake-ups, most often the firer's own write: the slot
     // now, none missed, and the next slot: none, in an hour, or due at once
     // (a slot that the clock passed, as after a sleep: `dueWakes`).
-    if (c.focus === "wakes" && chance(c.random, 0.7)) return [id, { pending: c.now, missed: 0, due: c.random.pick([null, atMost(c.now + H), c.now]) }]
+    if (c.focus === "wakes" && chance(c.random, 0.7)) return [id, { pending: c.now, missed: 0, due: c.random.pick([null, c.now + H, c.now]) }]
     return [id, {
-      pending: c.random.pick([...slots(row, c.now), MAX]),
-      missed: c.random.pick([0, 1, 999, 1000, 1001, MAX]),
-      due: c.random.pick([null, atMost(c.now + H), atMost(c.now + 2 * H), c.now - H, MAX])
-    }]
-  },
-  fireWake: (c) => {
-    // A row whose fire waits and whose last fire is settled: one that fires.
-    const waiting = c.seen.wakes.filter((wake) => wake.pending !== null && wake.settled)
-    const row = waiting.length > 0 && chance(c.random, 0.8) ? c.random.pick(waiting) : undefined
-    const id = row?.id ?? anId(c.random, wakeIds(c))
-    const pending = row?.pending ?? c.now
-    // In a seed of the wake-ups, most often the fire that the row waits for.
-    const exact = c.focus === "wakes" && chance(c.random, 0.85)
-    return [id, prefer(c.random, turnIds(c), turnIds(c), callIds(c)), {
-      pending: exact ? pending : c.random.pick([pending, pending, pending - 1, atMost(pending + 1)]),
-      missed: exact ? row?.missed ?? 0 : c.random.pick([row?.missed ?? 0, 0, 1, 1000])
+      pending: c.random.pick([...slots(row, c.now), MAX, MAX + 1, c.now + 0.5]),
+      missed: c.random.pick([0, 1, 999, 1000, 1001, MAX, -1, 0.5]),
+      due: c.random.pick([null, c.now + H, c.now + 2 * H, c.now - H, MAX, MAX + 1, c.now + 0.5])
     }]
   },
   settleWake: (c) => {
@@ -702,21 +650,6 @@ const GENERATORS: Record<Member, Generator> = {
     const maker = c.seen.wakes.find((wake) => wake.id === id)?.call ?? null
     const call = maker !== null && functions.includes(maker) && chance(c.random, 0.5) ? maker : prefer(c.random, functions, callIds(c), turnIds(c))
     return [id, why, ...(chance(c.random, 0.7) ? [c.random.pick([null, call])] : [])]
-  },
-  addEvent: (c) => {
-    const { random } = c
-    const type = random.pick(["accepted", "message", "start", "end", "call"] as const)
-    if (type === "accepted" || type === "message") {
-      const msg = anId(random, messageIds(c))
-      const msgLast = type === "message" ? random.pick([msg, msg, msg, msg + 1]) : random.pick([msg, msg + 1, c.seen.count - 1, msg - 1])
-      return [{ type, msg, msgLast }]
-    }
-    if (type === "call") {
-      const call = c.seen.calls.length > 0 && chance(random, 0.8) ? random.pick(c.seen.calls) : undefined
-      return [{ type, turn: call?.turn ?? anId(random, turnIds(c)), call: call?.id ?? anId(random, callIds(c)) }]
-    }
-    const ended = c.seen.turns.filter((turn) => turn.status !== "running").map((turn) => turn.id)
-    return [{ type, turn: anId(random, type === "end" && ended.length > 0 && chance(random, 0.8) ? ended : turnIds(c), callIds(c)) }]
   },
   // In a seed of the messages, one row and more (`diagnostics(1, 2)`).
   addDiagnostics: (c) => [
@@ -740,25 +673,16 @@ const say: Generator = (c) => {
 }
 
 // How often the generator calls each member, and `say` (`SAY`), of a sum
-// of about 60.
+// of about 60. `commit` writes most of the chat: the log, the tree, the
+// views, the usage, the turns' ends and the events.
 const WEIGHTS: Record<Member, number> = {
-  commit: 1,
-  beginTurn: 1,
+  commit: 14,
+  beginTurn: 4,
+  resumeTurn: 1,
   startProgram: 1,
   takeIn: 1,
-  setPick: 1,
-  setGoal: 1,
   setDraft: 1,
-  setTaken: 1,
   setWakeups: 1,
-  append: 4,
-  putNodes: 2,
-  putView: 1,
-  putImage: 2,
-  putHead: 1,
-  addUsage: 2,
-  startTurn: 3,
-  endTurn: 2,
   addTurnItem: 2,
   startCall: 5,
   endCall: 2,
@@ -769,13 +693,10 @@ const WEIGHTS: Record<Member, number> = {
   startApproval: 1,
   endApproval: 1,
   cutApprovals: 1,
-  tellApproval: 1,
   makeWake: 2,
   pendWake: 2,
-  fireWake: 2,
   settleWake: 1,
   stopWake: 1,
-  addEvent: 2,
   addDiagnostics: 1,
   dropDiagnostics: 1
 }
@@ -785,21 +706,24 @@ const SAY = 4
 const MEMBERS = Object.keys(GENERATORS) as Array<Member>
 const BAG: ReadonlyArray<Name> = [...MEMBERS.flatMap((member) => Array.from({ length: WEIGHTS[member] }, () => member)), ...Array.from({ length: SAY }, () => "say" as const)]
 
-// A write of a commit's event, from the generator of its member alone; a
-// told approval comes only as the commit's failing write, or as an offer's
-// write, so that the seeds keep approvals not told (`LISTS`).
+// A write of a commit's logged event: of each kind but `tellApproval`. A
+// told approval comes only as the commit's failing write, as an offer's
+// write, or as a way's note (`tell`), so that the seeds keep approvals not
+// told (`LISTS`).
 const aThen = (c: Context_): Then => {
   const kind = c.random.pick(["endTurn", "endCall", "addTurnItem", "addUsage", "settleWake", "stopWake", "setWakeups"] as const)
-  const [a, b, d] = GENERATORS[kind](c) as [never, never, never]
   switch (kind) {
     case "endTurn":
-      return { _tag: kind, turn: a, status: b, why: d ?? null }
+      return anEnd(c)
+    case "addUsage":
+      return { _tag: kind, usage: aUsage(c) }
+  }
+  const [a, b, d] = GENERATORS[kind](c) as [never, never, never]
+  switch (kind) {
     case "endCall":
       return { _tag: kind, call: a, end: b }
     case "addTurnItem":
       return { _tag: kind, turn: a, kind: b, body: d }
-    case "addUsage":
-      return { _tag: kind, usage: a }
     case "settleWake":
       return { _tag: kind, wake: a, turn: b, end: d }
     case "stopWake":
@@ -810,10 +734,10 @@ const aThen = (c: Context_): Then => {
 }
 
 // A commit's parts: messages (one at least where its event needs its first
-// page), at times a node, a view and a usage, and an event: none, logged
+// page), at times nodes, views and a usage, and an event: none, logged
 // with its writes, a person's accepted message that starts a turn or not,
-// or an offer with its write. One time in five its last write fails: a told
-// approval that is not there.
+// or an offer with its write (a wake-up's fire, or a told approval). One
+// time in five its last write fails: a told approval that is not there.
 const aChange = (c: Context_): Change => {
   const { random } = c
   const event = random.pick(["none", "logged", "logged", "accepted", "offered"] as const)
@@ -821,63 +745,71 @@ const aChange = (c: Context_): Change => {
   const fails = chance(random, 0.2) && messages.length > 0
   const then = [...Array.from({ length: between(random, 0, 2) }, () => aThen(c)), ...(fails ? [{ _tag: "tellApproval" as const, approval: MAX }] : [])]
   const turn = () => ({ head: random.pick(["{}", ...TEXTS]), ...aCeiling(random) })
-  const offerWrite = (): Change["event"] => {
-    const [wake, , read] = GENERATORS.fireWake(c) as [number, number, { pending: number; missed: number }]
-    return { _tag: "offered", turn: turn(), write: chance(random, 0.5) ? { _tag: "fireWake", wake, read } : { _tag: "tellApproval", approval: GENERATORS.tellApproval(c)[0] as number } }
-  }
-  return {
+  return change({
     messages,
     key: messages.length > 0 && chance(random, 0.3) ? aKey(c) : null,
-    nodes: chance(random, 0.2) ? GENERATORS.putNodes(c)[0] as Change["nodes"] : [],
-    views: [],
-    usage: chance(random, 0.3) ? GENERATORS.addUsage(c) as Change["usage"] : [],
+    nodes: chance(random, 0.2) ? aNodes(c) : [],
+    views: chance(random, 0.2) ? Array.from({ length: between(random, 1, 2) }, () => aView(c)) : [],
+    usage: chance(random, 0.3) ? [aUsage(c)] : [],
     event: event === "none"
       ? null
       : event === "logged"
       ? { _tag: "logged", then }
       : event === "accepted"
       ? { _tag: "accepted", turn: chance(random, 0.5) ? turn() : null }
-      : offerWrite()
-  }
+      : { _tag: "offered", turn: turn(), write: chance(random, 0.5) ? aFire(c) : { _tag: "tellApproval", approval: prefer(random, untold(c), approvalIds(c), callIds(c)) } }
+  })
 }
+
+// The commits of the ways, each of one part: a note that tells an end
+// (`tell`), a wake-up's fire with its message and turn (`fire`), nodes
+// (`nodes`), a usage (`usage`), a turn's end (`end`).
+const tell: Generator = (c) => [change({
+  messages: [{ kind: "note", text: c.random.pick(TEXTS) }],
+  event: { _tag: "logged", then: [{ _tag: "tellApproval", approval: prefer(c.random, untold(c), approvalIds(c), callIds(c)) }] }
+})]
+const fire: Generator = (c) => [change({ messages: [{ kind: "wake", text: c.random.pick(TEXTS) }], event: { _tag: "offered", turn: { head: "{}" }, write: aFire(c) } })]
+const nodes: Generator = (c) => [change({ nodes: aNodes(c) })]
+const usage: Generator = (c) => [change({ usage: [aUsage(c)] })]
+const end: Generator = (c) => [change({ event: { _tag: "logged", then: [anEnd(c)] } })]
 
 // The clock's moves between two steps, from the one before: none, a
 // millisecond, a second, an hour, the wait of an approval and past it,
 // and back an hour.
 const MOVES: ReadonlyArray<number> = [0, 0, 1, 1000, H, WAIT, WAIT + 1, -H]
 
+// A way: a step's name, the count of the rows that it can take (none: the
+// way is closed), how often a step takes it, and the generator of its
+// arguments when it is not the member's own.
+type Way = readonly [Name, number, number, Generator?]
+
 // The ways of a seed's focus: the steps that take its rows through their
-// states as the program takes them, each with the count of the rows that
-// it can take (none: the way is closed) and how often a step takes it. The
-// approvals: a call that runs to `pendCall`; an approval answered, expired,
-// started and ended, and told of its end at a message (one written first,
-// if the chat has none) while another end stays untold, so that the chat
-// keeps told and untold ends (`untoldApprovals`); a wake-up that a function makes
-// or stops (`wakesOf`). The wake-ups: a turn and calls to fire them and to
-// make them, rows made, their fires waiting and fired (settled only by the
-// bag, so that some stay unsettled), and some stopped. The tree: nodes, and
-// usage of a node. The turns: turns of one agent, their items and usage,
-// and fires of wake-ups. The messages: images, a message with two of them,
-// keyed messages and diagnostics.
-const WAYS = (c: Context_): ReadonlyArray<readonly [Name, number, number]> => {
+// states as the program takes them. The approvals: a call that runs to
+// `pendCall`; an approval answered, expired, started and ended, and told of
+// its end by a note while another end stays untold, so that the chat keeps
+// told and untold ends (`untoldApprovals`); a wake-up that a function makes
+// or stops (`wakesOf`). The wake-ups: a turn and calls to make them, rows
+// made, their fires waiting and fired (settled only by the bag, so that
+// some stay unsettled), and some stopped. The tree: nodes, and usage of a
+// node. The turns: turns, their ends, their items and usage, and fires of
+// wake-ups, each a turn. The messages: keyed messages and diagnostics.
+const WAYS = (c: Context_): ReadonlyArray<Way> => {
   const turnsRunning = c.seen.turns.filter((turn) => turn.status === "running").length
   const programsRunning = c.seen.calls.filter((call) => call.parent === null && call.status === "running").length
   const active = c.seen.wakes.filter((wake) => wake.stopped === null)
+  const fireable = active.filter((wake) => wake.pending !== null && wake.settled).length
   switch (c.focus) {
     case "approvals":
       return [
-        // An end told at a message (the tell's reference needs one), while
-        // another stays untold: the chat keeps both (`untoldApprovals`).
-        ["append", untold(c).length > 0 && c.seen.count === 0 ? 1 : 0, 0.5],
         // The first tell at two untold ends, the others at three: one told
         // and two untold stay.
-        ["tellApproval", c.seen.count > 0 && untold(c).length >= (c.seen.approvals.some((approval) => approval.msg !== null) ? 3 : 2) ? untold(c).length : 0, 0.3],
+        ["commit", untold(c).length >= (c.seen.approvals.some((approval) => approval.msg !== null) ? 3 : 2) ? untold(c).length : 0, 0.3, tell],
         // Two answered yes first, which no expiry takes
         // (`approvals(pending, yes)`).
         ["answerApproval", inState(c, "yes").length < 2 ? inState(c, "pending").length : 0, 0.5],
         ["pendCall", c.seen.calls.filter((call) => call.parent !== null && call.status === "running").length, 0.7],
         ["startCall", programsRunning, 0.4],
-        ["startTurn", turnsRunning === 0 ? 1 : 0, 0.3],
+        ["beginTurn", turnsRunning === 0 ? 1 : 0, 0.3],
         ["startCall", turnsRunning > 0 && programsRunning === 0 ? 1 : 0, 0.4],
         // An expiry while two others wait or are answered yes, which stay.
         ["expireApprovals", inState(c, "pending").length + inState(c, "yes").length >= 3 ? c.seen.approvals.filter((approval) => approval.status === "pending" && c.now - approval.created > WAIT).length : 0, 0.3],
@@ -891,7 +823,7 @@ const WAYS = (c: Context_): ReadonlyArray<readonly [Name, number, number]> => {
       ]
     case "wakes":
       return [
-        ["startTurn", c.seen.turns.length === 0 ? 1 : 0, 0.3],
+        ["beginTurn", c.seen.turns.length === 0 ? 1 : 0, 0.3],
         // A program's function calls first, which make rows (`wakesOf`).
         ["startCall", turnsRunning > 0 && c.seen.calls.filter((call) => call.parent !== null).length < 3 ? 1 : 0, c.seen.calls.length < 2 ? 0.6 : 0.3],
         // Rows enough for two of each state on purpose: active, stopped,
@@ -901,43 +833,40 @@ const WAYS = (c: Context_): ReadonlyArray<readonly [Name, number, number]> => {
         // often once two rows stopped.
         ["makeWake", active.length < 5 ? 1 : 0, 0.45],
         ["pendWake", active.filter((wake) => wake.pending === null && wake.settled).length, active.filter((wake) => !wake.settled).length < 2 ? 0.3 : 0.05],
-        ["fireWake", active.filter((wake) => wake.pending !== null && wake.settled).length, 0.45],
+        ["commit", fireable, 0.45, fire],
         ["stopWake", active.length >= 2 ? active.length : 0, c.seen.wakes.length - active.length < 2 ? 0.15 : 0.03]
       ]
     case "tree":
-      return [["putNodes", 1, 0.35], ["addUsage", c.seen.nodes.length, 0.3]]
+      return [["commit", 1, 0.35, nodes], ["commit", c.seen.nodes.length, 0.3, usage]]
     case "turns":
       return [
-        // Two running turns of each of `AGENTS`, and then fewer new turns.
-        ["startTurn", 1, turnsRunning < 2 * AGENTS.length ? 0.25 : 0.08],
+        // Turns that run, and then fewer new turns; some end, so that
+        // `runningTurns` leaves them out.
+        ["beginTurn", 1, turnsRunning < 6 ? 0.25 : 0.08],
+        ["commit", turnsRunning >= 3 ? turnsRunning : 0, 0.1, end],
         ["addTurnItem", turnsRunning, 0.25],
-        ["addUsage", c.seen.turns.length, 0.25],
-        // The fires of wake-ups, each of a turn that is there.
+        ["commit", c.seen.turns.length, 0.25, usage],
+        // The fires of wake-ups, each a turn of its own.
         ["makeWake", 1, 0.06],
         ["pendWake", active.filter((wake) => wake.pending === null && wake.settled).length, 0.1],
-        ["fireWake", active.filter((wake) => wake.pending !== null && wake.settled).length, 0.2]
+        ["commit", fireable, 0.2, fire]
       ]
     case "messages":
       return [
-        ["putImage", c.seen.images.length < 3 ? 1 : 0, 0.3],
-        ["append", c.seen.images.length >= 2 ? 1 : 0, 0.25],
-        ["say", 1, 0.2],
+        ["say", 1, 0.25],
         ["addDiagnostics", 1, 0.15]
       ]
   }
 }
 
-// A step's member: the first way of the focus that the step takes, else a
-// member of the bag.
-const next = (c: Context_): Name => {
-  for (const [member, rows, p] of WAYS(c)) if (rows > 0 && chance(c.random, p)) return member
-  return c.random.pick(BAG)
-}
-
+// A step: the first way of the focus that the step takes, else a member of
+// the bag.
 const generate = (c: Context_, at: number): Step => {
-  const member = next(c)
-  if (member === "say") return { at, member, args: say(c) }
-  return { at, member, args: GENERATORS[member](c) }
+  for (const [member, rows, p, way] of WAYS(c)) {
+    if (rows > 0 && chance(c.random, p)) return { at, member, args: way !== undefined ? way(c) : member === "say" ? say(c) : GENERATORS[member](c) }
+  }
+  const member = c.random.pick(BAG)
+  return { at, member, args: member === "say" ? say(c) : GENERATORS[member](c) }
 }
 
 // Runs a step's call on a store.
@@ -948,10 +877,20 @@ const apply = (store: StoreService, step: Step): Effect.Effect<unknown, unknown>
   }
   if (step.member === "say") {
     const [messages, key] = step.args as [ReadonlyArray<NewMessage>, string]
-    return store.commit({ messages, key, nodes: [], views: [], usage: [], event: { _tag: "accepted", turn: null } })
+    return store.commit(change({ messages, key, event: { _tag: "accepted", turn: null } }))
   }
   const member = store[step.member] as (...args: ReadonlyArray<unknown>) => Effect.Effect<unknown, unknown>
   return member(...step.args)
+}
+
+// The keys that a step gives a message: `say`'s, and a commit's.
+const keysOf = (step: Step): ReadonlyArray<string> => {
+  if (step.member === "say" && typeof step.args[1] === "string") return [step.args[1]]
+  if (step.member === "commit") {
+    const key = (step.args[0] as Change).key
+    return key === null ? [] : [key]
+  }
+  return []
 }
 
 // The comparison
@@ -1002,19 +941,13 @@ const show = (value: unknown): string =>
 
 const same = (a: unknown, b: unknown) => Bun.deepEquals(a, b, true)
 
-// The keys that the end's `keyed` reads leave out, with the reason.
-const NOT_READ_KEYS = {
-  which: "a key of another form than SENDER_KEY",
-  why: "a known difference, which a later change of the shared store fixes: on MariaDB the read of such a key fails (a letter with an accent, the server's error 1267) or finds the message of the key that it pads (a key with a space at its end), where SQLite's gives none"
-}
-
-// The keys of the end's `keyed` reads: those that the seed gave, and their
-// near forms (another letter case, a key that is the start of one, a key
-// that one is the start of), and one that it did not give; but those of
-// `NOT_READ_KEYS`.
+// The keys of the end's `keyed` reads: those that the seed gave (of the
+// form and not), and their near forms (another letter case, a key that is
+// the start of one, a key that one is the start of), and one that it did
+// not give.
 const keysToRead = (keys: ReadonlyArray<string>) => {
   const near = keys.flatMap((key) => [key, swapCase(key), key.slice(0, -1), key + "x"])
-  return [...new Set([...near, "no-such-key"])].filter((key) => SENDER_KEY.test(key))
+  return [...new Set([...near, "no-such-key"])]
 }
 
 // The reads at a seed's end: each member of `Reads` but `NOT_COMPARED`,
@@ -1046,7 +979,7 @@ const endReads = (seen: Seen, keys: ReadonlyArray<string>, now: number): Array<r
     ["levels", (r) => r.levels],
     ["view(chat)", (r) => r.view("chat")],
     ["view(seen)", (r) => r.view("seen")],
-    ...missing(seen.images.map((image) => image.id)).map((n) => [`image(${n})`, (r: Reading) => r.image(n)] as const),
+    ["image(1)", (r) => r.image(1)],
     ...missing(seen.heads.map((head) => head.id)).map((n) => [`head(${n})`, (r: Reading) => r.head(n)] as const),
     ...missing(turns).map((n) => [`turn(${n})`, (r: Reading) => r.turn(n)] as const),
     ["turns(null, 1000)", (r) => r.turns(null, 1000)],
@@ -1113,7 +1046,7 @@ const familyOf = (name: string): string =>
       .replace(/^eventsAfter\(\d+, 1000\)$/, "eventsAfter(after, 1000)")
       .replace(/^messages\(0, \d+\)$/, "messages(0, count + 1)")
       .replace(/^usage\(\{ turn: \d+ \}\)$/, "usage({ turn: n })")
-      .replace(/^(imagesOf|image|head|turn|turnItems|calls|call|approval|approvalOf|approvalsOf|wakesOf)\(\d+\)$/, "$1(n)")
+      .replace(/^(imagesOf|head|turn|turnItems|calls|call|approval|approvalOf|approvalsOf|wakesOf)\(\d+\)$/, "$1(n)")
 
 // A row of a list's answer: its number (a wake-up's in a row that holds it).
 const rowId = (row: unknown): unknown =>
@@ -1152,7 +1085,9 @@ const STATES: ReadonlyArray<{ readonly read: string; readonly whole: string; rea
 // in each window of 100, each at least 17 times. Before the rule (a floor
 // of 1 in 10 and a generator that reached some lists by chance in about 2
 // seeds of 5 of the focus), some lists met the floor at the seeds 1 to 100
-// by one seed, and missed it at other ranges.
+// by one seed, and missed it at other ranges. Again on the seeds 1 to 500,
+// with the generator of the flat writes (most writes a `commit`; ec-10):
+// each list and state in 83 seeds or more of the 500 (100 of each focus).
 const LISTED = 0.05
 const LISTS: ReadonlyArray<string> = [
   "approvals()",
@@ -1165,7 +1100,6 @@ const LISTS: ReadonlyArray<string> = [
   "dueWakes(MAX)",
   "dueWakes(now)",
   "eventsAfter(after, 1000)",
-  "imagesOf(n)",
   "lastDiagnostics(1000)",
   "lastDiagnostics(2)",
   "levels",
@@ -1177,8 +1111,6 @@ const LISTS: ReadonlyArray<string> = [
   "nodesIn(0, 1, 3)",
   "nodesIn(1, 0, MAX)",
   "nodesIn(2, 0, MAX)",
-  "runningTurns(1)",
-  "runningTurns(MAX)",
   "runningTurns(null)",
   "turnItems(n)",
   "turns(null, 1000)",
@@ -1199,16 +1131,20 @@ const LISTS: ReadonlyArray<string> = [
 // rows, each with its reason.
 const ONE_AT_MOST = "one row at most, by its arguments (a limit of 1, or the one message 1)"
 const ONE_LAUNCH = "a seed's chat has one launch (its steps run in one), so one row"
+const NO_AGENT = "no member writes a turn of an agent (`TurnStart` has none): no row"
 const NOT_LISTED: ReadonlyArray<{ readonly read: string; readonly why: string }> = [
   { read: "approvals([])", why: "no status is asked: no row" },
   { read: "dueWakes(0)", why: "no row is due at 0: every time that the generator gives a row is from T0 less two hours on" },
   { read: "endedRunTags", why: ONE_LAUNCH },
   { read: "eventsAfter(0, 1)", why: ONE_AT_MOST },
+  { read: "imagesOf(n)", why: "no member writes an image, so no message has one: no row" },
   { read: "launches(1)", why: ONE_AT_MOST },
   { read: "launches(10)", why: ONE_LAUNCH },
   { read: "messages(1, 2)", why: ONE_AT_MOST },
   { read: "messagesAfter(-1, none)", why: "no kind is asked: no row" },
   { read: "nodes([])", why: "no node is asked: no row" },
+  { read: "runningTurns(1)", why: NO_AGENT },
+  { read: "runningTurns(MAX)", why: NO_AGENT },
   { read: "snapshot(count, chat)", why: "two reads in one state (a count and the chat), not a list of rows" },
   { read: "turns(3, 1)", why: ONE_AT_MOST },
   { read: "turns(null, 1)", why: ONE_AT_MOST },
@@ -1314,7 +1250,7 @@ const runSeed = (version: string, seed: number, lite: typeof Chats.Service, mari
           const step = steps.length > 0 && chance(random, 0.1) ? { ...steps.at(-1)!, at } : generate(c, at)
           steps.push(step)
           calls[step.member] = (calls[step.member] ?? 0) + 1
-          if ((step.member === "append" || step.member === "say") && typeof step.args[1] === "string") keys.push(step.args[1])
+          keys.push(...keysOf(step))
           yield* TestClock.setTime(T0 + step.at)
           place = `at step ${k} (the clock at T0 + ${step.at}), ${step.member} on SQLite`
           const one = outcome(yield* Effect.exit(apply(a, step)))
@@ -1387,67 +1323,85 @@ const members = (lite: typeof Chats.Service) =>
   })
 
 // The fixed cases: each disagreement that the test found, cut to the steps
-// that show it, as the lead ruled it. The 32-bit columns (`NAMED`, O9): a
-// named difference, asserted as it is on both versions: each step of
-// `differ` gives SQLite's value, and on MariaDB a `StoreError` of its
-// member whose cause is the server's error 1264; the steps of `before`
-// give equal answers. The first seed and step of each, at the finding:
-// width seed 5, step 4; height seed 3, step 32; `l` seed 90, step 0;
-// `steps` seed 6, step 1; `pgid` seed 77, step 36.
+// that show it, now that the stores agree (ec-2.1). The comparison found
+// MariaDB's 32-bit columns (lead, O9): a number from 2^31 on, which SQLite
+// kept and MariaDB refused with the server's error 1264. The first seed
+// and step of each, at the finding: `l` seed 90, step 0; `steps` seed 6,
+// step 1; `pgid` seed 77, step 36 (and an image's width and height, which
+// no member writes now). Both stores now refuse such a number before the
+// transaction (`numberFault` of the core), as they refuse a fraction and a
+// number past 2^53: each step of `refused` fails on both with the same
+// `StoreError` (its `op`, and the check's own text), and changes nothing
+// of the chat (`look`); the steps of `before` give equal answers, each a
+// success.
 interface Fixed {
   readonly name: string
   readonly before: ReadonlyArray<Step>
-  readonly differ: ReadonlyArray<Step>
+  readonly refused: ReadonlyArray<{ readonly step: Step; readonly op: string; readonly cause: string }>
 }
-const image = (name: string, width: number, height: number) => ({ name, type: "image/png", width, height, source: "person", bytes: Uint8Array.of(0) })
+const BOUNDS = "a whole number from -2147483648 to 2147483647, not"
 const FIXED: ReadonlyArray<Fixed> = [
   {
-    name: "putImage with a width or a height of 2^31 and over: SQLite keeps it, MariaDB refuses it (1264)",
-    before: [{ at: 0, member: "putImage", args: [image("a", BITS_32 - 1, BITS_32 - 1)] }],
-    differ: [
-      { at: 0, member: "putImage", args: [image("b", BITS_32, 1)] },
-      { at: 0, member: "putImage", args: [image("c", 1, MAX)] }
+    name: "a commit of a node whose level is past 32 bits, or not whole: both refuse it with the same error, and write nothing",
+    before: [{ at: 0, member: "commit", args: [change({ nodes: [{ l: INT32 - 1, i: 0, text: "a" }] })] }],
+    refused: [
+      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: INT32, i: 0, text: "a" }] })] }, op: "putNodes", cause: `a node's level is ${BOUNDS} 2147483648` },
+      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: -INT32 - 1, i: 1, text: "a" }] })] }, op: "putNodes", cause: `a node's level is ${BOUNDS} -2147483649` },
+      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: MAX, i: 1, text: "a" }] })] }, op: "putNodes", cause: `a node's level is ${BOUNDS} 9007199254740991` },
+      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: 0.5, i: 1, text: "a" }] })] }, op: "putNodes", cause: "a node's level is a whole number, not 0.5" }
     ]
   },
   {
-    name: "putNodes with a level of 2^31 and over: SQLite keeps it, MariaDB refuses it (1264)",
-    before: [{ at: 0, member: "putNodes", args: [[{ l: BITS_32 - 1, i: 0, text: "a" }]] }],
-    differ: [{ at: 0, member: "putNodes", args: [[{ l: BITS_32, i: 0, text: "a" }]] }, { at: 0, member: "putNodes", args: [[{ l: MAX, i: 1, text: "a" }]] }]
-  },
-  {
-    name: "startTurn with a ceiling of 2^31 steps and over: SQLite keeps it, MariaDB refuses it (1264)",
-    before: [{ at: 0, member: "startTurn", args: [{ pick: PICK, head: "{}", firstMsg: 0, steps: BITS_32 - 1, tokens: MAX }] }],
-    differ: [
-      { at: 0, member: "startTurn", args: [{ pick: PICK, head: "{}", firstMsg: 0, steps: BITS_32, tokens: 1 }] },
-      { at: 0, member: "startTurn", args: [{ pick: PICK, head: "{}", firstMsg: 0, steps: MAX, tokens: MAX }] }
+    name: "beginTurn with a ceiling of 2^31 steps and over, or not whole: both refuse it with the same error, and write nothing",
+    before: [{ at: 0, member: "beginTurn", args: [{ head: "{}", steps: INT32 - 1, tokens: MAX }, 0] }],
+    refused: [
+      { step: { at: 0, member: "beginTurn", args: [{ head: "{}", steps: INT32, tokens: 1 }, 0] }, op: "beginTurn", cause: `a turn's steps is ${BOUNDS} 2147483648` },
+      { step: { at: 0, member: "beginTurn", args: [{ head: "{}", steps: MAX, tokens: MAX }, 0] }, op: "beginTurn", cause: `a turn's steps is ${BOUNDS} 9007199254740991` },
+      {
+        step: { at: 0, member: "beginTurn", args: [{ head: "{}", steps: 0.5, tokens: 1 }, 0] },
+        op: "beginTurn",
+        cause: "a turn's ceiling is both steps and tokens, each a whole number over 0, or neither, not 0.5 steps and 1 tokens"
+      }
     ]
   },
   {
-    name: "setCallPgid with a process group of 2^31 and over: SQLite keeps it, MariaDB refuses it (1264)",
+    name: "setCallPgid with a process group past 32 bits, or not whole: both refuse it with the same error, and write nothing",
     before: [
-      { at: 0, member: "startTurn", args: [{ pick: PICK, head: "{}", firstMsg: 0 }] },
+      { at: 0, member: "beginTurn", args: [{ head: "{}" }, 0] },
       { at: 0, member: "startCall", args: [{ turn: 1, vendorId: "call_1", fn: "run", input: "" }] },
-      { at: 0, member: "setCallPgid", args: [1, BITS_32 - 1] }
+      { at: 0, member: "setCallPgid", args: [1, INT32 - 1] },
+      { at: 0, member: "setCallPgid", args: [1, -INT32] }
     ],
-    differ: [{ at: 0, member: "setCallPgid", args: [1, BITS_32] }, { at: 0, member: "setCallPgid", args: [1, MAX] }]
+    refused: [
+      { step: { at: 0, member: "setCallPgid", args: [1, INT32] }, op: "setCallPgid", cause: `a process group is ${BOUNDS} 2147483648` },
+      { step: { at: 0, member: "setCallPgid", args: [1, -INT32 - 1] }, op: "setCallPgid", cause: `a process group is ${BOUNDS} -2147483649` },
+      { step: { at: 0, member: "setCallPgid", args: [1, MAX] }, op: "setCallPgid", cause: `a process group is ${BOUNDS} 9007199254740991` },
+      { step: { at: 0, member: "setCallPgid", args: [1, 0.5] }, op: "setCallPgid", cause: "a process group is a whole number, not 0.5" }
+    ]
+  },
+  {
+    name: "a fraction in a usage's count, and a time past 2^53 in a wake-up's make and in its fire's slot: both refuse it with the same error, and write nothing",
+    before: [
+      { at: 0, member: "commit", args: [change({ usage: [{ served: "turn", pick: PICK, input: MAX, cacheRead: 0, cacheWrite: 0, output: 1 }] })] },
+      { at: 0, member: "makeWake", args: [{ text: "a", at: T0 + H, zone: "UTC", first: T0 + H }, 20] },
+      { at: 0, member: "pendWake", args: [1, { pending: MAX, missed: 0, due: MAX }] }
+    ],
+    refused: [
+      {
+        step: { at: 0, member: "commit", args: [change({ usage: [{ served: "turn", pick: PICK, input: 0.5, cacheRead: 0, cacheWrite: 0, output: 1 }] })] },
+        op: "addUsage",
+        cause: "a usage's input is a whole number, not 0.5"
+      },
+      { step: { at: 0, member: "makeWake", args: [{ text: "a", at: MAX + 1, zone: "UTC", first: MAX + 1 }, 20] }, op: "makeWake", cause: "a wake-up's first is a whole number, not 9007199254740992" },
+      { step: { at: 0, member: "pendWake", args: [1, { pending: MAX + 1, missed: 0, due: null }] }, op: "pendWake", cause: "a slot is a whole number, not 9007199254740992" },
+      { step: { at: 0, member: "pendWake", args: [1, { pending: T0, missed: 0, due: MAX + 1 }] }, op: "pendWake", cause: "the next slot is a whole number, not 9007199254740992" }
+    ]
   }
 ]
 
-// The server's error number under a failure's causes.
-const errnoUnder = (exit: Exit.Exit<unknown, unknown>): number | undefined => {
-  if (Exit.isSuccess(exit)) return undefined
-  const reason = exit.cause.reasons[0]
-  let error: unknown = reason?._tag === "Fail" ? reason.error : undefined
-  for (let depth = 0; depth < 4 && error !== undefined; depth++) {
-    if (SqlError.isSqlError(error)) return errnoOf(error)
-    error = typeof error === "object" && error !== null && "cause" in error ? error.cause : undefined
-  }
-  return undefined
-}
-
 // The run of a fixed case on a new chat of each store, under the test
-// clock: for each step, the two answers (`outcome`), MariaDB's with the
-// server's error number, if any.
+// clock: for each step, the two answers (`outcome`), and whether it left
+// each chat as it was (`look`, before and after it).
 const runFixed = (seed: number, lite: typeof Chats.Service, maria: typeof Chats.Service, steps: ReadonlyArray<Step>) =>
   Effect.gen(function*() {
     const tenant = tenantOf(seed)
@@ -1456,12 +1410,14 @@ const runFixed = (seed: number, lite: typeof Chats.Service, maria: typeof Chats.
     return yield* Effect.scoped(Effect.gen(function*() {
       const a = yield* lite.store(tenant, chats[0], LAUNCH)
       const b = yield* maria.store(tenant, chats[1], LAUNCH)
-      const answers: Array<{ readonly step: string; readonly sqlite: unknown; readonly mariadb: unknown; readonly errno: number | null }> = []
+      const answers: Array<{ readonly step: string; readonly sqlite: unknown; readonly mariadb: unknown; readonly kept: { readonly sqlite: boolean; readonly mariadb: boolean } }> = []
       for (const step of steps) {
         yield* TestClock.setTime(T0 + step.at)
+        const before = [yield* look(a), yield* look(b)]
         const one = outcome(yield* Effect.exit(apply(a, step)))
-        const two = yield* Effect.exit(apply(b, step))
-        answers.push({ step: `${step.member}(${show(step.args).slice(1, -1)})`, sqlite: one, mariadb: outcome(two), errno: errnoUnder(two) ?? null })
+        const two = outcome(yield* Effect.exit(apply(b, step)))
+        const kept = { sqlite: same(before[0], yield* look(a)), mariadb: same(before[1], yield* look(b)) }
+        answers.push({ step: `${step.member}(${show(step.args).slice(1, -1)})`, sqlite: one, mariadb: two, kept })
       }
       return answers
     }))
@@ -1534,7 +1490,7 @@ for (const server of PATHS) {
     test("the generator calls each member of Store that writes, and the end reads each member of Reads but version; the seeds reach two rows of each list that the end reads, the rows that each read by a state leaves out, and keyed messages", async () => {
       const { reads, writes } = await withBoth((lite) => members(lite))
       expect(writes).toEqual([...MEMBERS.filter((member) => !NOT_GENERATED.some((one) => one.member === member)), ...NOT_GENERATED.map((one) => one.member)].sort())
-      const seen: Seen = { count: 1, lastMore: false, seq: 1, turns: [], calls: [], approvals: [], wakes: [], images: [], heads: [], nodes: [] }
+      const seen: Seen = { count: 1, lastMore: false, seq: 1, turns: [], calls: [], approvals: [], wakes: [], heads: [], nodes: [] }
       expect([...READ_MEMBERS(endReads(seen, ["k"], T0).map(([name]) => name)), ...NOT_COMPARED.map((one) => one.member)].sort()).toEqual(reads)
       expect(UNSHARED.length).toBe(1)
       reaching ??= reach()
@@ -1574,22 +1530,19 @@ for (const server of PATHS) {
       }, SLOW)
     }
 
-    for (const [k, { before, differ, name }] of FIXED.entries()) {
+    for (const [k, { before, name, refused }] of FIXED.entries()) {
       test(`fixed: ${name}`, async () => {
-        const answers = await withBoth((lite, maria) => runFixed(1000 + k, lite, maria, [...before, ...differ]))
+        const answers = await withBoth((lite, maria) => runFixed(1000 + k, lite, maria, [...before, ...refused.map(({ step }) => step)]))
         const kept = answers.slice(0, before.length)
-        const refused = answers.slice(before.length)
         // The steps before: equal answers, and SQLite's are successes.
         expect(kept.map(({ mariadb, sqlite, step }) => ({ step, sqlite, mariadb }))).toEqual(kept.map(({ sqlite, step }) => ({ step, sqlite, mariadb: sqlite })))
         expect(kept.every(({ sqlite }) => typeof sqlite === "object" && sqlite !== null && "ok" in sqlite)).toBe(true)
-        // The steps of the difference: SQLite's value, MariaDB's refusal.
-        expect(refused.map(({ errno, mariadb, sqlite, step }) => ({ step, sqlite: typeof sqlite === "object" && sqlite !== null && "ok" in sqlite, mariadb, errno }))).toEqual(
-          differ.map((step, j) => ({
-            step: refused[j]!.step,
-            sqlite: true,
-            mariadb: { failed: [{ fail: "StoreError", op: step.member, cause: "(SqlError)" }] },
-            errno: OUT_OF_RANGE
-          }))
+        // The steps refused: the same error on both, and each chat as it was.
+        expect(answers.slice(before.length).map(({ kept, mariadb, sqlite, step }) => ({ step, sqlite, mariadb, kept }))).toEqual(
+          refused.map(({ cause, op }, j) => {
+            const failed = { failed: [{ fail: "StoreError", op, cause }] }
+            return { step: answers[before.length + j]!.step, sqlite: failed, mariadb: failed, kept: { sqlite: true, mariadb: true } }
+          })
         )
       }, SLOW)
     }

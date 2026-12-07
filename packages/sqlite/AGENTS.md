@@ -13,13 +13,18 @@ The root `AGENTS.md` holds the rules for every file.
   changes of the tables), `./testing` (`packages/sqlite/tests/help.ts`,
   what the tests that need a real store share, and `harness`, SQLite's
   harness of the contract's suites), `./contract/harness`
-  (`packages/sqlite/tests/contract/harness.ts`, the type `Harness`, `PICK`
-  and `options`), `./contract/store1`
+  (`packages/sqlite/tests/contract/harness.ts`, the type `Harness`, `PICK`,
+  `options`, `change` and the seeded generator `seeded`),
+  `./contract/writes` (`packages/sqlite/tests/contract/writes.ts`, the
+  writes that a test uses to set a chat up, each through `commit` or
+  `beginTurn`: `append`, `startTurn`, `endTurn`, `putNodes`, `putView`,
+  `addUsage`, `tellApproval`; every package's tests may use it),
+  `./contract/store1`
   (`packages/sqlite/tests/contract/store1.ts`, the store's cases, part 1:
   the launch to a turn's ceiling, `storeCases1`), `./contract/store2`
   (`packages/sqlite/tests/contract/store2.ts`, the store's cases, part 2:
-  the comparison of a wake-up's states to the key of a message's sender,
-  `storeCases2`, and the model of the comparison), `./contract/reads`
+  the tag of a deployment to the key of a message's sender, `storeCases2`,
+  and the count of the seeds, `SEEDS`), `./contract/reads`
   (`packages/sqlite/tests/contract/reads.ts`, the reads' cases,
   `readsCases`) and `./contract/tenant`
   (`packages/sqlite/tests/contract/tenant.ts`, the suite of two tenants,
@@ -43,14 +48,15 @@ The root `AGENTS.md` holds the rules for every file.
   live owner, a trigger's refusal, and SQLite's own text of a refusal that
   a case of the suite asserts only as a `StoreError` and its op).
   `storeCases2(h)` (`tests/contract/store2.ts`) holds the store's cases from
-  the comparison of a wake-up's states with a model of them to the key of a
-  message's sender; `src/store.test.ts` runs it after `storeCases1`, with the
+  the tag of a deployment to the key of a message's sender; `src/store.test.ts` runs it after `storeCases1`, with the
   same harness (the helpers of part 1 that it uses read the harness that
   `storeCases1` set), and keeps the cases that need SQLite itself (the local
   layers, a second connection, the reads' layer itself, a trigger's refusal,
-  a change of the schema, SQLite's own text). The model of the comparison
-  (`SEEDS`, `STEPS`, `seeded`, `compareSeed` and the model's functions) is
-  exported, for a comparison of two stores.
+  a change of the schema, SQLite's own text). The count of the seeds
+  (`seedCount`, `SEEDS`) and `seeded` are exported, for the comparison of
+  two stores. The comparison of a wake-up's states with a model of them
+  ran here until ec-10; it runs on the core's rules now, in memory
+  (`packages/core/src/wake.test.ts`).
   `readsCases(h)` (`tests/contract/reads.ts`) holds the cases of the reads:
   what the reads of a chat give with no launch and beside one, and each
   member that the store has too answering the same on the store and on the
@@ -138,17 +144,21 @@ The root `AGENTS.md` holds the rules for every file.
 Every statement of `sql.ts`, now and later, has one form for SQLite and
 MariaDB (lead, ec-dwjz, R2; the full list is at the head of `sql.ts`):
 
-- No `update ... returning`: MariaDB refuses it. A write that needs the
-  rows it changes first selects their keys with the update's conditions
-  and the dialect's `forUpdate`, then updates by those keys, in one
-  transaction.
-- No `set` that reads a column which an earlier assignment of the same
-  `set` wrote: SQLite reads the old row, MariaDB the new value.
-- No scalar `min(a, b)` or `max(a, b)`, no `in (values ...)`, and a `sum`
-  cast to a whole number.
+- A write is plain: an insert, an update or a delete by its key, with
+  bound values and no expression on a stored column (no `case`, no
+  arithmetic on a column, no condition of a rule in a `where`). A rule of
+  a row that changes is a pure function of the core
+  (`packages/core/AGENTS.md`, "The rules of the rows that change"), which
+  the one generic `transition` calls (below).
+- No `update ... returning`: MariaDB refuses it.
+- No `in (values ...)`, and a `sum` cast to a whole number.
+- A number that the store writes passes the core's `numberFault` before
+  the transaction, so both stores refuse the same numbers (a fraction,
+  past 2^53, past 32 bits for MariaDB's `int` columns) with the same
+  `StoreError`.
 - What the two databases say in their own ways is a member of the
-  `Dialect`, and only there: `forUpdate`, `pickOf`, `putView`, `version`,
-  `ownerLive`, `snapshotBegin` and `beforeWrite`.
+  `Dialect`, and only there: `pickOf`, `putView`, `version`, `ownerLive`,
+  `snapshotBegin` and `beforeWrite`.
 - A snapshot (`Reading.snapshot`) is one transaction whose reads see one
   state. SQLite's begins with the driver's `BEGIN`; the dialect's
   `snapshotBegin`, where it has one, begins it instead (MariaDB's sets
@@ -180,13 +190,30 @@ one event are data (`Change`, `Logged`, `Then`, `NoteWrite`,
 
 - The steps (`sql.ts`, `storeOf`) have three shapes: rows appended (their
   numbers made under the chat's lock), columns of one row set by its key,
-  and a transition (the row locked and read, tested, changed). A member
-  is a sequence of them (`appendStep`, `turnStep`, `settleStep` and the
-  others); a member alone runs its step in a transaction of its own.
+  and a transition. A member is a sequence of them (`appendStep`,
+  `turnStep`, `settleStep` and the others); a member alone runs its step
+  in a transaction of its own.
+- The transition (`transition`, one generic function for every row that
+  changes by a rule: a turn, a call, an approval, a wake-up, the chat's
+  switch): inside the write's transaction, whose first statement locked
+  the chat (the dialect's `beforeWrite`; on SQLite the transaction holds
+  the file), it reads the row by its key with no lock of its own, reads
+  the clock after that read (the rule's `now`), calls the core's rule,
+  and updates by the key only the columns that changed,
+  as bound values. A table's description (`Changing`: `TURNS`, `CALLS`,
+  `APPROVALS`, `WAKES`, `CHATS`) names its read and the columns that a
+  rule may change; a rule that changes another column is a defect. Only
+  the changed columns are written, because SQLite's triggers of a column
+  fire when the column is in the `set` at all. A change of many rows of a
+  chat (`transitionAll`: `expireApprovals`, `cutApprovals`) takes the rows
+  that its one select read, reads the clock once after it, and writes the
+  rows with the same changed columns and values in one update by their
+  keys (`where chat = ? and n in (...)`), at most `BATCH` (500) keys each.
 - An error of a step fails the whole member, and the transaction rolls
   back: nothing in the store catches it and goes on. A step's error is the
-  `StoreError` of the member of its name (`as` in `commit`: `append`,
-  `startTurn`, `tellApproval`, ...), so a caller sees which write failed.
+  `StoreError` of its step's name (`as` in `commit`: `append`,
+  `putNodes`, `startTurn`, `endTurn`, `tellApproval`, `fireWake`, ...),
+  so a caller sees which write failed.
 - An interrupted member rolls back (Effect's `withTransaction`), and
   leaves no transaction open: the next write of the chat takes the lock.
 - `store.test.ts`, "The writes of one event: all or none", proves it: for

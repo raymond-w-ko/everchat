@@ -34,6 +34,7 @@ import {
   withClock
 } from "./store1.ts"
 import { keyedSay, story } from "./store2.ts"
+import { addUsage, append, endTurn, putNodes, startTurn } from "./writes.ts"
 
 export const readsCases = (h: Harness) => {
   // The reads, with no launch and beside one
@@ -43,7 +44,7 @@ export const readsCases = (h: Harness) => {
     const file = h.newFile()
     await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      yield* store.append([{ kind: "user", text: "one" }])
+      yield* append(store, [{ kind: "user", text: "one" }])
       const seen = yield* Effect.promise(() => h.withReads(file, Effect.gen(function*() {
         const reads = yield* Reads
         return { count: yield* reads.count, texts: (yield* reads.messages(0, 9)).map((message) => message.text), pick: (yield* reads.chat).pick, launches: yield* reads.launches(9) }
@@ -54,7 +55,7 @@ export const readsCases = (h: Harness) => {
       // The one launch is the store's, and it still runs.
       expect(seen.launches.map((one) => [one.id, one.pid, one.ended, one.why])).toEqual([[1, process.pid, null, null]])
       // The launch writes on, with the reads' connection closed or open.
-      yield* store.append([{ kind: "user", text: "two" }])
+      yield* append(store, [{ kind: "user", text: "two" }])
     }))
     expect(await launches(file)).toEqual([{ id: 1, pid: process.pid, ended: 1, why: "exit" }])
     // With no launch at all, the reads still work, and they leave the launches as they are.
@@ -92,12 +93,12 @@ export const readsCases = (h: Harness) => {
     const file = h.newFile()
     await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      yield* store.append([{ kind: "user", text: "one" }])
+      yield* append(store, [{ kind: "user", text: "one" }])
       const seen = yield* Effect.promise(() => h.withReads(file, Effect.gen(function*() {
         const reads = yield* Reads
         const first = yield* reads.version
         const still = yield* reads.version
-        yield* Effect.promise(() => Effect.runPromise(store.append([{ kind: "user", text: "two" }])))
+        yield* Effect.promise(() => Effect.runPromise(append(store, [{ kind: "user", text: "two" }])))
         return { first, still, later: yield* reads.version }
       })))
       expect(seen.still).toBe(seen.first)
@@ -109,23 +110,27 @@ export const readsCases = (h: Harness) => {
     const file = h.newFile()
     await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      yield* store.append(Array.from({ length: 5 }, (_, k) => ({ kind: "user" as const, text: "m" + k })))
-      yield* store.putNodes([{ l: 0, i: 0, text: "a" }, { l: 0, i: 1, text: "b" }, { l: 0, i: 3, text: "d" }, { l: 1, i: 0, text: "ab" }, { l: 2, i: 0, text: "abcd" }])
-      const first = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+      yield* append(store, Array.from({ length: 5 }, (_, k) => ({ kind: "user" as const, text: "m" + k })))
+      yield* putNodes(store, [{ l: 0, i: 0, text: "a" }, { l: 0, i: 1, text: "b" }, { l: 0, i: 3, text: "d" }, { l: 1, i: 0, text: "ab" }, { l: 2, i: 0, text: "abcd" }])
+      const first = yield* startTurn(store, { head: "{}", firstMsg: 0 })
       expect([first.ended, first.why]).toEqual([null, null])
       const program = yield* store.startCall({ turn: first.id, vendorId: "call_1", fn: "run", input: "return 1" })
       const inner = yield* store.startCall({ turn: first.id, parent: program, fn: "shell", input: "[\"ls\"]" })
       yield* store.endCall(inner, { status: "done", output: "a\nb" })
       yield* store.endCall(program, { status: "done", output: "a long result", shown: 6 })
       yield* store.addTurnItem(first.id, "user", "{}")
-      yield* store.endTurn(first.id, "failed", "it broke")
-      const second = yield* store.startTurn({ pick: { ...PICK, model: "other" }, head: "{}", firstMsg: 3 })
-      yield* store.addUsage({ served: "turn", turn: first.id, pick: PICK, request: "req_1", input: 10, cacheRead: 20, cacheWrite: 30, output: 4, expected: 25 })
-      yield* store.addUsage({ served: "turn", turn: second.id, pick: PICK, input: 1, cacheRead: 2, cacheWrite: 3, output: 4 })
-      yield* store.addUsage({ served: "compaction", node: [1, 0], pick: PICK, input: 100, cacheRead: 0, cacheWrite: 0, output: 9, micros: 7 })
+      yield* endTurn(store, first.id, "failed", "it broke")
+      // The second turn takes the chat's pick, which a pick of its own
+      // replaced: no event writes a pick, so plain SQL does.
+      yield* Effect.promise(() => h.write(file, "insert into everchat_pick (vendor, model, effort, speed, created) values (?, 'other', ?, ?, 0)", [PICK.vendor, PICK.effort, PICK.speed]))
+      yield* Effect.promise(() => h.write(file, "update everchat_chat set pick = (select id from everchat_pick where model = 'other') where id = 1"))
+      const second = yield* startTurn(store, { head: "{}", firstMsg: 3 })
+      yield* addUsage(store, { served: "turn", turn: first.id, pick: PICK, request: "req_1", input: 10, cacheRead: 20, cacheWrite: 30, output: 4, expected: 25 })
+      yield* addUsage(store, { served: "turn", turn: second.id, pick: PICK, input: 1, cacheRead: 2, cacheWrite: 3, output: 4 })
+      yield* addUsage(store, { served: "compaction", node: [1, 0], pick: PICK, input: 100, cacheRead: 0, cacheWrite: 0, output: 9, micros: 7 })
       // Two more nodes that share a level or a number with that one.
-      yield* store.addUsage({ served: "compaction", node: [1, 5], pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
-      yield* store.addUsage({ served: "compaction", node: [2, 0], pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
+      yield* addUsage(store, { served: "compaction", node: [1, 5], pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
+      yield* addUsage(store, { served: "compaction", node: [2, 0], pick: PICK, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
     }))
     await h.withReads(file, Effect.gen(function*() {
       const reads = yield* Reads
@@ -330,12 +335,12 @@ export const readsCases = (h: Harness) => {
     await withClock(file, Effect.gen(function*() {
       const store = yield* Store
       yield* TestClock.setTime(T0)
-      yield* store.append([{ kind: "wake", text: "page 1", more: true }, { kind: "wake", text: "page 2" }])
+      yield* append(store, [{ kind: "wake", text: "page 1", more: true }, { kind: "wake", text: "page 2" }])
       yield* TestClock.setTime(T0 + 1)
-      yield* store.append([{ kind: "wake", text: "one page" }])
-      yield* store.append([{ kind: "note", text: "a note" }, { kind: "user", text: "a word" }])
+      yield* append(store, [{ kind: "wake", text: "one page" }])
+      yield* append(store, [{ kind: "note", text: "a note" }, { kind: "user", text: "a word" }])
       yield* TestClock.setTime(T0 + 2)
-      yield* store.append([{ kind: "late", text: "a late result" }])
+      yield* append(store, [{ kind: "late", text: "a late result" }])
     }))
     const ask = (reads: Reading) => Effect.all([reads.fires(0), reads.fires(T0 - 1), reads.fires(T0), reads.fires(T0 + 1), reads.fires(T0 + 2)])
     expect(await h.rows(file, "select k.name as kind, m.more, m.created from everchat_msg m join everchat_kind k on k.id = m.kind order by m.i")).toEqual([
@@ -365,9 +370,9 @@ export const readsCases = (h: Harness) => {
       // its turn stopped by the ceiling.
       yield* fireSlot(store, 1, T0)
       yield* store.settleWake(2, yield* fireSlot(store, 2, T0), "failed")
-      yield* store.endTurn(yield* fireSlot(store, 2, T0 + H), "failed", "the model failed")
+      yield* endTurn(store, yield* fireSlot(store, 2, T0 + H), "failed", "the model failed")
       yield* store.settleWake(4, yield* fireSlot(store, 4, T0), "done")
-      yield* store.endTurn(yield* fireSlot(store, 5, T0), "stopped", CEILING_WHY)
+      yield* endTurn(store, yield* fireSlot(store, 5, T0), "stopped", CEILING_WHY)
       yield* store.setWakeups(false)
     }))
     const read = (reads: Reading) => Effect.map(reads.unsettledWakes(), (rows) => ({ rows: unsettledOf(rows), wakes: rows.map((row) => row.wake) }))
@@ -447,11 +452,11 @@ export const readsCases = (h: Harness) => {
     const file = h.newFile()
     const started = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      const wake = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0, steps: 20, tokens: 2_000_000 })
-      const person = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
-      const given = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0, steps: null, tokens: null })
-      const ended = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0, steps: 1, tokens: Number.MAX_SAFE_INTEGER })
-      yield* store.endTurn(ended.id, "stopped", CEILING_WHY)
+      const wake = yield* startTurn(store, { head: "{}", firstMsg: 0, steps: 20, tokens: 2_000_000 })
+      const person = yield* startTurn(store, { head: "{}", firstMsg: 0 })
+      const given = yield* startTurn(store, { head: "{}", firstMsg: 0, steps: null, tokens: null })
+      const ended = yield* startTurn(store, { head: "{}", firstMsg: 0, steps: 1, tokens: Number.MAX_SAFE_INTEGER })
+      yield* endTurn(store, ended.id, "stopped", CEILING_WHY)
       return [wake, person, given, ended].map((turn) => [turn.id, turn.steps, turn.tokens])
     }))
     expect(started).toEqual([[1, 20, 2_000_000], [2, null, null], [3, null, null], [4, 1, Number.MAX_SAFE_INTEGER]])

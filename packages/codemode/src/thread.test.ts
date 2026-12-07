@@ -11,7 +11,8 @@ import { Effect, Layer } from "effect"
 import { Functions } from "@everchat/core/functions"
 import { type Ran, Sandbox, STOPPED } from "@everchat/core/sandbox"
 import { Store } from "@everchat/core/store"
-import { newFile, PICK, withStore } from "@everchat/sqlite/testing"
+import { newFile, withStore } from "@everchat/sqlite/testing"
+import { startTurn } from "@everchat/sqlite/contract/writes"
 import { cases } from "../tests/cases.ts"
 import { inlineLayer } from "./inline.ts"
 import { loadQuickJSWasm } from "./pi/index.ts"
@@ -54,7 +55,7 @@ const run = (program: string, options: Options, fns: Layer.Layer<Functions> = sl
     Effect.gen(function*() {
       const store = yield* Store
       const box = yield* Sandbox
-      const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+      const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
       const call = yield* store.startCall({ turn: turn.id, vendorId: "call_0", fn: "run", input: program })
       const started = performance.now()
       const got = yield* box.run(program, { turn: turn.id, call })
@@ -70,7 +71,7 @@ const runs = (layer: Layer.Layer<Sandbox, never, Functions | Store>, programs: R
     Effect.gen(function*() {
       const store = yield* Store
       const box = yield* Sandbox
-      const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+      const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
       const results: Array<Ran> = []
       for (const [n, program] of programs.entries()) {
         const call = yield* store.startCall({ turn: turn.id, vendorId: "call_" + n, fn: "run", input: program })
@@ -199,7 +200,7 @@ const withRows = (program: string, options: Options): Promise<Ran & { ms: number
     Effect.gen(function*() {
       const store = yield* Store
       const box = yield* Sandbox
-      const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+      const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
       const call = yield* store.startCall({ turn: turn.id, vendorId: "call_0", fn: "run", input: program })
       const started = performance.now()
       const got = yield* box.run(program, { turn: turn.id, call })

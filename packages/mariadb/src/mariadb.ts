@@ -26,8 +26,6 @@
 //
 // The dialect's rules (the package's `AGENTS.md`, "The store on MariaDB"):
 //
-// - `forUpdate` is ` for update`: the select of the keys that an update
-//   then changes locks them.
 // - `pickOf`: a select of the pick's id by its four columns; with no row, a
 //   plain insert, then the select; when that insert fails with 1062 (the
 //   pick came in from another connection between the two, and committed:
@@ -84,7 +82,7 @@ import { type Config, Credentials, type CredentialsFailed } from "./config.ts"
 import { Guard, type GuardTaken, takeGuard } from "./guard.ts"
 import { errnoOf, sessionOver } from "./session.ts"
 
-// The text after a select of the keys that a write then changes.
+// The text after the select of the chat's row that locks it.
 const FOR_UPDATE = " for update"
 
 // A duplicate key (1062), under the driver's class of a unique key's
@@ -118,7 +116,6 @@ const notHeld = Effect.logError("the guard of this process is not held: a launch
 
 // MariaDB's dialect, with the guard of this process.
 export const mariadbDialect = (guard: typeof Guard.Service): Dialect => ({
-  forUpdate: FOR_UPDATE,
   pickOf: (sql, pick) =>
     Effect.gen(function*() {
       const have = (yield* pickRows(sql, pick))[0]

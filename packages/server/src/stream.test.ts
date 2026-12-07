@@ -26,6 +26,7 @@ import { Chats, type Event, Store } from "@everchat/core/store"
 import { Turns } from "@everchat/core/turn"
 import { compactor, fakeWire, newFile, PICK, reply, rows } from "@everchat/local/testing"
 import { chatsLayer } from "@everchat/sqlite/bun"
+import { change } from "@everchat/sqlite/contract/harness"
 import type { Channel, Client } from "./channel.ts"
 import { Host } from "./host.ts"
 import { ERRORS, makeGate } from "./http.ts"
@@ -744,8 +745,7 @@ test("internal: an event over entry that the fit cannot cut, in the first read, 
       const chat = yield* b.real.make(TENANT_A, PICK)
       yield* Effect.scoped(Effect.gen(function*() {
         const store = yield* Effect.orDie(b.real.store(TENANT_A, chat, { ...LAUNCH, runTag: "before" }))
-        const [first] = yield* Effect.orDie(store.append([{ kind: "user", text: "\u0001".repeat(60_000) + "SECRET-TEXT" }]))
-        yield* Effect.orDie(store.addEvent({ type: "accepted", msg: first!.i, msgLast: first!.i }))
+        yield* Effect.orDie(store.commit(change({ messages: [{ kind: "user", text: "\u0001".repeat(60_000) + "SECRET-TEXT" }], event: { _tag: "accepted", turn: null } })))
       }))
       lines.length = 0
       const read = (yield* open(yield* b.get(chat, "?after=0"))).pump()

@@ -1260,7 +1260,7 @@ The reason text does not say why a token failed.
    or shown again. Pieces are best effort [Q10, Q17].
 5. **A chat's event numbers run with no gap**, one more each time, from 1: the store makes
    each event's number as the chat's `seq` plus 1, and writes the event's row and the new
-   `seq` in one transaction (`addEvent`, `packages/sqlite/src/sql.ts:1698-1710`). So a
+   `seq` in one transaction (the step `eventStep` of `packages/sqlite/src/sql.ts`). So a
    client that gets a numbered event whose number is not its last plus one drops it, and
    connects again with its last number as `after` (lead, ec-vgn58, A3). With the host's
    rules this does not happen; the rule keeps a client whole if it does.
@@ -1412,7 +1412,7 @@ to the diagnostics.
   as a `varchar(128)` in ASCII with a compare by bytes, its DDL, and the proof of its
   index.
 - **The key's refusals** (ec-bu4bg, ec-p8n7o, ec-6vxao). The host's `400` for a key of
-  another form stays the first wall. Behind it, the store's `append` refuses, and writes
+  another form stays the first wall. Behind it, the store's `commit` (its step `append`) refuses, and writes
   nothing: a key that is not 1 to 128 bytes of visible ASCII (`SENDER_KEY`,
   `packages/core/src/store.ts`); a key with no message; a key that the chat has (the
   unique index; `Turns.say` finds a repeat by `Reading.keyed` first); and a key that does

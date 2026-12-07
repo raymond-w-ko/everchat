@@ -130,7 +130,7 @@ test("a new file gets the whole schema of the page, and the mark: 19 tables, 34 
   expect(names(file, "index")).toEqual(INDEXES)
   expect(names(file, "view")).toEqual(["everchat_msg_read"])
   expect([TABLES.length, TRIGGERS.length, INDEXES.length]).toEqual([19, 34, 10])
-  expect(VERSION).toBe(8)
+  expect(VERSION).toBe(9)
   expect(rows(file, "pragma user_version")).toEqual([{ user_version: VERSION }])
   const strict = rows<{ name: string; strict: number }>(file, "select name, strict from pragma_table_list where schema = 'main' and type = 'table'")
     .filter((row) => !row.name.startsWith("sqlite_"))
@@ -225,15 +225,15 @@ test("a file with tables and no mark, as Effect's migrator left it, is refused, 
   expect(state(file)).toEqual(before)
 })
 
-test("a file of mark 7, the schema before the wake-ups, and one of mark 6, before the approvals, are refused, and not changed; a new file has mark 8", async () => {
-  for (const mark of [7, 6]) {
+test("a file of mark 8, the approvals' index with no time, one of mark 7, the schema before the wake-ups, and one of mark 6, before the approvals, are refused, and not changed; a new file has mark 9", async () => {
+  for (const mark of [8, 7, 6]) {
     const file = newFile()
     await withDatabase(file, Effect.void)
-    expect(rows(file, "pragma user_version")).toEqual([{ user_version: 8 }])
+    expect(rows(file, "pragma user_version")).toEqual([{ user_version: 9 }])
     write(file, `pragma user_version = ${mark}`)
     const bytes = fs.readFileSync(file)
     const refused = await refusal(file)
-    expect(refused._tag === "DatabaseVersion" ? [refused.have, refused.want] : null).toEqual([mark, 8])
+    expect(refused._tag === "DatabaseVersion" ? [refused.have, refused.want] : null).toEqual([mark, 9])
     expect(fs.readFileSync(file).equals(bytes)).toBe(true)
   }
 })

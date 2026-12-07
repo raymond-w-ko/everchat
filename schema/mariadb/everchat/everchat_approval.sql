@@ -16,7 +16,7 @@ CREATE TABLE `everchat_approval` (
   `updated` bigint(20) NOT NULL,
   PRIMARY KEY (`chat`,`n`),
   UNIQUE KEY `everchat_approval_call` (`chat`,`call`),
-  KEY `everchat_approval_pending` (`chat`,`status`),
+  KEY `everchat_approval_pending` (`chat`,`status`,`created`),
   KEY `everchat_approval_turn_fk` (`chat`,`turn`),
   KEY `everchat_approval_msg_fk` (`chat`,`msg`),
   CONSTRAINT `everchat_approval_call_fk` FOREIGN KEY (`chat`, `call`) REFERENCES `everchat_call` (`chat`, `n`) ON DELETE CASCADE,

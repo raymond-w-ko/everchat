@@ -7,7 +7,8 @@
 // B, three chats of A (a second one made before the chat under test, the
 // chat under test, and a third one made after it), a second chat of B made
 // after the chat under test, and rows of each chat in every table of a
-// chat, its events too, written through the store; B has more rows than A
+// chat, its events too, written through the store (the images and the goal,
+// which no event writes, by plain SQL); B has more rows than A
 // in each, so B has row numbers that A does not have, and so has A's third
 // chat. A launch of B, one of A's second chat and one of A's third chat are
 // live while every case runs, on the host of A's launch, with the number
@@ -50,10 +51,11 @@
 // write's failure is kept, and a case of the file names it.
 
 import { beforeAll, expect, test } from "bun:test"
-import { Cause, Effect, Exit, Option, type Scope } from "effect"
+import { Cause, Clock, Effect, Exit, Option, type Scope } from "effect"
 import { TestClock } from "effect/testing"
 import { Chats, type Kind, type LaunchInput, NoChat, type Pick, type Reading, Store, WAIT } from "@everchat/core/store"
 import { change, type Harness, options } from "./harness.ts"
+import { addUsage, append, endTurn, putNodes, putView, startTurn, tellApproval } from "./writes.ts"
 
 type StoreService = typeof Store.Service
 
@@ -288,26 +290,32 @@ const tried = <A>(what: string, effect: Effect.Effect<A, unknown>, otherwise: A)
     return otherwise
   })
 
-// The rows of one side. Each turn: an image, a turn with two items (three
+// The rows of one side, each written as the program writes it, through the
+// store (one event, one transaction), but for the rows that no event
+// writes: the images, and the chat's goal, which plain SQL writes
+// (`h.write`). Each turn: an image, a turn with two items (three
 // for a side with more turns than A, so that a turn of A's number has more
 // items in such a chat), a program and two functions it calls, the second
 // of which waits for an answer (its approval, `pendCall`), a message of
 // pages (the first with images, and the sender's key `key-<turn>`: the same
 // keys in every chat, and keys from `key-3` on that A's chat has not) and
 // two more messages, the approval's state by the turn's number (1
-// pending, 2 no, 3 yes, 4 running, 5 done and told with the turn's first
-// message: so another chat has rows of A's numbers in A's states, and rows
+// pending, 2 no, 3 yes, 4 running, 5 done and told by a note of its own:
+// so another chat has rows of A's numbers in A's states, and rows
 // that A has not in the other states),
 // two rows of usage and a diagnostic, a wake-up that the turn's program's
 // first function made (a reminder in an odd turn, a routine in an even
 // one), and three
-// events, each in the transaction of what it reports: the turn's start, its
-// program's call, and its messages accepted. Then a wake-up made otherwise,
+// events, each in the transaction of what it reports: the turn's start
+// (`beginTurn`), its program's call (`startProgram`), and its messages
+// accepted (`commit`); a turn of 5 has a fourth, the `message` of its
+// note. Then a wake-up made otherwise,
 // and one that the last turn's second function made and the first turn's
 // stopped (`unwake`), and one more turn, a wake turn with a ceiling of
-// its own (20 steps, 2,000,000 + k tokens): its start, a reply and
-// its `message` event, the fire of the wake-up made otherwise in that turn
-// (pended, then fired with a `wake` message of two pages), and a waiting
+// its own (20 steps, 2,000,000 + k tokens), which the fire of the wake-up
+// made otherwise starts, as an offer writes it (pended, then fired with a
+// `wake` message of two pages, their `message` events, the turn and its
+// `start`), then a reply and its `message` event; a waiting
 // fire of the routine of turn 2 (at an earlier slot in each other chat than
 // in A's, so that a read of the oldest fire that reaches another chat gives
 // that chat's) and, in each other chat, of the reminder of turn 1, and, in a chat with no more turns than A (A's and
@@ -323,51 +331,55 @@ const EVENTS_PER_TURN = 3
 // A's message: a statement of `keyed` that lost its chat's `=` ends A's
 // message there.
 const pagesOf = (side: Side) => (side === A ? 3 : 2)
-const messagesOf = (side: Side) => pagesOf(side) + 2
+// The messages of a turn: its keyed pages, two more, and in a turn of 5 or
+// more the note that tells its approval.
+const messagesOf = (side: Side, t: number) => pagesOf(side) + 2 + (t >= 5 ? 1 : 0)
+const messagesBefore = (side: Side, t: number) => range(1, t - 1).reduce((sum, turn) => sum + messagesOf(side, turn), 0)
 const ends = (side: Side) => side.k <= A.k
-const eventsOf = (side: Side) => EVENTS_PER_TURN * side.k + 2 + (ends(side) ? 1 : 0)
-const fill = (store: StoreService, side: Side) =>
+const told = (side: Side) => Math.max(0, side.k - 4)
+// Each turn's three, the note's `message` of each told approval, the wake
+// turn's two pages, its `start` and its reply, and its `end`.
+const eventsOf = (side: Side) => EVENTS_PER_TURN * side.k + told(side) + 4 + (ends(side) ? 1 : 0)
+// `file`: the database; `chat`: the side's chat's id in it.
+const fill = (store: StoreService, side: Side, file: string, chat: number) =>
   Effect.gen(function*() {
     const { k, pick, tag } = side
     const at = (what: string, t: number) => `${tag} ${what} ${t}`
     for (let t = 1; t <= k; t++) {
-      const image = yield* tried(at("putImage", t), store.putImage({
-        name: `${tag} image ${t}`,
-        type: "image/png",
-        width: t,
-        height: t,
-        source: t % 2 === 1 ? "person" : "tool",
-        bytes: new Uint8Array([tag.charCodeAt(0), t])
-      }), t)
-      const firstMsg = yield* tried(at("count", t), store.count, messagesOf(side) * (t - 1))
-      const turn = yield* tried(
-        at("startTurn", t),
+      // The image `t`, at the clock's time: no event writes an image.
+      const image = yield* tried(
+        at("image", t),
         Effect.gen(function*() {
-          const turn = yield* store.startTurn({ pick, head: `{"${tag}":${t}}`, firstMsg })
-          yield* store.addEvent({ type: "start", turn: turn.id })
-          return turn.id
+          const created = yield* Clock.currentTimeMillis
+          const bytes = [tag.charCodeAt(0), t].map((byte) => byte.toString(16).padStart(2, "0")).join("")
+          yield* Effect.promise(() =>
+            h.write(
+              file,
+              `insert into everchat_image (chat, n, name, type, width, height, source, created, bytes) values (?, ?, ?, 'image/png', ?, ?, ?, ?, X'${bytes}')`,
+              [chat, t, `${tag} image ${t}`, t, t, t % 2 === 1 ? "person" : "tool", created]
+            )
+          )
+          return t
         }),
         t
       )
+      const firstMsg = yield* tried(at("count", t), store.count, messagesBefore(side, t))
+      const turn = yield* tried(at("startTurn", t), Effect.map(startTurn(store, { head: `{"${tag}":${t}}`, firstMsg }), (turn) => turn.id), t)
       yield* tried(at("addTurnItem", t), store.addTurnItem(turn, "user", `${tag} item ${t}.0`), 0)
       yield* tried(at("addTurnItem", t), store.addTurnItem(turn, "turn", `${tag} item ${t}.1`), 1)
       if (k > A.k) yield* tried(at("addTurnItem", t), store.addTurnItem(turn, "back", `${tag} item ${t}.2`), 2)
       const program = yield* tried(
-        at("startCall", t),
-        Effect.gen(function*() {
-          const call = yield* store.startCall({ turn, vendorId: `${tag} v${t}`, fn: "run", input: `${tag} program ${t}` })
-          yield* store.addEvent({ type: "call", turn, call })
-          return call
-        }),
+        at("startProgram", t),
+        Effect.map(store.startProgram({ turn, vendorId: `${tag} v${t}`, fn: "run", input: `${tag} program ${t}` }), (started) => started.id),
         3 * t - 2
       )
       const child = yield* tried(at("startCall", t), store.startCall({ turn, parent: program, fn: "read", input: `${tag} read ${t}` }), 3 * t - 1)
       const pended = yield* tried(at("startCall", t), store.startCall({ turn, parent: program, fn: "send", input: `${tag} send ${t}` }), 3 * t)
       const approval = yield* tried(at("pendCall", t), store.pendCall(pended, (n) => `${tag} waits as approval ${n}`), t)
       yield* tried(
-        at("append", t),
-        Effect.gen(function*() {
-          const said = yield* store.append([
+        at("accepted", t),
+        store.commit(change({
+          messages: [
             ...Array.from({ length: pagesOf(side) }, (_, p) => ({
               kind: "user" as const,
               text: `${tag} says ${t}, page ${p + 1}`,
@@ -377,9 +389,10 @@ const fill = (store: StoreService, side: Side) =>
             })),
             { kind: "tool", text: `${tag} runs ${t}`, turn, call: program, line: `${tag} line ${t}` },
             { kind: "echo", text: `${tag} reads ${t}`, turn, call: child }
-          ], `key-${t}`)
-          yield* store.addEvent({ type: "accepted", msg: said[0]!.i, msgLast: said[said.length - 1]!.i })
-        }),
+          ],
+          key: `key-${t}`,
+          event: { _tag: "accepted", turn: null }
+        })),
         undefined
       )
       if (t >= 2) {
@@ -389,16 +402,16 @@ const fill = (store: StoreService, side: Side) =>
       if (t >= 4) yield* tried(at("startApproval", t), store.startApproval(approval), Option.none())
       if (t >= 5) {
         yield* tried(at("endApproval", t), store.endApproval(approval, { status: "done", output: `${tag} sent ${t}` }), Option.none())
-        yield* tried(at("tellApproval", t), store.tellApproval(approval, firstMsg), undefined)
+        yield* tried(at("tellApproval", t), tellApproval(store, approval, `${tag} tells approval ${approval}`), undefined)
       }
       yield* tried(
         at("addUsage", t),
-        store.addUsage({ served: "turn", turn, pick, request: `${tag} request ${t}`, input: 10 * t, cacheRead: t, cacheWrite: t, output: t }),
+        addUsage(store, { served: "turn", turn, pick, request: `${tag} request ${t}`, input: 10 * t, cacheRead: t, cacheWrite: t, output: t }),
         undefined
       )
       yield* tried(
         at("addUsage", t),
-        store.addUsage({ served: "compaction", node: [0, t - 1], pick, input: t, cacheRead: 0, cacheWrite: 0, output: t, expected: t }),
+        addUsage(store, { served: "compaction", node: [0, t - 1], pick, input: t, cacheRead: 0, cacheWrite: 0, output: t, expected: t }),
         undefined
       )
       yield* tried(at("addDiagnostics", t), store.addDiagnostics([{ level: "info", source: tag, text: `${tag} diagnostic ${t}`, created: t }]), undefined)
@@ -411,32 +424,26 @@ const fill = (store: StoreService, side: Side) =>
     yield* tried(at("makeWake", k + 2), store.makeWake({ text: `${tag} wake stopped`, cron: "0 7 * * *", zone: "UTC", first: 60_000 * (k + 2), turn: k, call: 3 * k }, 20), { _tag: "full" })
     yield* tried(at("stopWake", k + 2), store.stopWake(k + 2, "unwake", 3), false)
     const last = k + 1
-    const firstMsg = yield* tried(at("count", last), store.count, messagesOf(side) * k)
+    const otherwise = k + 1
+    yield* tried(at("pendWake", otherwise), store.pendWake(otherwise, { pending: 7, missed: 0, due: null }), false)
     const turn = yield* tried(
-      at("startTurn", last),
-      Effect.gen(function*() {
-        const turn = yield* store.startTurn({ pick, head: `{"${tag}":${last}}`, firstMsg, steps: 20, tokens: 2_000_000 + k })
-        yield* store.addEvent({ type: "start", turn: turn.id })
-        return turn.id
-      }),
+      at("fireWake", otherwise),
+      Effect.map(
+        store.commit(change({
+          messages: [{ kind: "wake", text: `${tag} fires 1`, more: true }, { kind: "wake", text: `${tag} fires 2` }],
+          event: {
+            _tag: "offered",
+            turn: { head: `{"${tag}":${last}}`, steps: 20, tokens: 2_000_000 + k },
+            write: { _tag: "fireWake", wake: otherwise, read: { pending: 7, missed: 0 } }
+          }
+        })),
+        (committed) => committed.turn!.id
+      ),
       last
     )
     yield* tried(
-      at("append", last),
-      Effect.gen(function*() {
-        const [said] = yield* store.append([{ kind: "asst", text: `${tag} answers ${last}`, turn }])
-        yield* store.addEvent({ type: "message", msg: said!.i, msgLast: said!.i })
-      }),
-      undefined
-    )
-    const otherwise = k + 1
-    yield* tried(at("pendWake", otherwise), store.pendWake(otherwise, { pending: 7, missed: 0, due: null }), false)
-    yield* tried(
-      at("fireWake", otherwise),
-      Effect.andThen(
-        store.append([{ kind: "wake", text: `${tag} fires 1`, more: true, turn }, { kind: "wake", text: `${tag} fires 2`, turn }]),
-        store.fireWake(otherwise, turn, { pending: 7, missed: 0 })
-      ),
+      at("message", last),
+      store.commit(change({ messages: [{ kind: "asst", text: `${tag} answers ${last}`, turn }], event: { _tag: "logged", then: [] } })),
       undefined
     )
     yield* tried(at("pendWake", 2), store.pendWake(2, { pending: side === A ? 120_000 : 110_000, missed: side === A ? 2 : 3, due: 180_000 }), false)
@@ -444,22 +451,21 @@ const fill = (store: StoreService, side: Side) =>
     // which A's reminder 1 has not reached: a fire of A's 1 that reaches
     // another chat's row finds one there.
     if (side !== A) yield* tried(at("pendWake", 1), store.pendWake(1, { pending: 60_000, missed: 0, due: null }), false)
-    if (ends(side)) {
-      yield* tried(
-        at("endTurn", last),
-        Effect.andThen(store.endTurn(turn, "done", `${tag} why ${last}`), store.addEvent({ type: "end", turn })),
-        0
-      )
-    }
-    yield* tried(`${tag} putNodes`, store.putNodes([
+    if (ends(side)) yield* tried(at("endTurn", last), endTurn(store, turn, "done", `${tag} why ${last}`), undefined)
+    yield* tried(`${tag} putNodes`, putNodes(store, [
       ...Array.from({ length: 2 * k }, (_, i) => ({ l: 0, i, text: `${tag} node 0.${i}` })),
       ...Array.from({ length: k }, (_, i) => ({ l: 1, i, text: `${tag} node 1.${i}` }))
-    ]), [])
-    yield* tried(`${tag} putView`, store.putView({ name: "chat", parts: [[1, 0], [0, 2]], batch: false }), undefined)
-    if (k > A.k) yield* tried(`${tag} putView`, store.putView({ name: "seen", parts: [[0, 0]], batch: true }), undefined)
-    yield* tried(`${tag} setGoal`, store.setGoal(`${tag} goal`), undefined)
+    ]), undefined)
+    yield* tried(`${tag} putView`, putView(store, { name: "chat", parts: [[1, 0], [0, 2]], batch: false }), undefined)
+    if (k > A.k) yield* tried(`${tag} putView`, putView(store, { name: "seen", parts: [[0, 0]], batch: true }), undefined)
+    // The goal: no event writes it.
+    yield* tried(
+      `${tag} goal`,
+      Effect.promise(() => h.write(file, "update everchat_chat set goal = ? where id = ?", [`${tag} goal`, chat])),
+      undefined
+    )
     yield* tried(`${tag} setDraft`, store.setDraft(`${tag} draft`), undefined)
-    yield* tried(`${tag} setTaken`, store.setTaken(2), undefined)
+    yield* tried(`${tag} takeIn`, store.takeIn(1, `${tag} taken`, 2), 0)
   })
 
 // Makes the side's chat in `file`, fills it in its first launch, and takes
@@ -467,10 +473,11 @@ const fill = (store: StoreService, side: Side) =>
 // `failures`.
 const build = async (file: string, side: Side) => {
   const chat = await run(file, Chats.use((chats) => chats.make(side.tenant, side.pick)))
+  const id = await chatId(file, chat)
   for (let n = 1; n <= side.launches; n++) {
     const exit = await run(file, Effect.exit(Effect.gen(function*() {
       const store = yield* (yield* Chats).store(side.tenant, chat, side.launch)
-      if (n === 1) yield* fill(store, side)
+      if (n === 1) yield* fill(store, side, file, id)
     })))
     if (Exit.isFailure(exit)) failures.push(`${side.tag} launch ${n}: ${String(Cause.squash(exit.cause))}`)
   }
@@ -658,8 +665,8 @@ type OnlyB = Awaited<ReturnType<typeof onlyOf>>
 
 // Each member that takes a row's number from its caller (the list O3.1 of
 // the investigation, checked against the tree: the reads of a range, the
-// filters of `usage` and the references of `append`, `addUsage` and
-// `startCall` are numbers too). `nothing`: it gives no row (none, an empty
+// filters of `usage`, the references of a commit's pages and usage, and of
+// `startCall` and `startProgram`, are numbers too). `nothing`: it gives no row (none, an empty
 // list, or no value for a write). `fails`: it fails.
 const ROWS: Record<string, { readonly member: keyof StoreService; readonly want: "nothing" | "fails"; readonly run: (s: StoreService, b: OnlyB) => Effect.Effect<unknown, unknown> }> = {
   "node": { member: "node", want: "nothing", run: (s, b) => s.node(0, b.node) },
@@ -678,7 +685,9 @@ const ROWS: Record<string, { readonly member: keyof StoreService; readonly want:
   "usage of a node": { member: "usage", want: "nothing", run: (s, b) => s.usage({ node: [0, b.node] }) },
   "diagnostics after": { member: "diagnostics", want: "nothing", run: (s, b) => s.diagnostics(b.log - 1) },
   "eventsAfter": { member: "eventsAfter", want: "nothing", run: (s, b) => s.eventsAfter(b.event - 1, 1000) },
-  "endTurn": { member: "endTurn", want: "nothing", run: (s, b) => s.endTurn(b.turn, "done", "by A") },
+  // A turn's end writes its `end` event, which names the turn: the
+  // reference refuses another chat's.
+  "commit of a turn's end": { member: "commit", want: "fails", run: (s, b) => endTurn(s, b.turn, "done", "by A") },
   "endCall": { member: "endCall", want: "nothing", run: (s, b) => s.endCall(b.call, { status: "done", output: "by A" }) },
   "setCallPgid": { member: "setCallPgid", want: "nothing", run: (s, b) => s.setCallPgid(b.call, 4242) },
   "approval": { member: "approval", want: "nothing", run: (s, b) => s.approval(b.approval) },
@@ -688,26 +697,15 @@ const ROWS: Record<string, { readonly member: keyof StoreService; readonly want:
   "answerApproval": { member: "answerApproval", want: "nothing", run: (s, b) => s.answerApproval(b.approval, { yes: true, who: "A" }) },
   "startApproval": { member: "startApproval", want: "nothing", run: (s, b) => s.startApproval(b.yes) },
   "endApproval": { member: "endApproval", want: "nothing", run: (s, b) => s.endApproval(b.runningApproval, { status: "done", output: "by A" }) },
-  "tellApproval": { member: "tellApproval", want: "fails", run: (s, b) => s.tellApproval(b.approval, 0) },
+  "commit of a note that tells an approval": { member: "commit", want: "fails", run: (s, b) => tellApproval(s, b.approval, "by A") },
   "addTurnItem": { member: "addTurnItem", want: "fails", run: (s, b) => s.addTurnItem(b.turn, "back", "by A") },
   "startCall with a turn": { member: "startCall", want: "fails", run: (s, b) => s.startCall({ turn: b.turn, vendorId: "by A", fn: "run", input: "by A" }) },
   "startCall with a parent": { member: "startCall", want: "fails", run: (s, b) => s.startCall({ turn: 1, parent: b.call, fn: "read", input: "by A" }) },
-  "append with a turn": { member: "append", want: "fails", run: (s, b) => s.append([{ kind: "user", text: "by A", turn: b.turn }]) },
-  "append with a call": { member: "append", want: "fails", run: (s, b) => s.append([{ kind: "echo", text: "by A", call: b.call }]) },
-  "append with an image": { member: "append", want: "fails", run: (s, b) => s.append([{ kind: "user", text: "by A", images: [b.image] }]) },
-  "addEvent with a turn": { member: "addEvent", want: "fails", run: (s, b) => s.addEvent({ type: "start", turn: b.turn }) },
-  "addEvent with a call": { member: "addEvent", want: "fails", run: (s, b) => s.addEvent({ type: "call", turn: 1, call: b.call }) },
-  "addEvent with a message": { member: "addEvent", want: "fails", run: (s, b) => s.addEvent({ type: "message", msg: b.msg, msgLast: b.msg }) },
-  "addEvent of accepted with A's first message and a last message": {
-    member: "addEvent",
-    want: "fails",
-    run: (s, b) => s.addEvent({ type: "accepted", msg: 0, msgLast: b.msg })
-  },
-  "addEvent of a message with A's first message and a last message": {
-    member: "addEvent",
-    want: "fails",
-    run: (s, b) => s.addEvent({ type: "message", msg: 0, msgLast: b.msg })
-  },
+  "commit of a page with a turn": { member: "commit", want: "fails", run: (s, b) => append(s, [{ kind: "user", text: "by A", turn: b.turn }]) },
+  "commit of a page with a call": { member: "commit", want: "fails", run: (s, b) => append(s, [{ kind: "echo", text: "by A", call: b.call }]) },
+  "commit of a page with an image": { member: "commit", want: "fails", run: (s, b) => append(s, [{ kind: "user", text: "by A", images: [b.image] }]) },
+  "resumeTurn": { member: "resumeTurn", want: "fails", run: (s, b) => s.resumeTurn(b.turn) },
+  "startProgram with a turn": { member: "startProgram", want: "fails", run: (s, b) => s.startProgram({ turn: b.turn, vendorId: "by A", fn: "run", input: "by A" }) },
   "makeWake with a turn": {
     member: "makeWake",
     want: "fails",
@@ -723,17 +721,14 @@ const ROWS: Record<string, { readonly member: keyof StoreService; readonly want:
     want: "nothing",
     run: (s, b) => s.pendWake(b.wake, { pending: Number.MAX_SAFE_INTEGER, missed: 0, due: null })
   },
-  "fireWake": {
-    member: "fireWake",
+  "commit of an offer that fires a wake-up": {
+    member: "commit",
     want: "fails",
-    run: (s, b) => s.fireWake(b.wake, 1, { pending: 1, missed: 0 })
-  },
-  // A's routine 2 waits with the slot 120,000: a fire of it in a turn of
-  // the other chat.
-  "fireWake with a turn": {
-    member: "fireWake",
-    want: "fails",
-    run: (s, b) => s.fireWake(2, b.turn, { pending: 120_000, missed: 2 })
+    run: (s, b) =>
+      s.commit(change({
+        messages: [{ kind: "wake", text: "by A" }],
+        event: { _tag: "offered", turn: { head: "{}" }, write: { _tag: "fireWake", wake: b.wake, read: { pending: 1, missed: 0 } } }
+      }))
   },
   // The other chat's row whose end is not counted, with its last turn,
   // which A has not.
@@ -754,10 +749,10 @@ const ROWS: Record<string, { readonly member: keyof StoreService; readonly want:
     run: (s, b) => s.stopWake(1, "unwake", b.call)
   },
   "wakesOf": { member: "wakesOf", want: "nothing", run: (s, b) => s.wakesOf(b.program) },
-  "addUsage with a turn": {
-    member: "addUsage",
+  "commit of usage with a turn": {
+    member: "commit",
     want: "fails",
-    run: (s, b) => s.addUsage({ served: "turn", turn: b.turn, pick: A.pick, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
+    run: (s, b) => addUsage(s, { served: "turn", turn: b.turn, pick: A.pick, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
   }
 }
 
@@ -777,8 +772,9 @@ type Write = Exclude<keyof StoreService, keyof Reading>
 // The calls of each write member, with A's numbers, which the other chats
 // have too, and with the names and the texts of the rows of the other
 // chats: of those made before A's (B's, A's second) and after it (A's
-// third, B's second).
-const WRITES: { readonly [K in Write]: (s: StoreService) => Calls } = {
+// third, B's second). A write of one event that `commit` writes has a case
+// of its own beside the member's (`commit of ...`), by the path's name.
+const WRITES: { readonly [K in Write]: (s: StoreService) => Calls } & { readonly [path: string]: (s: StoreService) => Calls } = {
   launch: (s) => [Effect.sync(() => s.launch)],
   commit: (s) => [
     s.commit(change({
@@ -810,55 +806,41 @@ const WRITES: { readonly [K in Write]: (s: StoreService) => Calls } = {
   beginTurn: (s) => [s.beginTurn({ head: "{\"a\":\"begun\"}" }, 1), s.beginTurn({ head: "{}", steps: 20, tokens: 2_000_000 }, 2)],
   startProgram: (s) => [s.startProgram({ turn: 1, vendorId: "a new program", fn: "run", input: "a new program" })],
   takeIn: (s) => [s.takeIn(1, "a taken item", 5), s.takeIn(2, "another taken item", 3)],
-  setPick: (s) => [s.setPick(B.pick)],
-  setGoal: (s) => [s.setGoal("a new goal"), s.setGoal(null)],
+  resumeTurn: (s) => [s.resumeTurn(1), s.resumeTurn(2), s.resumeTurn(3), s.resumeTurn(5)],
   setDraft: (s) => [s.setDraft("a new draft"), s.setDraft(null)],
-  setTaken: (s) => [s.setTaken(5)],
-  append: (s) => [
-    s.append([
+  "commit of pages": (s) => [
+    append(s, [
       { kind: "user", text: "a new message", turn: 1, images: [1, 2] },
       { kind: "echo", text: "a new echo", turn: 2, call: 2 }
     ]),
     // A key that only the other chats have is A's own; one that A has is
     // refused.
-    s.append([{ kind: "user", text: "a keyed message", turn: 1 }, { kind: "user", text: "its second page", turn: 1 }], "key-3"),
-    s.append([{ kind: "user", text: "a key A has", turn: 1 }], "key-1"),
+    append(s, [{ kind: "user", text: "a keyed message", turn: 1 }, { kind: "user", text: "its second page", turn: 1 }], "key-3"),
+    append(s, [{ kind: "user", text: "a key A has", turn: 1 }], "key-1"),
     Effect.andThen(
       s.commit(change({ messages: [{ kind: "user", text: "another key", turn: 2 }], key: "key-4", event: { _tag: "accepted", turn: null } })),
       s.keyed("key-4")
     )
   ],
-  putNodes: (s) => [s.putNodes([{ l: 0, i: 4, text: "a new 0.4" }, { l: 0, i: 5, text: "a new 0.5" }, { l: 1, i: 2, text: "a new 1.2" }, { l: 2, i: 0, text: "a new 2.0" }])],
-  putView: (s) => [s.putView({ name: "chat", parts: [[2, 0]], batch: true }), s.putView({ name: "seen", parts: [[1, 1]], batch: false })],
-  putImage: (s) => [
-    s.putImage({ name: "b image 3", type: "image/png", width: 9, height: 9, source: "tool", bytes: new Uint8Array([9]) }),
-    s.putImage({ name: "b image 1", type: "image/png", width: 9, height: 9, source: "tool", bytes: new Uint8Array([9]) }),
-    s.putImage({ name: "c image 4", type: "image/png", width: 8, height: 8, source: "person", bytes: new Uint8Array([8]) }),
-    s.putImage({ name: "c image 1", type: "image/png", width: 8, height: 8, source: "person", bytes: new Uint8Array([8]) }),
-    s.putImage({ name: "e image 5", type: "image/png", width: 7, height: 7, source: "tool", bytes: new Uint8Array([7]) }),
-    s.putImage({ name: "d image 2", type: "image/png", width: 6, height: 6, source: "person", bytes: new Uint8Array([6]) })
+  "commit of nodes": (s) => [putNodes(s, [{ l: 0, i: 4, text: "a new 0.4" }, { l: 0, i: 5, text: "a new 0.5" }, { l: 1, i: 2, text: "a new 1.2" }, { l: 2, i: 0, text: "a new 2.0" }])],
+  "commit of views": (s) => [putView(s, { name: "chat", parts: [[2, 0]], batch: true }), putView(s, { name: "seen", parts: [[1, 1]], batch: false })],
+  "commit of usage": (s) => [
+    addUsage(s, { served: "turn", turn: 1, pick: A.pick, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }),
+    addUsage(s, { served: "compaction", node: [0, 2], pick: B.pick, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
   ],
-  putHead: (s) => [
-    s.putHead("{\"b\":3}"),
-    s.putHead("{\"b\":1}"),
-    s.putHead("{\"c\":4}"),
-    s.putHead("{\"c\":1}"),
-    s.putHead("{\"e\":5}"),
-    s.putHead("{\"d\":2}")
+  // The heads of the other chats' turns, each A's own when A has it not;
+  // a ceiling of steps alone fails.
+  "beginTurn with the other chats' heads": (s) => [
+    s.beginTurn({ head: "{\"b\":3}" }, 6),
+    s.beginTurn({ head: "{\"b\":1}" }, 6),
+    s.beginTurn({ head: "{\"c\":4}" }, 6),
+    s.beginTurn({ head: "{\"c\":1}" }, 6),
+    s.beginTurn({ head: "{\"e\":5}" }, 6),
+    s.beginTurn({ head: "{\"d\":2}" }, 6),
+    s.beginTurn({ head: "{\"a\":9}", steps: 3, tokens: 2_000_003 }, 6),
+    s.beginTurn({ head: "{\"a\":10}", steps: 3 }, 6)
   ],
-  addUsage: (s) => [
-    s.addUsage({ served: "turn", turn: 1, pick: A.pick, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }),
-    s.addUsage({ served: "compaction", node: [0, 2], pick: B.pick, input: 1, cacheRead: 0, cacheWrite: 0, output: 1 })
-  ],
-  startTurn: (s) => [
-    s.startTurn({ pick: A.pick, head: "{\"b\":3}", firstMsg: 6 }),
-    s.startTurn({ pick: B.pick, head: "{\"b\":1}", firstMsg: 6 }),
-    s.startTurn({ pick: A2.pick, head: "{\"c\":4}", firstMsg: 6 }),
-    s.startTurn({ pick: A.pick, head: "{\"c\":1}", firstMsg: 6 }),
-    s.startTurn({ pick: A.pick, head: "{\"a\":9}", firstMsg: 6, steps: 3, tokens: 2_000_003 }),
-    s.startTurn({ pick: A.pick, head: "{\"a\":10}", firstMsg: 6, steps: 3 })
-  ],
-  endTurn: (s) => [s.endTurn(1, "done"), s.endTurn(2, "failed", "by A")],
+  "commit of a turn's end": (s) => [endTurn(s, 1, "done"), endTurn(s, 2, "failed", "by A")],
   addTurnItem: (s) => [s.addTurnItem(1, "back", "a new item"), s.addTurnItem(2, "user", "a new item")],
   startCall: (s) => [
     s.startCall({ turn: 1, vendorId: "b v1", fn: "run", input: "a new program" }),
@@ -936,14 +918,15 @@ const WRITES: { readonly [K in Write]: (s: StoreService) => Calls } = {
     s.pendWake(3, { pending: 600_000, missed: 0, due: null }),
     s.pendWake(9, { pending: 600_000, missed: 0, due: null })
   ],
-  // A's turn 3 is its last.
-  fireWake: (s) => [
-    s.fireWake(2, 3, { pending: 120_000, missed: 2 }),
-    s.fireWake(2, 3, { pending: 120_000, missed: 2 }),
-    s.fireWake(1, 3, { pending: 60_000, missed: 0 }),
-    Effect.andThen(s.pendWake(1, { pending: 60_000, missed: 0, due: null }), s.fireWake(1, 3, { pending: 60_000, missed: 0 })),
-    s.fireWake(3, 3, { pending: 7, missed: 0 }),
-    s.fireWake(9, 3, { pending: 7, missed: 0 })
+  // A's 2 waits at 120,000 (missed 2); 1 waits for none; 3 fired and
+  // stopped; A has no 9.
+  "commit of an offer that fires a wake-up": (s) => [
+    offer(s, 2, { pending: 120_000, missed: 2 }),
+    offer(s, 2, { pending: 120_000, missed: 2 }),
+    offer(s, 1, { pending: 60_000, missed: 0 }),
+    Effect.andThen(s.pendWake(1, { pending: 60_000, missed: 0, due: null }), offer(s, 1, { pending: 60_000, missed: 0 })),
+    offer(s, 3, { pending: 7, missed: 0 }),
+    offer(s, 9, { pending: 7, missed: 0 })
   ],
   // A's 3 fired in turn 3, its end not counted; 1 never fired; A's routine
   // 2 fires twice, each turn failed, and stops at the second; the other
@@ -963,7 +946,7 @@ const WRITES: { readonly [K in Write]: (s: StoreService) => Calls } = {
           messages: [{ kind: "wake", text: `a fire of ${slot}` }],
           event: { _tag: "offered", turn: { head: "{}", steps: 20, tokens: 2_000_000 }, write: { _tag: "fireWake", wake: 2, read: { pending: slot, missed } } }
         }))).turn!.id
-        yield* s.endTurn(turn, "failed", "a failed wake turn")
+        yield* endTurn(s, turn, "failed", "a failed wake turn")
         fires.push(yield* s.settleWake(2, turn, "failed"))
       }
       return fires
@@ -981,30 +964,33 @@ const WRITES: { readonly [K in Write]: (s: StoreService) => Calls } = {
     s.stopWake(2, "unwake", 99)
   ],
   setWakeups: (s) => [s.setWakeups(false), s.setWakeups(false), s.setWakeups(true), s.setWakeups(true), s.setWakeups(false)],
-  tellApproval: (s) => [
-    s.tellApproval(2, 0),
-    s.tellApproval(2, 1),
-    s.tellApproval(1, 0),
-    s.tellApproval(3, 0),
-    s.tellApproval(5, 0)
-  ],
-  addEvent: (s) => [
-    s.addEvent({ type: "start", turn: 1 }),
-    s.addEvent({ type: "call", turn: 2, call: 4 }),
-    s.addEvent({ type: "message", msg: 4, msgLast: 4 }),
-    s.addEvent({ type: "accepted", msg: 0, msgLast: 5 }),
-    s.addEvent({ type: "end", turn: 2 })
+  // A's approvals: 1 pending, 2 no and not told; the other chats have rows
+  // of A's numbers, and 3 and 5, in other states.
+  "commit of a note that tells an approval": (s) => [
+    tellApproval(s, 2),
+    tellApproval(s, 2),
+    tellApproval(s, 1),
+    tellApproval(s, 3),
+    tellApproval(s, 5)
   ],
   addDiagnostics: (s) => [s.addDiagnostics([{ level: "warn", source: "a", text: "a new line", created: 1 }, { level: "error", source: "a", text: "another", created: 2 }])],
   dropDiagnostics: (s) => [s.dropDiagnostics(Number.MAX_SAFE_INTEGER)]
 }
 
+// An offer's commit of a fire of the wake-up `wake`, of the slot `read`:
+// its page, a new turn and its `start`, and the fire.
+const offer = (s: StoreService, wake: number, read: { readonly pending: number; readonly missed: number }) =>
+  s.commit(change({
+    messages: [{ kind: "wake", text: `a fire of ${wake}` }],
+    event: { _tag: "offered", turn: { head: "{}" }, write: { _tag: "fireWake", wake, read } }
+  }))
+
 // Runs the calls of `member` on A's store in `file`, each to its end: its
 // answers, and A's rows after the scope has closed.
-const written = async (file: string, a: string, member: Write) => {
+const written = async (file: string, a: string, member: string) => {
   const answers = await run(file, Effect.gen(function*() {
     const store = yield* (yield* Chats).store(TENANT_A, a, A.launch)
-    return (yield* Effect.forEach(WRITES[member](store), Effect.exit)).map((exit) => answer(exit, a))
+    return (yield* Effect.forEach(WRITES[member]!(store), Effect.exit)).map((exit) => answer(exit, a))
   }))
   return { answers, rows: await ofA(file, a) }
 }
@@ -1102,7 +1088,7 @@ export const tenantCases = (harness: Harness) => {
   // Writes
   // ------
 
-  for (const member of Object.keys(WRITES) as Array<Write>) {
+  for (const member of Object.keys(WRITES)) {
     test(`writes: ${member} on A's store gives the answers and A's rows of a file of A alone, and leaves every row that is not A's as it was`, async () => {
       const file = await h.copy(both.file)
       const before = await notA(file, both.a)
@@ -1321,7 +1307,7 @@ export const tenantCases = (harness: Harness) => {
       expect(side.chat).toMatchObject({ uuid: both.a2, goal: "c goal", draft: "c draft", pick: A2.pick })
       // Its turns' messages, its last turn's reply, and the two pages of its
       // wake-up's fire.
-      expect(side.messages).toHaveLength(messagesOf(A2) * A2.k + 3)
+      expect(side.messages).toHaveLength(messagesBefore(A2, A2.k + 1) + 3)
       expect(side.messages.every((text) => text.startsWith("c "))).toBe(true)
     }
     expect(got.store.launch).toBe(A2.launches + 1)

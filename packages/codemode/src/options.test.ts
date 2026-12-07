@@ -11,7 +11,8 @@ import { Effect, Layer } from "effect"
 import { Functions } from "@everchat/core/functions"
 import { type Ran, Sandbox } from "@everchat/core/sandbox"
 import { Store } from "@everchat/core/store"
-import { newFile, PICK, withStore } from "@everchat/sqlite/testing"
+import { newFile, withStore } from "@everchat/sqlite/testing"
+import { startTurn } from "@everchat/sqlite/contract/writes"
 import { inlineLayer, type Options as InlineOptions } from "./inline.ts"
 import { threadLayer, type Options as ThreadOptions } from "./thread.ts"
 
@@ -114,7 +115,7 @@ const runs = (layer: Layered, programs: ReadonlyArray<string>): Promise<Array<Ra
     Effect.gen(function*() {
       const store = yield* Store
       const box = yield* Sandbox
-      const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+      const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
       const results: Array<Ran> = []
       for (const [n, program] of programs.entries()) {
         const call = yield* store.startCall({ turn: turn.id, vendorId: "call_" + n, fn: "run", input: program })

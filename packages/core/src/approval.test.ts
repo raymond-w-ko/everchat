@@ -10,6 +10,7 @@ import { test } from "node:test"
 import { Clock, Deferred, Effect, Exit, Fiber, Layer, Logger, Option } from "effect"
 import { compactor, fakeWire, newFile, options, reply, rows, write } from "@everchat/local/testing"
 import { storeLayer } from "@everchat/sqlite/bun"
+import { tellApproval } from "@everchat/sqlite/contract/writes"
 import { Approvals, CUT_RUN } from "./approval.ts"
 import { Ask, AskDelay } from "./ask.ts"
 import { Cache } from "./cache.ts"
@@ -628,9 +629,8 @@ test("the source offers only a run's end: a no, an expiry, a pending and a yes r
     assert.equal(offer?.text, "Approval 5: acme.send({\"to\":\"ada@example.com\",\"text\":\"hello\"}) ran after a yes by Ada.\nResult:\nsent")
     // Told (the write marks the row; it reads no turn): the source has
     // nothing more, though 1 and 2 are not told.
-    const page = (yield* store.messages(0, 1))[0]!
     assert.deepStrictEqual(offer?.write, { _tag: "tellApproval", approval: 5 })
-    yield* store.tellApproval(5, page.i)
+    yield* tellApproval(store, 5)
     assert.equal(yield* source.next, null)
     assert.deepStrictEqual((yield* store.untoldApprovals()).map((one) => [one.id, one.status]), [[1, "no"], [2, "expired"]])
   }), { approvals: false })
@@ -867,15 +867,14 @@ test("the source offers the oldest run that ended and is not told: of 1 and 2 do
       }),
       Approvals.source.pipe(Layer.provide(Layer.merge(Layer.succeed(Store, store), noFileLayer())))
     )
-    const page = (yield* store.messages(0, 1))[0]!
     const first = yield* source.next
     assert.equal(first?.text, "Approval 1: acme.send({\"to\":\"ada@example.com\",\"text\":\"hello\"}) ran after a yes by Ada.\nResult:\nsent 1")
     assert.deepStrictEqual(first?.write, { _tag: "tellApproval", approval: 1 })
-    yield* store.tellApproval(1, page.i)
+    yield* tellApproval(store, 1)
     const second = yield* source.next
     assert.equal(second?.text, "Approval 2: acme.send({\"to\":\"ada@example.com\",\"text\":\"hello\"}) ran after a yes by Ada.\nResult:\nsent 2")
     assert.deepStrictEqual(second?.write, { _tag: "tellApproval", approval: 2 })
-    yield* store.tellApproval(2, page.i)
+    yield* tellApproval(store, 2)
     assert.equal(yield* source.next, null)
   }), { approvals: false })
   assert.equal(fn.state.runs.length, 0)

@@ -6,7 +6,8 @@ import { Cause, Effect, Exit, Fiber, Layer } from "effect"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { compactor, newFile, options, PICK, rows } from "../tests/help.ts"
+import { compactor, newFile, options, rows } from "../tests/help.ts"
+import { startTurn } from "@everchat/sqlite/contract/writes"
 import { type Caller, type Declaration, type Entry, Functions, HOSTED, hostedLayer } from "@everchat/core/functions"
 import { Limit } from "@everchat/core/limit"
 import { limitLayer } from "./limitfile.ts"
@@ -137,7 +138,7 @@ test("a shell command's process group is in its call's row while it runs", async
   await withFunctions(file, Effect.gen(function*() {
     const store = yield* Store
     const functions = yield* Functions
-    const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+    const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
     const program = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "" })
     const id = yield* store.startCall({ turn: turn.id, parent: program, fn: "shell", input: "[]" })
     const fiber = yield* Effect.forkChild(functions.call("shell", ["sleep 60"], { turn: turn.id, program, call: id }))
@@ -178,7 +179,7 @@ test("result gives a call's whole result, and writes its file again when the fil
   await withFunctions(file, Effect.gen(function*() {
     const store = yield* Store
     const limit = yield* Limit
-    const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+    const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
     const done = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "" })
     const open = yield* store.startCall({ turn: turn.id, vendorId: "call_2", fn: "run", input: "" })
     const whole = "a long result\n".repeat(500)
@@ -196,7 +197,7 @@ test("result with a range gives the part, and writes the whole text, never the p
   await withFunctions(file, Effect.gen(function*() {
     const store = yield* Store
     const limit = yield* Limit
-    const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+    const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
     const done = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "" })
     const whole = Array.from({ length: 500 }, (_, k) => "line " + k).join("\n")
     yield* store.endCall(done, { status: "done", output: whole, shown: 1000 })
@@ -224,7 +225,7 @@ test("a host's result, the core's, gives the output and makes no file in any dir
   const memory = Memory.layer.pipe(Layer.provideMerge(store), Layer.provide(compactor(() => "a summary")))
   const uuid = await Effect.runPromise(Effect.gen(function*() {
     const store = yield* Store
-    const turn = yield* store.startTurn({ pick: PICK, head: "{}", firstMsg: 0 })
+    const turn = yield* startTurn(store, { head: "{}", firstMsg: 0 })
     const done = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "" })
     const open = yield* store.startCall({ turn: turn.id, vendorId: "call_2", fn: "run", input: "" })
     const whole = "a long result\n".repeat(5000)

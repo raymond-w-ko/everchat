@@ -1590,8 +1590,8 @@ test("an offer's ceiling of 0, below 0, a fraction, or one field alone is a defe
   }
 })
 
-test("an offer's ceiling of 2 ** 53 steps or tokens, a whole number past the safe ones, is a defect of the source: nothing is written; Number.MAX_SAFE_INTEGER for both is taken, and kept on the turn's row", async () => {
-  for (const ceiling of [{ steps: 2 ** 53, tokens: 5 }, { steps: 5, tokens: 2 ** 53 }]) {
+test("an offer's ceiling of 2 ** 31 steps or 2 ** 53 tokens, past what the store keeps, is a defect of the source: nothing is written; 2 ** 31 - 1 steps and Number.MAX_SAFE_INTEGER tokens are taken, and kept on the turn's row", async () => {
+  for (const ceiling of [{ steps: 2 ** 31, tokens: 5 }, { steps: 2 ** 53, tokens: 5 }, { steps: 5, tokens: 2 ** 53 }]) {
     const file = newFile()
     const source = fakeSource()
     const wire = fakeWire((asked) => says(asked, "never"))
@@ -1609,7 +1609,7 @@ test("an offer's ceiling of 2 ** 53 steps or tokens, a whole number past the saf
   const file = newFile()
   const source = fakeSource()
   const wire = fakeWire((asked) => says(asked, "Done."))
-  const most = { steps: Number.MAX_SAFE_INTEGER, tokens: Number.MAX_SAFE_INTEGER }
+  const most = { steps: 2_147_483_647, tokens: Number.MAX_SAFE_INTEGER }
   await withSource(file, wire, noPrograms, source, Effect.gen(function*() {
     const turns = yield* Turns
     source.state.pending = { kind: "wake", text: FIRED, ceiling: most }
