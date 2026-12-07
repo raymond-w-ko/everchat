@@ -1339,28 +1339,30 @@ interface Fixed {
   readonly before: ReadonlyArray<Step>
   readonly refused: ReadonlyArray<{ readonly step: Step; readonly op: string; readonly cause: string }>
 }
-const BOUNDS = "a whole number from -2147483648 to 2147483647, not"
+// The decoders of the inputs refuse these first (`@everchat/core/inputs`,
+// ec-11.9), each naming its field.
+const BOUNDS = "Expected a value between -2147483648 and 2147483647"
 const FIXED: ReadonlyArray<Fixed> = [
   {
     name: "a commit of a node whose level is past 32 bits, or not whole: both refuse it with the same error, and write nothing",
     before: [{ at: 0, member: "commit", args: [change({ nodes: [{ l: INT32 - 1, i: 0, text: "a" }] })] }],
     refused: [
-      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: INT32, i: 0, text: "a" }] })] }, op: "putNodes", cause: `a node's level is ${BOUNDS} 2147483648` },
-      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: -INT32 - 1, i: 1, text: "a" }] })] }, op: "putNodes", cause: `a node's level is ${BOUNDS} -2147483649` },
-      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: MAX, i: 1, text: "a" }] })] }, op: "putNodes", cause: `a node's level is ${BOUNDS} 9007199254740991` },
-      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: 0.5, i: 1, text: "a" }] })] }, op: "putNodes", cause: "a node's level is a whole number, not 0.5" }
+      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: INT32, i: 0, text: "a" }] })] }, op: "commit", cause: `change.nodes.0.l: ${BOUNDS}` },
+      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: -INT32 - 1, i: 1, text: "a" }] })] }, op: "commit", cause: `change.nodes.0.l: ${BOUNDS}` },
+      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: MAX, i: 1, text: "a" }] })] }, op: "commit", cause: `change.nodes.0.l: ${BOUNDS}` },
+      { step: { at: 0, member: "commit", args: [change({ nodes: [{ l: 0.5, i: 1, text: "a" }] })] }, op: "commit", cause: "change.nodes.0.l: Expected an integer" }
     ]
   },
   {
     name: "beginTurn with a ceiling of 2^31 steps and over, or not whole: both refuse it with the same error, and write nothing",
     before: [{ at: 0, member: "beginTurn", args: [{ head: "{}", steps: INT32 - 1, tokens: MAX }, 0] }],
     refused: [
-      { step: { at: 0, member: "beginTurn", args: [{ head: "{}", steps: INT32, tokens: 1 }, 0] }, op: "beginTurn", cause: `a turn's steps is ${BOUNDS} 2147483648` },
-      { step: { at: 0, member: "beginTurn", args: [{ head: "{}", steps: MAX, tokens: MAX }, 0] }, op: "beginTurn", cause: `a turn's steps is ${BOUNDS} 9007199254740991` },
+      { step: { at: 0, member: "beginTurn", args: [{ head: "{}", steps: INT32, tokens: 1 }, 0] }, op: "beginTurn", cause: `start.steps: ${BOUNDS}` },
+      { step: { at: 0, member: "beginTurn", args: [{ head: "{}", steps: MAX, tokens: MAX }, 0] }, op: "beginTurn", cause: `start.steps: ${BOUNDS}` },
       {
         step: { at: 0, member: "beginTurn", args: [{ head: "{}", steps: 0.5, tokens: 1 }, 0] },
         op: "beginTurn",
-        cause: "a turn's ceiling is both steps and tokens, each a whole number over 0, or neither, not 0.5 steps and 1 tokens"
+        cause: "start.steps: Expected an integer"
       }
     ]
   },
@@ -1373,10 +1375,10 @@ const FIXED: ReadonlyArray<Fixed> = [
       { at: 0, member: "setCallPgid", args: [1, -INT32] }
     ],
     refused: [
-      { step: { at: 0, member: "setCallPgid", args: [1, INT32] }, op: "setCallPgid", cause: `a process group is ${BOUNDS} 2147483648` },
-      { step: { at: 0, member: "setCallPgid", args: [1, -INT32 - 1] }, op: "setCallPgid", cause: `a process group is ${BOUNDS} -2147483649` },
-      { step: { at: 0, member: "setCallPgid", args: [1, MAX] }, op: "setCallPgid", cause: `a process group is ${BOUNDS} 9007199254740991` },
-      { step: { at: 0, member: "setCallPgid", args: [1, 0.5] }, op: "setCallPgid", cause: "a process group is a whole number, not 0.5" }
+      { step: { at: 0, member: "setCallPgid", args: [1, INT32] }, op: "setCallPgid", cause: `pgid: ${BOUNDS}` },
+      { step: { at: 0, member: "setCallPgid", args: [1, -INT32 - 1] }, op: "setCallPgid", cause: `pgid: ${BOUNDS}` },
+      { step: { at: 0, member: "setCallPgid", args: [1, MAX] }, op: "setCallPgid", cause: `pgid: ${BOUNDS}` },
+      { step: { at: 0, member: "setCallPgid", args: [1, 0.5] }, op: "setCallPgid", cause: "pgid: Expected an integer" }
     ]
   },
   {
@@ -1389,12 +1391,12 @@ const FIXED: ReadonlyArray<Fixed> = [
     refused: [
       {
         step: { at: 0, member: "commit", args: [change({ usage: [{ served: "turn", pick: PICK, input: 0.5, cacheRead: 0, cacheWrite: 0, output: 1 }] })] },
-        op: "addUsage",
-        cause: "a usage's input is a whole number, not 0.5"
+        op: "commit",
+        cause: "change.usage.0.input: Expected an integer"
       },
-      { step: { at: 0, member: "makeWake", args: [{ text: "a", at: MAX + 1, zone: "UTC", first: MAX + 1 }, 20] }, op: "makeWake", cause: "a wake-up's first is a whole number, not 9007199254740992" },
-      { step: { at: 0, member: "pendWake", args: [1, { pending: MAX + 1, missed: 0, due: null }] }, op: "pendWake", cause: "a slot is a whole number, not 9007199254740992" },
-      { step: { at: 0, member: "pendWake", args: [1, { pending: T0, missed: 0, due: MAX + 1 }] }, op: "pendWake", cause: "the next slot is a whole number, not 9007199254740992" }
+      { step: { at: 0, member: "makeWake", args: [{ text: "a", at: MAX + 1, zone: "UTC", first: MAX + 1 }, 20] }, op: "makeWake", cause: "wake.at: Expected an integer" },
+      { step: { at: 0, member: "pendWake", args: [1, { pending: MAX + 1, missed: 0, due: null }] }, op: "pendWake", cause: "pend.pending: Expected an integer" },
+      { step: { at: 0, member: "pendWake", args: [1, { pending: T0, missed: 0, due: MAX + 1 }] }, op: "pendWake", cause: "pend.due: Expected an integer" }
     ]
   }
 ]

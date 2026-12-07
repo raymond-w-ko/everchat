@@ -1555,19 +1555,20 @@ export const storeCases1 = (harness: Harness) => {
       const after = yield* Effect.promise(() => counts())
       return { begun, accepted, after, next: (yield* store.beginTurn({ head: "{}", steps: 20, tokens: 100 }, 0)).turn }
     }))
-    // A number that is not finite is refused by the decoder of the input
-    // (`@everchat/core/inputs`), which names the field; the rest by the
-    // ceiling's check.
-    const finite = (ceiling: (typeof tries)[number]) => [ceiling.steps, ceiling.tokens].every((one) => one === undefined || one === null || Number.isFinite(one))
+    // A number that is not whole (a fraction, NaN, Infinity) is refused by
+    // the decoder of the input (`@everchat/core/inputs`), which names the
+    // field; the rest by the ceiling's check.
+    const integer = (one: number | null | undefined) => one === undefined || one === null || Number.isInteger(one)
+    const whole = (ceiling: (typeof tries)[number]) => integer(ceiling.steps) && integer(ceiling.tokens)
     const why = (ceiling: (typeof tries)[number], at: string) =>
-      finite(ceiling)
+      whole(ceiling)
         ? `Error: a turn's ceiling is both steps and tokens, each a whole number over 0, or neither, not ${ceiling.steps ?? null} steps and ${ceiling.tokens ?? null} tokens`
-        : `Error: ${at}.${Number.isFinite(ceiling.steps) ? "tokens" : "steps"}: Expected a finite number`
+        : `Error: ${at}.${integer(ceiling.steps) ? "tokens" : "steps"}: Expected an integer`
     expect(got.begun.map((error) => [error instanceof StoreError, error.op])).toEqual(tries.map(() => [true, "beginTurn"]))
     expect(got.begun.map((error) => String(error.cause))).toEqual(tries.map((ceiling) => why(ceiling, "start")))
     // In a commit, the step's member: the turn's start; the decoder's
     // refusal is the commit's.
-    expect(got.accepted.map((error) => [error instanceof StoreError, error.op])).toEqual(tries.map((ceiling) => [true, finite(ceiling) ? "startTurn" : "commit"]))
+    expect(got.accepted.map((error) => [error instanceof StoreError, error.op])).toEqual(tries.map((ceiling) => [true, whole(ceiling) ? "startTurn" : "commit"]))
     expect(got.accepted.map((error) => String(error.cause))).toEqual(tries.map((ceiling) => why(ceiling, "change.event.turn")))
     expect(got.after).toEqual(before)
     expect([got.next.id, got.next.steps, got.next.tokens]).toEqual([1, 20, 100])
@@ -1607,11 +1608,75 @@ export const storeCases1 = (harness: Harness) => {
     expect([got.calls, got.count]).toEqual([6, 0])
   })
 
-  test("the property: seeded sequences of the members that write, with inputs past the types (a word outside its list, NaN, Infinity, a fraction, a text for a number, null, none), leave no row that the checks of mark 9 refused", async () => {
+  test("numbers past their columns are refused with StoreError and write nothing (ec-11.9): a call's turn of 1.5, a turn's end of turn 1.5, a diagnostic made at 1.5, a node's level and a process group of 2^31 (columns of 32 bits), a usage's input of 2^53; and a launch's pid of 2^31 fails the launch", async () => {
+    const file = h.newFile()
+    const counts = () =>
+      h.rows<Record<string, number>>(
+        file,
+        "select (select count(*) from everchat_call) as calls, (select count(*) from everchat_turn) as turns, (select count(*) from everchat_log) as logs, (select count(*) from everchat_node) as nodes, (select count(*) from everchat_usage) as usages, (select count(*) from everchat_launch) as launches, (select count(*) from everchat_event) as events, (select count(*) from everchat_msg) as msgs"
+      )
+    const got = await h.withStore(file, Effect.gen(function*() {
+      const store = yield* Store
+      const ids = yield* calls(store)
+      const before = yield* Effect.promise(counts)
+      const usage = { served: "turn" as const, pick: PICK, input: 2 ** 53, cacheRead: 0, cacheWrite: 0, output: 0 }
+      const errors = [
+        yield* Effect.flip(store.startCall({ turn: 1.5, fn: "read", input: "x" })),
+        yield* Effect.flip(store.commit(change({ event: { _tag: "logged", then: [{ _tag: "endTurn", turn: 1.5, status: "done", why: null }] } }))),
+        yield* Effect.flip(store.addDiagnostics([{ level: "info", source: "test", text: "x", created: 1.5 }])),
+        yield* Effect.flip(store.commit(change({ nodes: [{ l: 2 ** 31, i: 0, text: "x" }] }))),
+        yield* Effect.flip(store.setCallPgid(ids.read, 2 ** 31)),
+        yield* Effect.flip(store.commit(change({ usage: [usage] })))
+      ]
+      return { errors, before, after: yield* Effect.promise(counts) }
+    }))
+    const INT32 = "Expected a value between -2147483648 and 2147483647"
+    expect(got.errors.map((error) => [error instanceof StoreError, error.op, String(error.cause)])).toEqual([
+      [true, "startCall", "Error: call.turn: Expected an integer"],
+      [true, "commit", "Error: change.event.then.0.turn: Expected an integer"],
+      [true, "addDiagnostics", "Error: rows.0.created: Expected an integer"],
+      [true, "commit", `Error: change.nodes.0.l: ${INT32}`],
+      [true, "setCallPgid", `Error: pgid: ${INT32}`],
+      [true, "commit", "Error: change.usage.0.input: Expected an integer"]
+    ])
+    expect(got.after).toEqual(got.before)
+    const base = options()
+    const launch = await h.withStore(file, Effect.void, { ...base, launch: { ...base.launch, pid: 2 ** 31 } }).then(() => "launched", (error: unknown) => error)
+    expect(launch instanceof StoreError ? [launch.op, String(launch.cause)] : launch).toEqual(["open", `Error: launch.pid: ${INT32}`])
+    expect(await counts()).toEqual(got.after)
+  })
+
+  test("the property: seeded sequences of the members that write, with inputs past the types (a word outside its list, NaN, Infinity, a fraction, a text for a number, null, none): each refusal is a StoreError, never a defect, and leaves every row as it was; each success changes the rows, unless its result says that nothing changed; and no row is one that the checks of mark 9 refused", async () => {
     const file = h.newFile()
     const WORDS = ["running", "pending", "done", "stopped", "failed", "denied", "cut", "no", "yes", "expired", "kept", "unwake", "person", "", null, 3]
-    const NUMBERS = [1, 2, 3, 4, 7, 0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, "2", null, undefined]
+    const NUMBERS = [1, 2, 3, 4, 7, 0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, 2 ** 31, "2", null, undefined]
     const TEXTS = ["x", "", Number.NaN, 5, null, undefined]
+    // Every row of the chat's tables that a member writes, in the order of
+    // their keys.
+    const TABLES = [
+      ["everchat_chat", "id"],
+      ["everchat_turn", "chat, n"],
+      ["everchat_turn_item", "chat, turn, n"],
+      ["everchat_head", "chat, n"],
+      ["everchat_call", "chat, n"],
+      ["everchat_approval", "chat, n"],
+      ["everchat_wake", "chat, n"],
+      ["everchat_msg", "chat, i"],
+      ["everchat_msg_image", "chat, msg, n"],
+      ["everchat_event", "chat, n"],
+      ["everchat_node", "chat, l, i"],
+      ["everchat_view", "chat, name"],
+      ["everchat_usage", "chat, n"]
+    ] as const
+    type Rows = Record<string, ReadonlyArray<Record<string, unknown>>>
+    const snapshot = async (): Promise<Rows> =>
+      Object.fromEntries(await Promise.all(TABLES.map(async ([name, key]) => [name, await h.rows<Record<string, unknown>>(file, `select * from ${name} order by ${key}`)] as const)))
+    const shown = (rows: Rows) => JSON.stringify(rows, (_, value) => (value instanceof Uint8Array ? Array.from(value) : value))
+    // What a success must do to the rows: change them, or leave them as
+    // they were (its result, or the row that it names, says that nothing
+    // changed).
+    type Verdict = "changes" | "same"
+    const callOf = (before: Rows, id: unknown) => before.everchat_call!.find((row) => Number(row.n) === id)
     const got = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
       const ids = yield* calls(store)
@@ -1619,6 +1684,9 @@ export const storeCases1 = (harness: Harness) => {
       yield* store.makeWake({ text: "stand up", cron: "0 9 * * *", zone: "UTC", first: 1_800_000_000_000 }, 20)
       let refused = 0
       let wrote = 0
+      let same = 0
+      const faults: Array<string> = []
+      let before = yield* Effect.promise(snapshot)
       for (const seed of [1, 2, 3, 4]) {
         const random = seeded(seed)
         // Most values are of the type (an id of a row that is there, a
@@ -1626,34 +1694,70 @@ export const storeCases1 = (harness: Harness) => {
         const n = () => (random.next() < 0.6 ? random.pick([1, 2, 3, 4, 5, 6]) : random.pick(NUMBERS)) as never
         const word = () => random.pick(WORDS) as never
         const text = () => (random.next() < 0.6 ? "x" : random.pick(TEXTS)) as never
-        const steps: ReadonlyArray<() => Effect.Effect<unknown, unknown>> = [
-          () => store.endCall(n(), { status: word(), output: text(), shown: n() }),
-          () => store.commit(change({ event: { _tag: "logged", then: [{ _tag: "endTurn", turn: n(), status: word(), why: text() }] } })),
-          () => store.commit(change({ messages: [{ kind: "asst", text: "x" }], event: { _tag: "logged", then: [{ _tag: "endCall", call: n(), end: { status: word(), output: text() } }] } })),
-          () => store.endApproval(n(), { status: word(), output: text() }),
-          () => store.answerApproval(n(), { yes: random.pick([true, false, "yes", null]) as never, who: text(), text: text() }),
-          () => store.startApproval(n()),
-          () => store.pendCall(n(), (k) => `waits ${k}`),
-          () => store.startCall({ turn: n(), parent: n(), vendorId: text(), fn: text(), input: text() }),
-          () => store.startProgram({ turn: n(), vendorId: text(), fn: "run", input: text() }),
-          () => store.setCallPgid(n(), n()),
-          () => store.makeWake({ text: text(), cron: text(), at: n(), zone: "UTC", first: n(), turn: n(), call: n() }, 20),
-          () => store.pendWake(n(), { pending: n(), missed: n(), due: n() }),
-          () => store.settleWake(n(), n(), word()),
-          () => store.stopWake(n(), word(), n()),
-          () => store.beginTurn({ head: text(), steps: n(), tokens: n() }, n())
+        const changes = (): Verdict => "changes"
+        const told = (value: unknown): Verdict => (value === false || (Option.isOption(value) && Option.isNone(value)) ? "same" : "changes")
+        const steps: ReadonlyArray<() => readonly [string, Effect.Effect<unknown, unknown>, (value: unknown, rows: Rows) => Verdict]> = [
+          () => {
+            const id = n()
+            return ["endCall", store.endCall(id, { status: word(), output: text(), shown: n() }), (_, rows) => (callOf(rows, id)?.status === "running" ? "changes" : "same")]
+          },
+          () => ["commit endTurn", store.commit(change({ event: { _tag: "logged", then: [{ _tag: "endTurn", turn: n(), status: word(), why: text() }] } })), changes],
+          () => ["commit endCall", store.commit(change({ messages: [{ kind: "asst", text: "x" }], event: { _tag: "logged", then: [{ _tag: "endCall", call: n(), end: { status: word(), output: text() } }] } })), changes],
+          () => ["endApproval", store.endApproval(n(), { status: word(), output: text() }), told],
+          () => [
+            "answerApproval",
+            store.answerApproval(n(), { yes: random.pick([true, false, "yes", null]) as never, who: text(), text: text() }),
+            (value) => ((value as { _tag: string })._tag === "none" || (value as { _tag: string })._tag === "closed" ? "same" : "changes")
+          ],
+          () => ["startApproval", store.startApproval(n()), told],
+          () => ["pendCall", store.pendCall(n(), (k) => `waits ${k}`), changes],
+          () => ["startCall", store.startCall({ turn: n(), parent: n(), vendorId: text(), fn: text(), input: text() }), changes],
+          () => ["startProgram", store.startProgram({ turn: n(), vendorId: text(), fn: "run", input: text() }), changes],
+          () => {
+            const id = n()
+            const pgid = n()
+            return ["setCallPgid", store.setCallPgid(id, pgid), (_, rows) => {
+              const call = callOf(rows, id)
+              return call?.status === "running" && call.pgid !== pgid ? "changes" : "same"
+            }]
+          },
+          () => [
+            "makeWake",
+            store.makeWake({ text: text(), cron: text(), at: n(), zone: "UTC", first: n(), turn: n(), call: n() }, 20),
+            (value) => ((value as { _tag: string })._tag === "full" ? "same" : "changes")
+          ],
+          () => ["pendWake", store.pendWake(n(), { pending: n(), missed: n(), due: n() }), told],
+          () => ["settleWake", store.settleWake(n(), n(), word()), told],
+          () => ["stopWake", store.stopWake(n(), word(), n()), told],
+          () => ["beginTurn", store.beginTurn({ head: text(), steps: n(), tokens: n() }, n()), changes]
         ]
         for (let k = 0; k < 60; k++) {
-          const exit = yield* Effect.exit(random.pick(steps)())
-          if (Exit.isSuccess(exit)) wrote += 1
-          else refused += 1
+          const [name, effect, verdict] = random.pick(steps)()
+          const exit = yield* Effect.exit(effect)
+          const after = yield* Effect.promise(snapshot)
+          const at = `seed ${seed}, step ${k}, ${name}`
+          if (Exit.isFailure(exit)) {
+            refused += 1
+            const error = Cause.squash(exit.cause)
+            if (Cause.hasDies(exit.cause) || !(error instanceof StoreError)) faults.push(`${at}: a refusal that is no StoreError: ${String(error)}`)
+            if (shown(after) !== shown(before)) faults.push(`${at}: refused, and the rows changed`)
+          } else {
+            wrote += 1
+            const want = verdict(exit.value, before)
+            if (want === "same") same += 1
+            if ((shown(after) !== shown(before)) !== (want === "changes")) faults.push(`${at}: ${want === "changes" ? "passed, and no row changed" : "passed with nothing to change, and the rows changed"}`)
+          }
+          before = after
         }
       }
-      return { refused, wrote, approval }
+      return { refused, wrote, same, faults, approval }
     }))
-    // Both kinds of step came: refusals, and writes that passed.
+    expect(got.faults).toEqual([])
+    // Each kind of step came: refusals, writes that changed rows, and
+    // writes that said that nothing changed.
     expect(got.refused).toBeGreaterThan(40)
-    expect(got.wrote).toBeGreaterThan(0)
+    expect(got.wrote - got.same).toBeGreaterThan(0)
+    expect(got.same).toBeGreaterThan(0)
     // The rows that mark 9's checks refused (docs/schema.html, the
     // checks of turn, call, approval, wake-up and event), written out.
     const broken = await h.rows<{ t: string; n: number }>(file, [
@@ -1668,18 +1772,41 @@ export const storeCases1 = (harness: Harness) => {
     expect(broken).toEqual([])
   })
 
-  test("commit: an accepted message whose id would pass 2^53 - 1 (after a message of id 9007199254740991, which mark 9 took) is refused by the event's check, and the whole commit rolls back: no page, no event (ec-11.5)", async () => {
+  test("the next numbers near 2^53 (ec-11.9): after a message of id 2^53 - 1 (which mark 9 took), a commit of one more message is refused, with an event (accepted) and with none, and after one of 2^53 - 2 a commit of two; after a diagnostic of n 2^53 - 1, addDiagnostics is refused: each with the StoreError of its step, and nothing is written", async () => {
+    const MAX = Number.MAX_SAFE_INTEGER
     const file = h.newFile()
     await h.withStore(file, Effect.void)
-    await h.write(file, "insert into everchat_msg (chat, i, kind, text, size, more, launch, created) values (1, 9007199254740991, 1, 'last', 4, 0, 1, 1)")
+    await h.write(file, `insert into everchat_msg (chat, i, kind, text, size, more, launch, created) values (1, ${MAX - 1}, 1, 'one', 3, 0, 1, 1)`)
+    const counts = () =>
+      h.rows<{ msgs: number; events: number; logs: number; seq: number }>(
+        file,
+        "select (select count(*) from everchat_msg) as msgs, (select count(*) from everchat_event) as events, (select count(*) from everchat_log) as logs, (select seq from everchat_chat) as seq"
+      )
     const got = await h.withStore(file, Effect.gen(function*() {
       const store = yield* Store
-      const exit = yield* Effect.exit(store.commit(change({ messages: [{ kind: "user", text: "one more" }], event: { _tag: "accepted", turn: null } })))
-      return { cause: Exit.isFailure(exit) ? String(Cause.squash(exit.cause)) : "committed", seq: (yield* store.chat).seq }
+      const tried = (effect: Effect.Effect<unknown, StoreError>) =>
+        Effect.map(Effect.exit(effect), (exit) => (Exit.isFailure(exit) ? Cause.squash(exit.cause) : "written"))
+      const one = { kind: "user" as const, text: "one more" }
+      const two = yield* tried(store.commit(change({ messages: [one, one], event: null })))
+      yield* Effect.promise(() => h.write(file, `insert into everchat_msg (chat, i, kind, text, size, more, launch, created) values (1, ${MAX}, 1, 'last', 4, 0, 1, 1)`))
+      yield* Effect.promise(() => h.write(file, `insert into everchat_log (chat, n, level, source, text, launch, created) values (1, ${MAX}, 'info', 'test', 'last', 1, 1)`))
+      const before = yield* Effect.promise(counts)
+      const refused = [
+        two,
+        yield* tried(store.commit(change({ messages: [one], event: { _tag: "accepted", turn: null } }))),
+        yield* tried(store.commit(change({ messages: [one], event: null }))),
+        yield* tried(store.addDiagnostics([{ level: "info", source: "test", text: "one more", created: 2 }]))
+      ]
+      return { refused, before, after: yield* Effect.promise(counts) }
     }))
-    expect(got.cause).toBe("Error: an event's first message is a whole number, not 9007199254740992")
-    expect(got.seq).toBe(0)
-    expect((await h.rows<{ n: number }>(file, "select count(*) as n from everchat_msg")).map((row) => Number(row.n))).toEqual([1])
-    expect((await h.rows<{ n: number }>(file, "select count(*) as n from everchat_event")).map((row) => Number(row.n))).toEqual([0])
+    const message = "Error: the next i of everchat_msg is a whole number, not 9007199254740992"
+    expect(got.refused.map((error) => (error instanceof StoreError ? [error.op, String(error.cause)] : error))).toEqual([
+      ["append", message],
+      ["append", message],
+      ["append", message],
+      ["addDiagnostics", "Error: the next n of everchat_log is a whole number, not 9007199254740992"]
+    ])
+    expect(got.after).toEqual(got.before)
+    expect(got.after.map((row) => [Number(row.msgs), Number(row.events), Number(row.logs), Number(row.seq)])).toEqual([[2, 0, 1, 0]])
   })
 }

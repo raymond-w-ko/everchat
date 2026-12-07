@@ -537,6 +537,32 @@ test("the limit store: when the lock is free again, the next call of the same st
   expect(got.count).toBe(1)
 })
 
+test("the local store's layer decodes its options at the edge (ec-11.9): a pick of the wrong shape, a launch's pid of 1.5 or of 2^31, a launch of null and no options at all each fail with StoreError (open), never a defect, and write no tenant, chat or launch", async () => {
+  const file = newFile()
+  const base = options()
+  const tries: ReadonlyArray<unknown> = [
+    { ...base, pick: { ...base.pick, model: 5 } },
+    { ...base, launch: { ...base.launch, pid: 1.5 } },
+    { ...base, launch: { ...base.launch, pid: 2 ** 31 } },
+    { ...base, launch: null },
+    undefined
+  ]
+  const got = []
+  for (const given of tries) {
+    const exit = await Effect.runPromise(Effect.exit(Effect.void.pipe(Effect.provide(storeLayer(file, given as never)))))
+    const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : "opened"
+    got.push(Exit.isFailure(exit) && !Cause.hasDies(exit.cause) && error instanceof StoreError ? [error.op, String(error.cause)] : `not a failure: ${String(error)}`)
+  }
+  expect(got).toEqual([
+    ["open", "Error: pick.model: Expected string"],
+    ["open", "Error: launch.pid: Expected an integer"],
+    ["open", "Error: launch.pid: Expected a value between -2147483648 and 2147483647"],
+    ["open", "Error: launch: Expected object"],
+    ["open", "Error: pick: Expected object"]
+  ])
+  expect(rows(file, "select (select count(*) from everchat_tenant) as tenants, (select count(*) from everchat_chat) as chats, (select count(*) from everchat_launch) as launches")).toEqual([{ tenants: 0, chats: 0, launches: 0 }])
+})
+
 test("the limit store: each layer over a file refuses a store of 0 at its start, with StoreError (open)", async () => {
   const file = newFile()
   await withStore(file, Effect.void)
@@ -1622,7 +1648,7 @@ const SQLITE_LAUNCH: ReadonlyArray<Said> = [
   { text: "select uuid from everchat_chat where tenant = ?", inTransaction: true },
   { text: "select id from everchat_chat where tenant = ? and uuid = ?", inTransaction: true },
   { text: "\n      select n, pid, host, created from everchat_launch where chat = ? and ended is null", inTransaction: true },
-  { text: "select coalesce(max(n), 0) + 1 as next from everchat_launch where chat = ?", inTransaction: true },
+  { text: "select max(n) as last from everchat_launch where chat = ?", inTransaction: true },
   { text: "insert into everchat_launch (\"chat\",\"n\",\"pid\",\"host\",\"cwd\",\"version\",\"run_tag\",\"pick\",\"created\") VALUES (?,?,?,?,?,?,?,?,?)", inTransaction: true }
 ]
 

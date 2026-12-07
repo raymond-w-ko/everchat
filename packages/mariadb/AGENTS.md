@@ -662,15 +662,22 @@ made from them.
 statement of the store's SQL (`@everchat/sqlite/sql`, `@everchat/sqlite/bun`
 and `src/mariadb.ts`) as its literal text, with its table and the columns
 that it writes, and fails when a write is added, removed or changed. No
-SQL is parsed: a statement is a write when a line of it holds a verb of
-one (`insert`, `update`, `delete`, `replace`, `truncate`, `merge`,
-`upsert`). Each pin is checked against the description and the grants: an
-update or an upsert writes only columns that change, each named in its
-text, where the user may update; an insert goes where the user may
-insert; a delete only from a table whose rows are deleted, where the user
-may delete, and the one delete right, the log's, is the one table that
-the pins delete from. A new write is a change of the list, which a
-reviewer reads as code.
+SQL is parsed: with its comments of SQL taken out (`/* ... */`, `-- `;
+not MariaDB's `/*! ... */`, which the server runs), a unit of a source is
+a write when it holds a verb of one (`insert`, `update`, `delete`,
+`replace`, `truncate`, `merge`, `upsert`) with no letter, digit or `_`
+after it. The finder cannot tell a verb of SQL from one of JavaScript,
+and errs toward a write: a unit that is none (a method, a text) is pinned
+as `none`, with why. Each pin is checked against its own text, the
+description and the grants: an update or an upsert sets exactly its pin's
+columns (each `<column> =` from its `set` to its `where`), each one that
+changes, where the user may update; an insert writes exactly its pin's
+columns (the keys of its `sql.insert({ ... })`, with no spread), every
+column that a row needs among them, where the user may insert; a delete
+only from a table whose rows are deleted, where the user may delete, and
+the one delete right, the log's, is the one table that the pins delete
+from. A new write is a change of the list, which a reviewer reads as code
+(ec-11.6, ec-11.9).
 
 ## The hosted entry, end to end
 

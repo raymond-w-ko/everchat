@@ -20,7 +20,7 @@
 // order of the rows' ids).
 
 import { expect, test } from "bun:test"
-import { Cause, Effect, Exit, Option } from "effect"
+import { Cause, Effect, Exit, Option, type Scope } from "effect"
 import { SqlError } from "effect/sql"
 import { Chats, type NewEvent, NoChat, Store, StoreError } from "@everchat/core/store"
 import { change, type Harness, options, PICK } from "./harness.ts"
@@ -192,6 +192,47 @@ export const storeCases2 = (harness: Harness) => {
     const refused = await h.withChats(file, Effect.flip(Chats.use((chats) => chats.make("not a uuid", PICK))))
     expect(refused).toBeInstanceOf(StoreError)
     expect((await owners(file)).chats).toHaveLength(2)
+  })
+
+  test("Chats: inputs past the types (a Symbol, a number for a text, a pick or a launch of the wrong shape) are refused by make, store and reads with StoreError, never a defect, and write nothing (ec-11.9)", async () => {
+    const file = h.newFile()
+    const made = await h.withChats(file, Chats.use((chats) => chats.make(TENANT_A, PICK)))
+    const counts = () =>
+      h.rows<Record<string, number>>(file, "select (select count(*) from everchat_tenant) as tenants, (select count(*) from everchat_chat) as chats, (select count(*) from everchat_launch) as launches, (select count(*) from everchat_pick) as picks")
+    const before = await counts()
+    const odd = Symbol("tenant") as never
+    const got = await h.withChats(file, Effect.gen(function*() {
+      const chats = yield* Chats
+      // Each a failure of its StoreError: a defect would leave `exit`
+      // with a cause that is no plain failure.
+      const tried = (effect: Effect.Effect<unknown, unknown, Chats | Scope.Scope>) =>
+        Effect.map(Effect.exit(Effect.scoped(effect)), (exit) => {
+          if (Exit.isSuccess(exit)) return "passed"
+          const error = Cause.squash(exit.cause)
+          return Cause.hasDies(exit.cause) || !(error instanceof StoreError) ? `a defect: ${String(error)}` : [error.op, String(error.cause)]
+        })
+      return [
+        yield* tried(chats.make(odd, PICK)),
+        yield* tried(chats.make(TENANT_A, { ...PICK, vendor: 1 as never })),
+        yield* tried(chats.store(odd, made, LAUNCH)),
+        yield* tried(chats.store(TENANT_A, 5 as never, LAUNCH)),
+        yield* tried(chats.store(TENANT_A, made, { ...LAUNCH, pid: "1" as never })),
+        yield* tried(chats.store(TENANT_A, made, null as never)),
+        yield* tried(chats.reads(odd, made)),
+        yield* tried(chats.reads(TENANT_A, null as never))
+      ]
+    }))
+    expect(got).toEqual([
+      ["make", "Error: tenant: Expected string"],
+      ["make", "Error: pick.vendor: Expected string"],
+      ["open", "Error: chat.tenant: Expected string"],
+      ["open", "Error: chat.chat: Expected string"],
+      ["open", "Error: launch.pid: Expected number"],
+      ["open", "Error: launch: Expected object"],
+      ["open", "Error: chat.tenant: Expected string"],
+      ["open", "Error: chat.chat: Expected string"]
+    ])
+    expect(await counts()).toEqual(before)
   })
 
   test("Chats: two stores of two chats, open at the same time, each with its own launch, write and read their own rows", async () => {

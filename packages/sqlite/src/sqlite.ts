@@ -42,6 +42,7 @@ import {
   Store,
   StoreError
 } from "@everchat/core/store"
+import * as Inputs from "@everchat/core/inputs"
 import { type Bound, chatsOf, type Dialect as DialectOf, failed, find, newChat, only, open, reading, uuidBytes } from "./sql.ts"
 
 // The shared store's `Dialect` (sql.ts), and the row of a view that a
@@ -112,7 +113,7 @@ export const SQLITE: Dialect = {
     }),
   putView: (sql, row) =>
     Effect.asVoid(sql`
-      insert into everchat_view ${sql.insert({ ...row })}
+      insert into everchat_view ${sql.insert({ chat: row.chat, name: row.name, parts: row.parts, batch: row.batch, created: row.created, updated: row.updated })}
       on conflict (chat, name) do update
       set parts = excluded.parts, batch = excluded.batch, updated = excluded.updated`),
   version: (sql) =>
@@ -187,9 +188,11 @@ export const storeLayerNoDatabase = (options: Options) =>
   Layer.effect(
     Store,
     Effect.gen(function*() {
+      // The pick, decoded here; the launch, by `open`, as for `Chats`.
+      const pick = yield* Inputs.decodeInput(Pick, "pick")(options?.pick).pipe(failed("open"))
       const sql = yield* SqlClient.SqlClient
       const dialect = yield* Dialect
-      return yield* open(sql, dialect, bind(sql, dialect, options.pick), options.launch)
+      return yield* open(sql, dialect, bind(sql, dialect, pick), options?.launch)
     })
   )
 

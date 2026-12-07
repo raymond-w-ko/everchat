@@ -170,10 +170,18 @@ wake-ups) changes by a rule of the core, never by SQL:
   edge, before its transaction, with the Schemas of `inputs.ts` (the
   entry `./inputs`, `decodeInput`): a field missing or of another type, a
   word outside its list (a turn's, a call's, an approval's or a
-  wake-up's end, a turn's item's kind), a number that is not finite. A
-  caller that casts past the types gets the same typed `StoreError` on
-  every store, and nothing is written (ec-11.6). A bare id is decoded as
-  a whole number up to 2^53 (`Id`). The checks below run next.
+  wake-up's end, a turn's item's kind), and a number that its column
+  cannot hold. Every number of every input is decoded by one rule
+  (`whole`): an integer (`Schema.Int`) within the range of the type of the
+  column that takes it, read from the description of the tables (an
+  `int8`, an `int32`, an `int64` within the safe integers); the
+  description has no column of a real number. The entries decode their
+  inputs too, before any transaction: `Chats.make`, `Chats.store` and
+  `Chats.reads` (the tenant, the chat's UUID, the pick, the launch), and
+  the local store's layer (`@everchat/sqlite/bun`: its pick and its
+  launch). A caller that casts past the types gets the same typed
+  `StoreError` on every store, never a defect, and nothing is written
+  (ec-11.6, ec-11.9). The checks below run next.
 - The checks of an input (`...Fault`: `ceilingFault`, `answerFault`,
   `makeFault`, `newCallFault`, `eventFault`, `pendFault`, `readFault`,
   `stopFault`) say why a store refuses an input before its transaction.

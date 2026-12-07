@@ -90,9 +90,10 @@ const FOR_UPDATE = " for update"
 // refusal (`UniqueViolation`), which the client keeps.
 const duplicate = (error: SqlError.SqlError) => error.reason._tag === "UniqueViolation" && errnoOf(error) === 1062
 
-// Runs `insert`: true when it wrote, false when the key was there (1062).
-const inserted = <E, R>(insert: Effect.Effect<unknown, SqlError.SqlError | E, R>) =>
-  insert.pipe(
+// Runs `statement`, an insert: true when it wrote, false when the key was
+// there (1062).
+const inserted = <E, R>(statement: Effect.Effect<unknown, SqlError.SqlError | E, R>) =>
+  statement.pipe(
     Effect.as(true),
     Effect.catchIf((error): error is SqlError.SqlError => SqlError.isSqlError(error) && duplicate(error), () => Effect.succeed(false))
   )
@@ -132,7 +133,7 @@ export const mariadbDialect = (guard: typeof Guard.Service): Dialect => ({
         update everchat_view set parts = ${row.parts}, batch = ${row.batch}, updated = ${row.updated}
         where chat = ${row.chat} and name = ${row.name}`.raw
       if ((yield* Effect.flatMap(update, matched)) > 0) return
-      if (yield* inserted(sql`insert into everchat_view ${sql.insert({ ...row })}`)) return
+      if (yield* inserted(sql`insert into everchat_view ${sql.insert({ chat: row.chat, name: row.name, parts: row.parts, batch: row.batch, created: row.created, updated: row.updated })}`)) return
       yield* update
     }),
   version: () =>

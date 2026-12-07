@@ -153,10 +153,14 @@ MariaDB (lead, ec-dwjz, R2; the full list is at the head of `sql.ts`):
   the one generic `transition` calls (below).
 - No `update ... returning`: MariaDB refuses it.
 - No `in (values ...)`, and a `sum` cast to a whole number.
-- A number that the store writes passes the core's `numberFault` before
-  the transaction, so both stores refuse the same numbers (a fraction,
-  past 2^53, past 32 bits for MariaDB's `int` columns) with the same
-  `StoreError`.
+- A number that the store writes is decoded at its edge, before the
+  transaction, by the range of its column (`@everchat/core/inputs`), and
+  passes the core's `numberFault`, so both stores refuse the same numbers
+  (a fraction, past 2^53, past 32 bits for MariaDB's `int` columns) with
+  the same `StoreError`. A number that the store makes for a new row (an
+  `n`, a message's `i`, an event's `n`) is the chat's largest, read with
+  `max(...)` (or `seq`) and decoded, with 1 added in the code, not in SQL,
+  and passes `numberFault` too (`after`, ec-11.9).
 - What the two databases say in their own ways is a member of the
   `Dialect`, and only there: `pickOf`, `putView`, `version`, `ownerLive`,
   `snapshotBegin` and `beforeWrite`.
