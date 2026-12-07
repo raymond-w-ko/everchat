@@ -59,6 +59,8 @@
 // than that). A take that waited (for a write in flight) may come back
 // past that first deadline, with a whole `time` from the database: the
 // first renew then comes at once, and one try is made before the loss.
+// That first renew is waited for `renew` at least, also when the take came
+// back just before the deadline.
 // A renew that fails (a connection's error) is tried again every `wait`,
 // `renew` or half of the time left, whichever is the shortest, until the
 // deadline; one that does not answer is waited for until the deadline: a
@@ -355,9 +357,10 @@ const renewing = (
         const now = yield* Clock.currentTimeMillis
         const left = deadline - now
         if (left <= 0 && tried) return yield* held.lose("late")
-        // The one try past the deadline, after the take, is waited for
-        // `renew` at most.
-        const bound = left > 0 ? left : timing.renew
+        // The first try after the take is waited for `renew` at least, also
+        // when the deadline is near or has passed (a take that waited): the
+        // database decides. The tries after it, until the deadline only.
+        const bound = tried ? left : Math.max(left, timing.renew)
         tried = true
         // Run in a child fiber, so that a renew that does not answer is not
         // waited for past its bound; at the loss it is stopped (the

@@ -63,8 +63,10 @@ const reset = () =>
 
 // One answer of a fake statement: "error" is 2013 (the connection lost in
 // a statement), "reset" a reset with no number, "denied" 1142 (no right),
-// "commit" a take whose answer never comes (its commit in flight).
-type Answer = "ok" | "none" | "zero" | "error" | "reset" | "denied" | "busy" | "hang" | "missing" | "commit" | "slow"
+// "commit" a take whose answer never comes (its commit in flight), "near"
+// a take that answers after 0.99 s. "slow" is a take that answers after
+// 1.1 s, or a renew that answers yes after 50 ms.
+type Answer = "ok" | "none" | "zero" | "error" | "reset" | "denied" | "busy" | "hang" | "missing" | "commit" | "slow" | "near"
 
 // Statements whose answers are `takes` and `renews`, in order (the last
 // one again when they run out), and the list of what was run, each with
@@ -87,7 +89,11 @@ const fake = (takes: ReadonlyArray<Answer>, renews: ReadonlyArray<Answer>) => {
         if (answer === "commit") return yield* Effect.never
         // A take that waits 1.1 s (for a write in flight), then takes.
         if (answer === "slow") yield* Effect.sleep(1_100)
-        return (answer === "ok" || answer === "slow") && owner.length === 36 ? Option.some(4) : Option.none<number>()
+        // A take that answers just before its first deadline (1 s).
+        if (answer === "near") yield* Effect.sleep(990)
+        return (answer === "ok" || answer === "slow" || answer === "near") && owner.length === 36
+          ? Option.some(4)
+          : Option.none<number>()
       }),
     renew: (_owner, epoch) =>
       Effect.gen(function*() {
@@ -95,7 +101,8 @@ const fake = (takes: ReadonlyArray<Answer>, renews: ReadonlyArray<Answer>) => {
         yield* at(`renew ${epoch} ${answer}`)
         if (answer === "hang") return yield* Effect.never.pipe(Effect.onInterrupt(() => at(`renew ${epoch} stopped`)))
         if (answer === "error") return yield* Effect.fail(failure(2013))
-        return answer === "ok"
+        if (answer === "slow") yield* Effect.sleep(50)
+        return answer === "ok" || answer === "slow"
       }),
     release: (owner) => at(owner.length === 36 ? "release" : "release of another owner")
   }
@@ -211,6 +218,19 @@ test("a take whose answer came after its first deadline (it waited 1.1 s, the le
   }))
   expect(got).toBe("held")
   expect(calls).toEqual(["0 take slow", "1100 renew 4 ok", "1600 renew 4 ok", "1700 release"])
+})
+
+test("a take whose answer came just before its first deadline (after 0.99 s, the lease's time 1 s): the first renew, which answers after 50 ms, is waited for `renew`, not the 5 ms left, and its yes keeps the lease", async () => {
+  const { calls, statements } = fake(["near"], ["slow", "ok"])
+  const got = await clocked(Effect.gen(function*() {
+    const fiber = yield* Effect.forkChild(takeLease(statements, { time: 1_000, renew: 500, wait: 100 }))
+    yield* TestClock.adjust(990)
+    const lease = yield* Fiber.join(fiber)
+    yield* TestClock.adjust(610)
+    return yield* lostYet(lease)
+  }))
+  expect(got).toBe("held")
+  expect(calls).toEqual(["0 take near", "995 renew 4 slow", "1545 renew 4 ok", "1600 release"])
 })
 
 test("a renew that fails with the time 1 s, renew 0.5 s, wait 0.5 s: tried again at half of the time left, and the second try keeps the lease", async () => {

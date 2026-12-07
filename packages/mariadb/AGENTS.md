@@ -557,6 +557,21 @@ reads it, and it holds no secret. The form, each field required:
 - `schema`: the schema's name, 1 to 64 letters, digits or `_`.
 - `pool`: the most connections of the store, from 1 to `POOL_MAX` (256).
   The lease has one connection more, on a client of its own.
+  So the user `everchat` needs room on the server (its
+  `MAX_USER_CONNECTIONS`, and the server's `max_user_connections` and
+  `max_connections`) for `pool` + 1 + 2 connections of one process: the
+  store's pool, the lease's connection, and two more. The two more are
+  for the ends of statements: the driver cancels an interrupted
+  statement (`KILL QUERY`) over a one-off connection, such as a renew
+  that blocks at its loss, and `abandon`'s `kill connection <id>`
+  ("The lease") runs on the lease's connection, so it waits until a
+  renew that blocks there is cancelled. With no room, these wait past
+  the host's bound at a signal (`LAST_MAX`, 2 s), and the process ends
+  before them: the statements stay on the server with their locks (the
+  fence's shared lock among them) until the server's
+  `innodb_lock_wait_timeout` ends them. That costs time only: no second
+  writer comes of it, because the next process's take waits for those
+  locks and for the lease's row.
 - `lease`, optional: the lease's times in ms ("The lease"), `time` from
   1,000 to 600,000, `renew` from 100 to 300,000 and at most half of `time`,
   `wait` from 50 to 60,000, each a whole number. With none, `TIMING`: 30 s,
@@ -647,7 +662,8 @@ each rule):
   lock among them; then the release. A statement that waits on the server
   keeps its locks after its process ended, until it gets its lock or the
   server's `innodb_lock_wait_timeout` ends it: `abandon` is what ends it
-  first.
+  first. It needs room for the user's connections ("The config and the
+  credentials", `pool`).
 - **fence**, the first statement of each write's transaction
   (`beforeWrite`, "The store on MariaDB"): `select owner, epoch, until >
   NOW as live from everchat_lease where id = 1 lock in share mode`. Not
