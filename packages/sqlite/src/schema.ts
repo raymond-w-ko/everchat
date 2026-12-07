@@ -23,7 +23,7 @@
 
 // The mark of this schema, the file's `pragma user_version`. A file that
 // Effect's migrator made has none (0).
-export const VERSION = 8
+export const VERSION = 9
 
 export const schema: ReadonlyArray<string> = [
   // Each tenant: its UUIDv4, from outside. The local file has one.
@@ -365,7 +365,11 @@ export const schema: ReadonlyArray<string> = [
        foreign key (chat, call) references everchat_call (chat, n) on delete cascade,
        foreign key (chat, msg) references everchat_msg (chat, i) on delete cascade
      ) strict`,
-  `create index everchat_approval_pending on everchat_approval (chat, status)`,
+  // The index of the approvals by state and age: a read of the rows in a
+  // state (`cutApprovals`), and the expiry's range of the pending rows
+  // made before a cutoff (`expireApprovals`), which seeks by `created`
+  // (mark 9, ec-10.6).
+  `create index everchat_approval_pending on everchat_approval (chat, status, created)`,
   `create trigger everchat_approval_no_move before update of chat, n on everchat_approval
        begin select raise(abort, 'everchat_approval keeps its chat and its n'); end`,
   `create trigger everchat_approval_no_new_call before update of turn, call, fn, input on everchat_approval

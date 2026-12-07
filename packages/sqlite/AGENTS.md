@@ -204,7 +204,11 @@ one event are data (`Change`, `Logged`, `Then`, `NoteWrite`,
   `APPROVALS`, `WAKES`, `CHATS`) names its read and the columns that a
   rule may change; a rule that changes another column is a defect. Only
   the changed columns are written, because SQLite's triggers of a column
-  fire when the column is in the `set` at all.
+  fire when the column is in the `set` at all. A change of many rows of a
+  chat (`transitionAll`: `expireApprovals`, `cutApprovals`) takes the rows
+  that its one select read, reads the clock once after it, and writes the
+  rows with the same changed columns and values in one update by their
+  keys (`where chat = ? and n in (...)`), at most `BATCH` (500) keys each.
 - An error of a step fails the whole member, and the transaction rolls
   back: nothing in the store catches it and goes on. A step's error is the
   `StoreError` of its step's name (`as` in `commit`: `append`,

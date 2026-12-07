@@ -1,7 +1,7 @@
 // The tables
 // ==========
 // The names of the 19 tables of the store on MariaDB, the schema at the
-// mark 8 (docs/schema.html), as one constant list, `TABLES`: in the order
+// mark 9 (docs/schema.html), as one constant list, `TABLES`: in the order
 // of the `create table` statements of SQLite's schema
 // (`@everchat/sqlite/schema`), which is an order in which each table's
 // references are there before it. A schema is made in it, one table's file

@@ -1069,26 +1069,50 @@ test("the limit store: the store's launch, after the open, is a call of its own:
 
 // The one wait of a call that store does not bound: the store has one connection,
 // and a call waits for it while another call of the same process holds
-// it, here a commit held at its insert of a message until the test lets it
-// go. The holder's own time bounds that wait, not the store's timer
-// (database.ts): the call waits for the one connection, not on the file,
-// so the driver's wait on a locked file does not start, and Effect's
-// clock, moved on past store, cuts nothing. The case waits on no real
-// clock.
-test("the limit store: a call waits for the connection while a transaction of the same process holds it, past store, and then runs", async () => {
+// it, here a commit held at its insert of its event, after its message's
+// insert, until the test lets it go. The holder's own time bounds that
+// wait, not the store's timer (database.ts): the call waits for the one
+// connection, not on the file, so the driver's wait on a locked file does
+// not start, and Effect's clock, moved on past store, cuts nothing. The
+// case waits on no real clock.
+//
+// The proof that the second write waits to run, from the database (lead,
+// ec-10.6): the store has one connection, so a statement of the waiting
+// call could run only on it, inside the holder's open transaction. While
+// the holder holds, a read on that connection, inside that transaction
+// (the holder's own fiber, at its hold), sees the holder's uncommitted
+// message and no draft; a read on a third connection sees neither. So the
+// update of the draft has not run: not on the store's connection, where
+// the holder's read would see it, and not committed anywhere. The
+// transformer of the waiting call sees its statement as it is made, before
+// the call takes the connection, so `said` shows only that the call got
+// that far.
+test("the limit store: a call waits for the connection while a transaction of the same process holds it, past store, and then runs; while held, the holder's connection sees its own message and no draft, and a third connection sees neither", async () => {
   const file = newFile()
   const got = await Effect.runPromise(Effect.gen(function*() {
     const store = yield* Store
     const reached = yield* Deferred.make<void>()
+    const probe = yield* Deferred.make<void>()
+    const inside = yield* Deferred.make<ReadonlyArray<unknown>>()
     const release = yield* Deferred.make<void>()
-    const held: Statement.Transformer = (statement) =>
-      statement.compile()[0].startsWith("insert into everchat_msg")
-        ? Effect.as(Effect.andThen(Deferred.succeed(reached, undefined), Deferred.await(release)), statement)
+    // The holder: at its event's insert, it says so, waits for the probe,
+    // reads the chat on its own connection in its own transaction, and
+    // waits for the release.
+    const held: Statement.Transformer = (statement, sql) =>
+      statement.compile()[0].startsWith("insert into everchat_event")
+        ? Effect.gen(function*() {
+          yield* Deferred.succeed(reached, undefined)
+          yield* Deferred.await(probe)
+          const seen = yield* Effect.orDie(sql`select (select count(*) from everchat_msg) as messages, (select draft from everchat_chat) as draft`)
+          yield* Deferred.succeed(inside, seen)
+          yield* Deferred.await(release)
+          return statement
+        })
         : Effect.succeed(statement)
-    const holder = yield* Effect.forkChild(Effect.provideService(store.commit(change({ messages: [{ kind: "user", text: "held" }] })), Statement.CurrentTransformer, held))
+    const holder = yield* Effect.forkChild(
+      Effect.provideService(store.commit(change({ messages: [{ kind: "user", text: "held" }], event: { _tag: "accepted", turn: null } })), Statement.CurrentTransformer, held)
+    )
     yield* Deferred.await(reached)
-    // The waiting call, each of its statements kept as it is made, before
-    // it waits for the connection.
     const said: Array<string> = []
     const heard: Statement.Transformer = (statement) =>
       Effect.sync(() => {
@@ -1104,33 +1128,62 @@ test("the limit store: a call waits for the connection while a transaction of th
     for (let k = 0; k < 20; k++) yield* Effect.yieldNow
     yield* TestClock.adjust(`${10 * LIMIT} millis`)
     for (let k = 0; k < 20; k++) yield* Effect.yieldNow
-    // While the holder holds: the call has started and made its statement
-    // (the transformer sees a statement before the call takes the
-    // connection), has not ended, and has written nothing: the file, read
-    // beside the store, has no draft.
+    yield* Deferred.succeed(probe, undefined)
+    const holders = yield* Deferred.await(inside)
     const whileHeld = {
       said: [...said],
       waiting: write.pollUnsafe() === undefined,
       holding: holder.pollUnsafe() === undefined,
-      draft: rows<{ draft: string | null }>(file, "select draft from everchat_chat")
+      holders,
+      third: rows(file, "select (select count(*) from everchat_msg) as messages, (select draft from everchat_chat) as draft")
     }
     yield* Deferred.succeed(release, undefined)
     yield* Fiber.join(holder)
     yield* Fiber.join(write)
     return { whileHeld, said, draft: (yield* store.chat).draft, count: yield* store.count }
   }).pipe(Effect.provide(TestClock.layer()), Effect.provide(limited(file))))
-  // Held past store: the call started, and still waits, with no error and
-  // nothing written.
+  // Held past store: the call started and still waits, with no error; the
+  // holder's connection sees its own message only, the third neither.
   expect(got.whileHeld).toEqual({
     said: ["update everchat_chat set draft = ?, updated = ? where tenant = ? and id = ?"],
     waiting: true,
     holding: true,
-    draft: [{ draft: null }]
+    holders: [{ messages: 1, draft: null }],
+    third: [{ messages: 0, draft: null }]
   })
   // Let go, the holder commits, and then the call runs, once.
   expect(got.said).toEqual(["update everchat_chat set draft = ?, updated = ? where tenant = ? and id = ?"])
   expect(got.draft).toBe("after the holder")
   expect(got.count).toBe(1)
+})
+
+// The expiry's plan (ec-10.6): the store's own select of the candidates,
+// as it ran, with its values, goes to SQLite's `explain query plan`. Its
+// one step is a search of the index (chat, status, created) by its range:
+// the chat, the status and the time's cutoff, so a fresh approval or one of
+// another state is not visited. With the index of mark 8, (chat, status),
+// the plan is a search by (chat=? AND status=?), and this case fails.
+test("expireApprovals: the select of the candidates searches the index everchat_approval_pending by its range, chat, status and created", async () => {
+  const file = newFile()
+  const ran: Array<{ text: string; params: ReadonlyArray<unknown> }> = []
+  const heard: Statement.Transformer = (statement) =>
+    Effect.sync(() => {
+      const [text, params] = statement.compile()
+      if (text.trimStart().startsWith("select") && text.includes("everchat_approval")) ran.push({ text, params })
+      return statement
+    })
+  await withStore(file, Effect.gen(function*() {
+    const store = yield* Store
+    yield* store.expireApprovals().pipe(Effect.provideService(Statement.CurrentTransformer, heard))
+  }))
+  expect(ran.length).toBe(1)
+  const db = new Sqlite(file, { readonly: true })
+  try {
+    const plan = db.query<{ detail: string }, Array<string | number>>("explain query plan " + ran[0]!.text).all(...(ran[0]!.params as Array<number>))
+    expect(plan.map((step) => step.detail)).toEqual(["SEARCH a USING INDEX everchat_approval_pending (chat=? AND status=? AND created<?)"])
+  } finally {
+    db.close()
+  }
 })
 
 // The dialect and the writes

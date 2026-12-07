@@ -216,7 +216,7 @@ rule and the closed list of the processes that it starts.
 
 ## The schema's files
 
-The schema of the store on MariaDB at the mark 8 (`docs/schema.html`) is a
+The schema of the store on MariaDB at the mark 9 (`docs/schema.html`) is a
 set of files at the root of the repository, not in the package:
 
 - `schema/mariadb/` is `skeema`'s tree, and holds only what `skeema` reads.

@@ -738,24 +738,27 @@ export const storeCases1 = (harness: Harness) => {
     expect(await approvalRow(file, 2)).toEqual({ status: "no", who: "Ada", answer: null, answered: 5000, output: null, ended: null, msg: null, updated: 5000 })
   })
 
-  test("answerApproval: an answer at WAIT exactly is kept, and one 1 ms later gives expired: the row is expired at that time, with no who and no answer", async () => {
+  test("answerApproval: an answer at WAIT (7 days) exactly is kept, and one 1 ms later gives expired: the row is expired at that time, with no who and no answer", async () => {
+    // The cases of the approvals write their times as literals: 1000 + 7
+    // days is 604_801_000.
+    expect(WAIT).toBe(604_800_000)
     const file = h.newFile()
     const got = await withClock(file, Effect.gen(function*() {
       const store = yield* Store
       const ids = yield* functions(store, 2)
       yield* TestClock.setTime(1000)
       for (const id of ids) yield* store.pendCall(id, (n) => `waits ${n}`)
-      yield* TestClock.setTime(1000 + WAIT)
+      yield* TestClock.setTime(604_801_000)
       const kept = yield* store.answerApproval(1, { yes: true, who: "Ada", text: "in time" })
-      yield* TestClock.setTime(1000 + WAIT + 1)
+      yield* TestClock.setTime(604_801_001)
       const late = yield* store.answerApproval(2, { yes: true, who: "Ada", text: "too late" })
       const after = yield* store.answerApproval(2, { yes: true, who: "Ada", text: "again" })
       return { kept, late, after }
     }))
-    expect(got.kept).toMatchObject({ _tag: "answered", approval: { id: 1, status: "yes", who: "Ada", answer: "in time", answered: 1000 + WAIT } })
-    expect(got.late).toEqual({ _tag: "expired", approval: expect.objectContaining({ id: 2, status: "expired", who: null, answer: null, answered: 1000 + WAIT + 1 }) })
+    expect(got.kept).toMatchObject({ _tag: "answered", approval: { id: 1, status: "yes", who: "Ada", answer: "in time", answered: 604_801_000 } })
+    expect(got.late).toEqual({ _tag: "expired", approval: expect.objectContaining({ id: 2, status: "expired", who: null, answer: null, answered: 604_801_001 }) })
     expect(got.after).toEqual({ _tag: "closed", approval: rowOf(got.late)! })
-    expect(await approvalRow(file, 2)).toEqual({ status: "expired", who: null, answer: null, answered: 1000 + WAIT + 1, output: null, ended: null, msg: null, updated: 1000 + WAIT + 1 })
+    expect(await approvalRow(file, 2)).toEqual({ status: "expired", who: null, answer: null, answered: 604_801_001, output: null, ended: null, msg: null, updated: 604_801_001 })
   })
 
   test("answerApproval: the time of an answer is the clock's after the row's read: an answer at WAIT exactly whose read ends 1 ms later expires the row at that time", async () => {
@@ -765,7 +768,7 @@ export const storeCases1 = (harness: Harness) => {
     const late: Statement.Transformer = (statement) => {
       const text = statement.compile()[0]
       return text.trimStart().startsWith("select") && text.includes("everchat_approval")
-        ? Effect.as(TestClock.setTime(1000 + WAIT + 1), statement)
+        ? Effect.as(TestClock.setTime(604_801_001), statement)
         : Effect.succeed(statement)
     }
     const got = await withClock(file, Effect.gen(function*() {
@@ -773,14 +776,14 @@ export const storeCases1 = (harness: Harness) => {
       const ids = yield* functions(store, 1)
       yield* TestClock.setTime(1000)
       yield* store.pendCall(ids[0]!, (n) => `waits ${n}`)
-      yield* TestClock.setTime(1000 + WAIT)
+      yield* TestClock.setTime(604_801_000)
       return yield* store.answerApproval(1, { yes: true, who: "Ada", text: "in time?" }).pipe(Effect.provideService(Statement.CurrentTransformer, late))
     }))
-    expect(got).toEqual({ _tag: "expired", approval: expect.objectContaining({ id: 1, status: "expired", who: null, answer: null, answered: 1000 + WAIT + 1 }) })
-    expect(await approvalRow(file, 1)).toEqual({ status: "expired", who: null, answer: null, answered: 1000 + WAIT + 1, output: null, ended: null, msg: null, updated: 1000 + WAIT + 1 })
+    expect(got).toEqual({ _tag: "expired", approval: expect.objectContaining({ id: 1, status: "expired", who: null, answer: null, answered: 604_801_001 }) })
+    expect(await approvalRow(file, 1)).toEqual({ status: "expired", who: null, answer: null, answered: 604_801_001, output: null, ended: null, msg: null, updated: 604_801_001 })
   })
 
-  test("expireApprovals reads only the pending rows made before WAIT ago: of three pending rows, one old and two fresh, three statements name the table (the candidates' select, the old row's read and its update), and the old one expires", async () => {
+  test("expireApprovals: 600 pending rows past WAIT and 2 fresh ones take three statements on the table, a constant: one select of the candidates by the index's range (the fresh rows are not read) and two updates by their keys, of at most BATCH (500) keys each; the 600 expire, the 2 stay pending", async () => {
     const file = h.newFile()
     const said: Array<string> = []
     const heard: Statement.Transformer = (statement) =>
@@ -789,21 +792,43 @@ export const storeCases1 = (harness: Harness) => {
         if (text.includes("everchat_approval")) said.push(text)
         return statement
       })
+    // Two fresh approvals through the store (calls 2 and 3 of the program
+    // 1), made at 1000 + 7 days.
+    await withClock(file, Effect.gen(function*() {
+      const store = yield* Store
+      const ids = yield* functions(store, 2)
+      yield* TestClock.setTime(604_801_000)
+      for (const id of ids) yield* store.pendCall(id, (n) => `waits ${n}`)
+    }))
+    // 600 old ones, made at 1000, by plain SQL: the calls 4 to 603, pending,
+    // and their approvals 3 to 602.
+    const old = Array.from({ length: 600 }, (_, k) => k)
+    await h.write(
+      file,
+      "insert into everchat_call (chat, n, turn, parent, fn, input, status, launch, created, ended) values " +
+        old.map((k) => `(1, ${4 + k}, 1, 1, 'send', '{}', 'pending', 1, 1000, 1000)`).join(", ")
+    )
+    await h.write(
+      file,
+      "insert into everchat_approval (chat, n, turn, `call`, fn, input, status, created, updated) values " +
+        old.map((k) => `(1, ${3 + k}, 1, ${4 + k}, 'send', '{}', 'pending', 1000, 1000)`).join(", ")
+    )
     const got = await withClock(file, Effect.gen(function*() {
       const store = yield* Store
-      const ids = yield* functions(store, 3)
-      yield* TestClock.setTime(1000)
-      yield* store.pendCall(ids[0]!, (n) => `waits ${n}`)
-      yield* TestClock.setTime(1000 + WAIT)
-      yield* store.pendCall(ids[1]!, (n) => `waits ${n}`)
-      yield* store.pendCall(ids[2]!, (n) => `waits ${n}`)
-      yield* TestClock.setTime(1000 + WAIT + 1)
+      yield* TestClock.setTime(604_801_001)
       const expired = yield* store.expireApprovals().pipe(Effect.provideService(Statement.CurrentTransformer, heard))
-      return { expired: expired.map((one) => [one.id, one.status]), statuses: (yield* store.approvals()).map((one) => one.status) }
+      return { expired: expired.map((one) => one.id), statuses: (yield* store.approvals()).map((one): Array<unknown> => [one.id, one.status, one.answered]) }
     }))
-    expect(got.expired).toEqual([[1, "expired"]])
-    expect(got.statuses).toEqual(["expired", "pending", "pending"])
+    expect(got.expired).toEqual(old.map((k) => 3 + k))
+    const statuses: Array<Array<unknown>> = [[1, "pending", null], [2, "pending", null], ...old.map((k) => [3 + k, "expired", 604_801_001])]
+    expect(got.statuses).toEqual(statuses)
     expect(said.length).toBe(3)
+    // Each update, with its list of keys written short, and its count of
+    // values: the three columns, the chat, and the keys.
+    expect(said.slice(1).map((text) => [text.replace(/in \(\?(?:, \?)*\)$/, "in (...)"), text.split("?").length - 1])).toEqual([
+      ["update everchat_approval set status = ?, answered = ?, updated = ? where chat = ? and n in (...)", 4 + 500],
+      ["update everchat_approval set status = ?, answered = ?, updated = ? where chat = ? and n in (...)", 4 + 100]
+    ])
   })
 
   test("answerApproval: a who of 0 or 257 characters and a text of 4,097 are refused with StoreError and write nothing; a who of 256 and a text of 4,096 are kept", async () => {
@@ -842,20 +867,20 @@ export const storeCases1 = (harness: Harness) => {
       yield* store.pendCall(ids[2]!, (n) => `waits ${n}`)
       yield* store.answerApproval(3, { yes: true, who: "Ada" })
       const id = (rows: ReadonlyArray<{ readonly id: number }>) => rows.map((row) => row.id)
-      yield* TestClock.setTime(1000 + WAIT)
+      yield* TestClock.setTime(604_801_000)
       const atWait = id(yield* store.expireApprovals())
-      yield* TestClock.setTime(1000 + WAIT + 1)
+      yield* TestClock.setTime(604_801_001)
       const first = yield* store.expireApprovals()
       const again = id(yield* store.expireApprovals())
-      yield* TestClock.setTime(2000 + WAIT + 1)
+      yield* TestClock.setTime(604_802_001)
       const second = yield* store.expireApprovals()
       const last = id(yield* store.expireApprovals())
       return { atWait, first, again, second, last, rows: yield* store.approvals() }
     }))
     expect(got.atWait).toEqual([])
-    expect(got.first).toEqual([expect.objectContaining({ id: 1, status: "expired", who: null, answered: 1000 + WAIT + 1, updated: 1000 + WAIT + 1 })])
+    expect(got.first).toEqual([expect.objectContaining({ id: 1, status: "expired", who: null, answered: 604_801_001, updated: 604_801_001 })])
     expect(got.again).toEqual([])
-    expect(got.second).toEqual([expect.objectContaining({ id: 2, status: "expired", who: null, answered: 2000 + WAIT + 1 })])
+    expect(got.second).toEqual([expect.objectContaining({ id: 2, status: "expired", who: null, answered: 604_802_001 })])
     expect(got.last).toEqual([])
     expect(got.rows.map((row) => [row.id, row.status])).toEqual([[1, "expired"], [2, "expired"], [3, "yes"]])
     expect(got.rows.slice(0, 2)).toEqual([...got.first, ...got.second])
@@ -868,18 +893,18 @@ export const storeCases1 = (harness: Harness) => {
       const ids = yield* functions(store, 7)
       yield* TestClock.setTime(1000)
       yield* store.pendCall(ids[0]!, (n) => `waits ${n}`)
-      yield* TestClock.setTime(1000 + WAIT)
+      yield* TestClock.setTime(604_801_000)
       for (const id of ids.slice(1)) yield* store.pendCall(id, (n) => `waits ${n}`)
-      yield* TestClock.setTime(1000 + WAIT + 1)
+      yield* TestClock.setTime(604_801_001)
       // 1 expired, 2 no, 3 to 7 yes; 8 is no approval.
       yield* store.answerApproval(1, { yes: true, who: "Ada" })
       yield* store.answerApproval(2, { yes: false, who: "Ada" })
       for (const n of [3, 4, 5, 6, 7]) yield* store.answerApproval(n, { yes: true, who: "Ada" })
       const status = (row: Option.Option<{ readonly id: number; readonly status: string }>) => Option.getOrNull(Option.map(row, (row) => [row.id, row.status]))
-      yield* TestClock.setTime(1000 + WAIT + 2)
+      yield* TestClock.setTime(604_801_002)
       const started = yield* Effect.forEach([3, 3, 4, 5, 6], (n) => Effect.map(store.startApproval(n), status))
       const others = yield* Effect.forEach([1, 2, 8], (n) => Effect.map(store.startApproval(n), status))
-      yield* TestClock.setTime(1000 + WAIT + 3)
+      yield* TestClock.setTime(604_801_003)
       // 7 is yes and not running.
       const notRunning = yield* Effect.forEach([1, 2, 7, 8], (n) => Effect.map(store.endApproval(n, { status: "done", output: "no" }), status))
       const ended = [
@@ -888,7 +913,7 @@ export const storeCases1 = (harness: Harness) => {
       ]
       const twice = yield* Effect.map(store.endApproval(3, { status: "failed", output: "again" }), status)
       const ranAgain = yield* Effect.map(store.startApproval(3), status)
-      yield* TestClock.setTime(1000 + WAIT + 4)
+      yield* TestClock.setTime(604_801_004)
       const cut = yield* store.cutApprovals("an earlier launch left the run")
       const cutAgain = yield* store.cutApprovals("again")
       return { started, others, notRunning, ended, twice, ranAgain, cut, cutAgain, rows: yield* store.approvals() }
@@ -897,22 +922,22 @@ export const storeCases1 = (harness: Harness) => {
     expect(got.others).toEqual([null, null, null])
     expect(got.notRunning).toEqual([null, null, null, null])
     expect(got.ended.map((row) => Option.getOrThrow(row))).toEqual([
-      expect.objectContaining({ id: 3, status: "done", output: "sent ✓", ended: 1000 + WAIT + 3, updated: 1000 + WAIT + 3, who: "Ada" }),
-      expect.objectContaining({ id: 4, status: "failed", output: "the server said no", ended: 1000 + WAIT + 3 })
+      expect.objectContaining({ id: 3, status: "done", output: "sent ✓", ended: 604_801_003, updated: 604_801_003, who: "Ada" }),
+      expect.objectContaining({ id: 4, status: "failed", output: "the server said no", ended: 604_801_003 })
     ])
     expect([got.twice, got.ranAgain]).toEqual([null, null])
     expect(got.cut.map((row) => [row.id, row.status, row.output, row.ended])).toEqual([
-      [5, "cut", "an earlier launch left the run", 1000 + WAIT + 4],
-      [6, "cut", "an earlier launch left the run", 1000 + WAIT + 4]
+      [5, "cut", "an earlier launch left the run", 604_801_004],
+      [6, "cut", "an earlier launch left the run", 604_801_004]
     ])
     expect(got.cutAgain).toEqual([])
     expect(got.rows.map((row) => [row.id, row.status, row.output, row.ended])).toEqual([
       [1, "expired", null, null],
       [2, "no", null, null],
-      [3, "done", "sent ✓", 1000 + WAIT + 3],
-      [4, "failed", "the server said no", 1000 + WAIT + 3],
-      [5, "cut", "an earlier launch left the run", 1000 + WAIT + 4],
-      [6, "cut", "an earlier launch left the run", 1000 + WAIT + 4],
+      [3, "done", "sent ✓", 604_801_003],
+      [4, "failed", "the server said no", 604_801_003],
+      [5, "cut", "an earlier launch left the run", 604_801_004],
+      [6, "cut", "an earlier launch left the run", 604_801_004],
       [7, "yes", null, null]
     ])
   })
@@ -924,9 +949,9 @@ export const storeCases1 = (harness: Harness) => {
       const ids = yield* functions(store, 6)
       yield* TestClock.setTime(1000)
       yield* store.pendCall(ids[0]!, (n) => `waits ${n}`)
-      yield* TestClock.setTime(1000 + WAIT)
+      yield* TestClock.setTime(604_801_000)
       for (const id of ids.slice(1)) yield* store.pendCall(id, (n) => `waits ${n}`)
-      yield* TestClock.setTime(1000 + WAIT + 1)
+      yield* TestClock.setTime(604_801_001)
       // 1 pending past WAIT, 2 to 4 yes, 5 no, 6 pending.
       for (const n of [2, 3, 4]) yield* store.answerApproval(n, { yes: true, who: "Ada" })
       yield* store.answerApproval(5, { yes: false, who: "Ada" })
@@ -966,9 +991,9 @@ export const storeCases1 = (harness: Harness) => {
       const ids = yield* functions(store, 8)
       yield* TestClock.setTime(1000)
       yield* store.pendCall(ids[4]!, (n) => `waits ${n}`) // 1: expired
-      yield* TestClock.setTime(1000 + WAIT)
+      yield* TestClock.setTime(604_801_000)
       for (const id of [...ids.slice(0, 4), ...ids.slice(5)]) yield* store.pendCall(id, (n) => `waits ${n}`)
-      yield* TestClock.setTime(1000 + WAIT + 1)
+      yield* TestClock.setTime(604_801_001)
       // 1 expired, 2 pending, 3 yes, 4 running, 5 no, 6 done, 7 failed, 8 cut.
       yield* store.answerApproval(1, { yes: true, who: "Ada" })
       for (const n of [3, 4, 6, 7, 8]) yield* store.answerApproval(n, { yes: true, who: "Ada" })
@@ -982,7 +1007,7 @@ export const storeCases1 = (harness: Harness) => {
       const first = id(yield* store.untoldApprovals())
       const refused = yield* Effect.forEach([2, 3, 4, 9], (n) => Effect.flip(tellApproval(store, n)))
       const afterRefused = yield* store.count
-      yield* TestClock.setTime(1000 + WAIT + 2)
+      yield* TestClock.setTime(604_801_002)
       // The chat's message 0.
       const told = yield* tellApproval(store, 6)
       const afterOne = id(yield* store.untoldApprovals())
@@ -1017,7 +1042,7 @@ export const storeCases1 = (harness: Harness) => {
       [7, "failed", 3],
       [8, "cut", 4]
     ])
-    expect(await approvalRow(file, 6)).toMatchObject({ msg: 0, updated: 1000 + WAIT + 2 })
+    expect(await approvalRow(file, 6)).toMatchObject({ msg: 0, updated: 604_801_002 })
   })
 
   // Wake-ups

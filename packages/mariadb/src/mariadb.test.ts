@@ -607,6 +607,55 @@ for (const server of PATHS) {
       }
     }, SLOW)
 
+    // The expiry's plan (ec-10.6): the store's own select of the
+    // candidates, as it ran, with its values, goes to the server's
+    // `explain`, on a chat with 200 approvals: 100 closed (`done`) and 100
+    // fresh `pending` ones. The server reads the index (chat, status,
+    // created) by a range of all three: the type `range`, and the key's
+    // length 82 (8 for the chat, 66 for the status, 4 × 16 bytes of
+    // utf8mb4 and 2 of length, 8 for the time). With the index of mark 8,
+    // (chat, status), it is 74, and this case fails.
+    test("expireApprovals: the select of the candidates reads the index everchat_approval_pending by a range of chat, status and created (type range, key length 82)", async () => {
+      const name = await schema()
+      const tenant = crypto.randomUUID()
+      const ran: Array<{ text: string; params: ReadonlyArray<unknown> }> = []
+      const heard: Statement.Transformer = (statement) =>
+        Effect.sync(() => {
+          const [text, params] = statement.compile()
+          if (text.trimStart().startsWith("select") && text.includes("everchat_approval")) ran.push({ text, params })
+          return statement
+        })
+      const got = await run(name, Effect.gen(function*() {
+        const chats = yield* Chats
+        const sql = yield* SqlClient.SqlClient
+        const chat = yield* chats.make(tenant, PICK)
+        const store = yield* chats.store(tenant, chat, LAUNCH)
+        const { turn } = yield* store.beginTurn({ head: "{}" }, 0)
+        const program = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "return 1" })
+        const id = yield* idOf(sql, chat)
+        const rows = Array.from({ length: 200 }, (_, k) => k)
+        yield* sql.unsafe(
+          "insert into everchat_call (chat, n, turn, parent, fn, input, status, launch, created, ended) values " +
+            rows.map((k) => `(${id}, ${program + 1 + k}, ${turn.id}, ${program}, 'send', '{}', '${k < 100 ? "done" : "pending"}', ${store.launch.id}, 1000, 1000)`).join(", ")
+        )
+        const now = Date.now()
+        yield* sql.unsafe(
+          "insert into everchat_approval (chat, n, turn, `call`, fn, input, status, answered, ended, created, updated) values " +
+            rows.map((k) => k < 100
+              ? `(${id}, ${1 + k}, ${turn.id}, ${program + 1 + k}, 'send', '{}', 'done', 1000, 1000, 1000, 1000)`
+              : `(${id}, ${1 + k}, ${turn.id}, ${program + 1 + k}, 'send', '{}', 'pending', null, null, ${now}, ${now})`).join(", ")
+        )
+        yield* sql.unsafe("analyze table everchat_approval")
+        const expired = yield* store.expireApprovals().pipe(Effect.provideService(Statement.CurrentTransformer, heard))
+        const plan = yield* sql.unsafe<Record<string, unknown>>("explain " + ran[0]!.text, [...ran[0]!.params] as Array<string | number>)
+        return { expired: expired.length, plan: plan.map((step) => ({ table: step["table"], type: step["type"], key: step["key"], key_len: step["key_len"] })) }
+      }))
+      expect(ended(got).slice(0, 2)).toBe("ok")
+      if (!Exit.isSuccess(got)) return
+      expect(ran.length).toBe(1)
+      expect(got.value).toEqual({ expired: 0, plan: [{ table: "a", type: "range", key: "everchat_approval_pending", key_len: "82" }] })
+    }, SLOW)
+
     test("pendCall, a commit that tells an approval and a commit that fires a wake-up: 20 calls of each at once on one chat give the answers of the same calls one after the other, with no SqlError", async () => {
       const name = await schema()
       const tenant = crypto.randomUUID()

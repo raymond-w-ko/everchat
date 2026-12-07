@@ -1131,12 +1131,8 @@ export const transition = <Row extends object>(
     const ruled = rule(row, at)
     if (ruled._tag === "refused") return { _tag: "refused", row, why: ruled.why } as Moved<Row>
     const next = ruled.row
-    const fields = new Set<string>(table.columns.map(([field]) => field))
-    const before = row as Record<string, unknown>
     const after = next as Record<string, unknown>
-    const kept = Object.keys(after).find((field) => !fields.has(field) && !Object.is(after[field], before[field]))
-    if (kept !== undefined) return yield* Effect.die(new Error(`a rule changed ${kept} of ${table.table}, which is written once`))
-    const set = table.columns.filter(([field]) => !Object.is(after[field], before[field]))
+    const set = yield* changedColumns(table, row, next)
     if (set.length > 0) {
       const key = table.key === "tenant" ? "tenant = ? and id = ?" : "chat = ? and n = ?"
       yield* sql.unsafe(`update ${table.table} set ${set.map(([, name]) => `${name} = ?`).join(", ")} where ${key}`, [
@@ -1146,6 +1142,69 @@ export const transition = <Row extends object>(
       ])
     }
     return { _tag: "changed", before: row, row: next } as Moved<Row>
+  })
+
+// The columns of `table` that a rule changed from `before` to `after`;
+// a rule that changed a field that no column of `columns` names (one that
+// is written once) is a defect.
+const changedColumns = <Row extends object>(table: Changing<Row>, before: Row, after: Row) => {
+  const was = before as Record<string, unknown>
+  const now = after as Record<string, unknown>
+  const fields = new Set<string>(table.columns.map(([field]) => field))
+  const kept = Object.keys(now).find((field) => !fields.has(field) && !Object.is(now[field], was[field]))
+  return kept !== undefined
+    ? Effect.die(new Error(`a rule changed ${kept} of ${table.table}, which is written once`))
+    : Effect.succeed(table.columns.filter(([field]) => !Object.is(now[field], was[field])))
+}
+
+// The most keys of one update of many rows (`transitionAll`): a bound on
+// the statement's values, far under each database's own.
+export const BATCH = 500
+
+// The one write of many rows of a chat that change by one rule (ec-10.6):
+// as `transition`, but over `rows`, which the caller read in the write's
+// transaction with one select of its candidates. The clock is read once,
+// after that read; the rule judges each row in memory; the rows whose
+// changed columns and values are the same go in one update by their keys
+// (`where chat = ? and n in (...)`, bound values), at most BATCH keys each.
+// So a change of many rows is one select and a few updates, whatever its
+// count. It gives the rows that changed, as written, in the order of
+// `rows`; a refused row is left as it is.
+export const transitionAll = <Row extends { readonly id: number }>(
+  sql: SqlClient.SqlClient,
+  bound: Bound,
+  table: Changing<Row>,
+  rows: ReadonlyArray<Row>,
+  rule: (row: Row, at: number) => Ruled<Row>
+) =>
+  Effect.gen(function*() {
+    if (table.key !== "chat") return yield* Effect.die(new Error(`${table.table} changes one row at a time`))
+    const at = yield* Clock.currentTimeMillis
+    const moved: Array<Row> = []
+    const groups = new Map<string, { readonly set: ReadonlyArray<readonly [string, string]>; readonly values: ReadonlyArray<unknown>; readonly keys: Array<number> }>()
+    for (const row of rows) {
+      const ruled = rule(row, at)
+      if (ruled._tag === "refused") continue
+      const set = yield* changedColumns(table, row, ruled.row)
+      moved.push(ruled.row)
+      if (set.length === 0) continue
+      const after = ruled.row as Record<string, unknown>
+      const values = set.map(([field]) => column(after[field]))
+      const key = JSON.stringify([set.map(([, name]) => name), values])
+      const group = groups.get(key) ?? { set, values, keys: [] }
+      group.keys.push(row.id)
+      groups.set(key, group)
+    }
+    for (const { keys, set, values } of groups.values()) {
+      for (let from = 0; from < keys.length; from += BATCH) {
+        const batch = keys.slice(from, from + BATCH)
+        yield* sql.unsafe(
+          `update ${table.table} set ${set.map(([, name]) => `${name} = ?`).join(", ")} where chat = ? and n in (${batch.map(() => "?").join(", ")})`,
+          [...values, bound.chat, ...batch]
+        )
+      }
+    }
+    return moved
   })
 
 // The store
@@ -1538,17 +1597,18 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
 
   // The approvals' changes (the rules of `@everchat/core/rules`), each a
   // transition of the row by its key. A change of many rows
-  // (`expireApprovals`, `cutApprovals`) reads the numbers of its candidates
-  // (`candidates`, one select by the index (chat, status)), then moves
-  // each; the rule is the final check of each row.
-  const moveAll = (candidates: Effect.Effect<ReadonlyArray<{ n: number }>, SqlError.SqlError>, rule: (row: Approval, at: number) => Ruled<Approval>) =>
+  // (`expireApprovals`, `cutApprovals`) reads its candidates whole with one
+  // select by the index (chat, status, created) (`where`, after the chat),
+  // then changes them with `transitionAll`; the rule is the final check of
+  // each row. The rows are read whole, not only the rule's columns: each
+  // candidate is a row that changes, and the caller gets it whole (the
+  // notes of `approval.ts`), so a narrower select would read the same rows
+  // again. The order of their ids is made in memory, so that the plan
+  // stays the index's range.
+  const moveAll = (where: string, params: ReadonlyArray<number>, rule: (row: Approval, at: number) => Ruled<Approval>) =>
     Effect.gen(function*() {
-      const moved: Array<Approval> = []
-      for (const { n } of yield* candidates) {
-        const one = yield* move(APPROVALS, n, rule)
-        if (one._tag === "changed") moved.push(one.row)
-      }
-      return moved
+      const rows = (yield* approvalRows(sql, chat, where, params)).sort((a, b) => a.id - b.id)
+      return yield* transitionAll(sql, { tenant, chat }, APPROVALS, rows, rule)
     })
 
   // The bounds are checked before the transaction: a value out of them
@@ -1572,15 +1632,12 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
   }, failed("answerApproval"))
 
   // Only the pending rows made before the cutoff (`WAIT` before now, a
-  // bound value) are read (ec-10.4): a fresh approval costs the expiry no
-  // statement, under the chat's lock. The rule `expire` judges each at the
-  // clock's time after its read.
+  // bound value) are read, by the index's range (ec-10.4, ec-10.6): a
+  // fresh approval costs the expiry nothing, under the chat's lock. The
+  // rule `expire` judges each at the clock's time after the read; all of
+  // them go in one update (`transitionAll`).
   const expireApprovals = Effect.fn("Store.expireApprovals")(function*() {
-    return yield* write("transaction", Effect.flatMap(now, (at) =>
-      moveAll(
-        sql<{ n: number }>`select n from everchat_approval where chat = ${chat} and status = 'pending' and created < ${at - WAIT} order by n`,
-        Rules.expire
-      )))
+    return yield* write("transaction", Effect.flatMap(now, (at) => moveAll(" and a.status = 'pending' and a.created < ?", [at - WAIT], Rules.expire)))
   }, failed("expireApprovals"))
 
   const startApproval = Effect.fn("Store.startApproval")(function*(n: number) {
@@ -1600,10 +1657,7 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
     const text = output.toWellFormed()
     return yield* write(
       "transaction",
-      moveAll(
-        sql<{ n: number }>`select n from everchat_approval where chat = ${chat} and status = 'running' order by n`,
-        (row, at) => Rules.endApproval(row, { status: "cut", output: text }, at)
-      )
+      moveAll(" and a.status = 'running'", [], (row, at) => Rules.endApproval(row, { status: "cut", output: text }, at))
     )
   }, failed("cutApprovals"))
 
@@ -1678,7 +1732,7 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
 
   // The firer's count of a wake turn's end (`settle` of the core): a
   // transaction of its own, or a step of a note's. A late or a second settle
-  // changes nothing; the answer tells whether this call stopped the row.
+  // changes nothing; the answer tells whether it counted the end.
   const settleStep = (n: number, turn: number, end: WakeEnd) =>
     Effect.map(move(WAKES, n, (row, at) => Wakes.settle(row, turn, end, at)), (moved) => moved._tag === "changed")
 

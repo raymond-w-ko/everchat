@@ -142,9 +142,12 @@ wake-ups) changes by a rule of the core, never by SQL:
   when its row was known: an answer at `WAIT` whose read ends past it
   expires), calls the rule, and writes only the columns that changed, as
   bound values, in the member's one transaction (the shared store's
-  `transition`, `@everchat/sqlite/sql`). A change of many rows reads only
-  its candidates first (`expireApprovals`: the pending rows made before
-  `WAIT` ago, by a bound cutoff), and the rule is the final check of each. How a write reads a refusal is the write's: a
+  `transition`, `@everchat/sqlite/sql`). A change of many rows
+  (`expireApprovals`, `cutApprovals`) is one select of its candidates (the
+  expiry's: the pending rows made before `WAIT` ago, by the range of the
+  index (chat, status, created)), the rule over them in memory as the
+  final check of each, and one update by their keys for each set of equal
+  changes, at most 500 keys each (`transitionAll`). How a write reads a refusal is the write's: a
   failure (`pendCall`, and the steps `tellApproval` and `fireWake` of a
   commit, and `resumeTurn` by `resumeFault`), or "nothing changed" (the
   step `endTurn`, `endCall`, `setCallPgid`, `pendWake`, `settleWake`,
