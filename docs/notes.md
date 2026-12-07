@@ -58,3 +58,18 @@ gives the fact, what to do, and the file or command that shows it.
    (mysql2's error with `fatal`). The store's client then answers no to
    `isTransaction`, so no `ROLLBACK` is sent. To see it:
    `packages/mariadb/src/session.test.ts`, the case of a killed connection.
+9. Under READ COMMITTED, an InnoDB update skips a row that another
+   transaction holds with a lock when the row's last committed version
+   does not match the update's `where` (a semi-consistent read): it does
+   not wait. So the lease's take (`... where until <= NOW or owner = ?`)
+   does not wait for the writes in flight while the lease is live by its
+   committed `until`; it waits for them once the lease has ended. A test
+   that wants a take to wait must end the lease first (its time, or
+   `until = 0` by root). The tests see a statement that waits in
+   `information_schema.processlist`, by its user and its text (`info`),
+   with `command` `Query` or `Execute`: in the first runs, a look in
+   `information_schema.innodb_trx` found no take that waited (the cause
+   was the semi-consistent read above, or the table itself; it was not
+   settled), and the processlist was then kept.
+   To see it: `packages/mariadb/src/lease.test.ts`, the case "the takeover
+   waits", and `packages/host/tests/hosted.test.ts`, `running`.

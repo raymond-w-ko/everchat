@@ -7,7 +7,7 @@
     "./check": "./src/check.ts",
     "./client": "./src/client.ts",
     "./config": "./src/config.ts",
-    "./guard": "./src/guard.ts",
+    "./lease": "./src/lease.ts",
     "./session": "./src/session.ts",
     "./store": "./src/mariadb.ts",
     "./tables": "./src/tables.ts",

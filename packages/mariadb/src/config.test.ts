@@ -1,7 +1,7 @@
 // Tests of the config of the store on MariaDB (config.ts), with no server:
 // the two forms of a server, the TLS settings and their refusals (no TLS
 // over TCP, TLS turned off or not verified, by any field), the schema's
-// name and the pool's size, the faults' texts (a path and what is wrong,
+// name, the pool's size and the lease's times, the faults' texts (a path and what is wrong,
 // never a value; a name that is not plain quoted, escaped and cut), and the
 // fixed credentials.
 
@@ -109,4 +109,18 @@ test("the fixed credentials give the user and the password that they were made w
     return yield* (yield* Credentials).get
   }).pipe(Effect.provide(Credentials.fixed({ user: "everchat", password: Redacted.make("pw") }))))
   expect({ user: login.user, password: Redacted.value(login.password) }).toEqual({ user: "everchat", password: "pw" })
+})
+
+test("the lease's times: none by default; given, each a whole number in its range, renew at most half of time; each fault names its path", () => {
+  expect(decoded(SOCKET)).toEqual(SOCKET)
+  const lease = { time: 3_000, renew: 500, wait: 100 }
+  expect(decoded({ ...SOCKET, lease })).toEqual({ ...SOCKET, lease })
+  expect(decoded({ ...SOCKET, lease: { time: 999, renew: 99, wait: 60_001 } })).toEqual([
+    "lease.time: Expected a whole number from 1000 to 600000",
+    "lease.renew: Expected a whole number from 100 to 300000",
+    "lease.wait: Expected a whole number from 50 to 60000"
+  ])
+  expect(decoded({ ...SOCKET, lease: { time: 3_000, renew: 1_501, wait: 100 } })).toEqual(["lease.renew: Expected at most half of time"])
+  expect(decoded({ ...SOCKET, lease: { time: 3_000, renew: 500 } })).toEqual(["lease.wait: Missing key"])
+  expect(decoded({ ...SOCKET, lease: { ...lease, every: 1 } })).toEqual(["lease.every: Unknown field"])
 })

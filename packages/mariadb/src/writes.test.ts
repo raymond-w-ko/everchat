@@ -11,7 +11,7 @@
 // a change that is reviewed as code is.
 //
 // The sources: the shared store (`@everchat/sqlite/sql`), SQLite's dialect
-// (`@everchat/sqlite/bun`) and MariaDB's (`./mariadb.ts`). A unit of a
+// (`@everchat/sqlite/bun`), MariaDB's (`./mariadb.ts`) and the lease's (`./lease.ts`). A unit of a
 // source is a line that is not a comment of JavaScript (`//` first), with
 // the lines that follow it while a template literal that it opens is open
 // (its backticks are odd). The finder removes the comments of SQL from a
@@ -49,11 +49,12 @@ import * as path from "node:path"
 import { changing, NAMES, table, type TableName } from "@everchat/core/tables"
 import { grants } from "../tests/schema.ts"
 
-// The three sources, by the names that the pins give them.
+// The four sources, by the names that the pins give them.
 const SOURCES: Readonly<Record<string, string>> = {
   "sql.ts": Bun.resolveSync("@everchat/sqlite/sql", import.meta.dir),
   "sqlite.ts": Bun.resolveSync("@everchat/sqlite/bun", import.meta.dir),
-  "mariadb.ts": path.join(import.meta.dir, "mariadb.ts")
+  "mariadb.ts": path.join(import.meta.dir, "mariadb.ts"),
+  "lease.ts": path.join(import.meta.dir, "lease.ts")
 }
 
 const VERB = /\b(insert|update|delete|replace|truncate|merge|upsert)(?!\w)/i
@@ -516,16 +517,6 @@ const PINNED: ReadonlyArray<Pin> = [
   {
     file: "mariadb.ts",
     text: [
-      "return typeof count === \"number\" ? Effect.succeed(count) : Effect.die(new Error(\"the driver gave no count of an update's rows\"))"
-    ],
-    write: "none",
-    table: "none",
-    columns: [],
-    why: "a text of an error"
-  },
-  {
-    file: "mariadb.ts",
-    text: [
       "yield* inserted(sql`insert into everchat_pick ${sql.insert({ vendor, model, effort, speed, created })}`)"
     ],
     write: "insert",
@@ -571,13 +562,46 @@ const PINNED: ReadonlyArray<Pin> = [
     table: "everchat_view",
     columns: [],
     name: "update"
+  },
+  {
+    file: "lease.ts",
+    text: [
+      "const header = yield* sql`",
+      "update everchat_lease set owner = ${owner}, epoch = epoch + 1, until = ${sql.literal(NOW)} + ${time}",
+      "where id = ${ROW} and (until <= ${sql.literal(NOW)} or owner = ${owner})`.raw"
+    ],
+    write: "update",
+    table: "everchat_lease",
+    columns: ["owner", "epoch", "until"]
+  },
+  {
+    file: "lease.ts",
+    text: [
+      "const header = yield* sql`",
+      "update everchat_lease set until = ${sql.literal(NOW)} + ${time}",
+      "where id = ${ROW} and owner = ${owner} and epoch = ${epoch} and until > ${sql.literal(NOW)}`.raw"
+    ],
+    write: "update",
+    table: "everchat_lease",
+    columns: ["until"]
+  },
+  {
+    file: "lease.ts",
+    text: [
+      "Effect.asVoid(sql`",
+      "update everchat_lease set until = ${sql.literal(NOW)}",
+      "where id = ${ROW} and owner = ${owner} and epoch = ${epoch}`)"
+    ],
+    write: "update",
+    table: "everchat_lease",
+    columns: ["until"]
   }
 ]
 
 test(`the store's writes are the ${PINNED.length} pinned ones, in their order: their text, each in its source`, () => {
   const found = Object.entries(SOURCES).flatMap(([name, file]) => writesIn(fs.readFileSync(file, "utf8")).map((text) => ({ file: name, text })))
   expect(found).toEqual(PINNED.map((pin) => ({ file: pin.file, text: [...pin.text] })))
-  expect(PINNED.length).toBe(34)
+  expect(PINNED.length).toBe(36)
 })
 
 // Each table's rights in the grants' file: its words, and its update's

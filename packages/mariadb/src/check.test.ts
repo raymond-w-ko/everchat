@@ -55,8 +55,8 @@ const lineOf = (table: Table, part: string) => {
   return { at: at[0]!, text: text.endsWith(",") ? text.slice(0, -1) : text }
 }
 
-test("each file compared with the server's text of it (the file less ; and the newline) has no difference, for each of the 19 tables", () => {
-  expect(TABLES.length).toBe(19)
+test("each file compared with the server's text of it (the file less ; and the newline) has no difference, for each of the 20 tables", () => {
+  expect(TABLES.length).toBe(20)
   for (const table of TABLES) expect([table, compare(table, FILES[table], shown(table))]).toEqual([table, []])
 })
 

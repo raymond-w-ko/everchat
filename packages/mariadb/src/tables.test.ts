@@ -6,7 +6,7 @@
 // differ); the map of the description's types to each engine's; the
 // seed's rows and the helper's text (`../tests/schema.ts`). On each server
 // that `EVERCHAT_MARIADB` names (`just test-mariadb`), the proof of the
-// form: the schema made from the files has exactly the 19 tables, and the
+// form: the schema made from the files has exactly the 20 tables, and the
 // server's `show create table` of each is its file, byte for byte; the
 // seed gives `KINDS` and can run again; the references cascade; an id of
 // another length than 16 bytes is refused.
@@ -22,7 +22,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { KINDS } from "@everchat/core/store"
-import { TABLES as DESCRIPTION, type Type } from "@everchat/core/tables"
+import { type Table as Described, TABLES as DESCRIPTION, type Type } from "@everchat/core/tables"
 import { schema, TYPES as SQLITE_TYPES } from "@everchat/sqlite/schema"
 import { grants, make, SCHEMA_DIR, seed, texts } from "../tests/schema.ts"
 import { type Server, serverPaths, start, VARIABLE, WAIT_MAX } from "../tests/server.ts"
@@ -45,15 +45,18 @@ const madeTables = (): Array<string> => {
   }
 }
 
-test("the directory holds .skeema and one file <name>.sql for each name of TABLES, and nothing else; skeema's tree holds only it and its .skeema; TABLES is the description's, and the tables of SQLite's schema made in memory, in their order", () => {
+test("the directory holds .skeema and one file <name>.sql for each name of TABLES, and nothing else; skeema's tree holds only it and its .skeema; TABLES is the description's, and the tables of SQLite's schema made in memory are its tables but the lease, in their order", () => {
   expect(fs.readdirSync(SCHEMA_DIR).sort()).toEqual([".skeema", ...TABLES.map((table) => table + ".sql")].sort())
   // `schema/mariadb/` is skeema's tree: the server's `.skeema` and the
   // schema's directory. The seed and the grants are beside it
   // (`schema/mariadb-admin/`).
   expect(fs.readdirSync(path.dirname(SCHEMA_DIR)).sort()).toEqual([".skeema", "everchat"])
   expect<ReadonlyArray<string>>(TABLES).toEqual(DESCRIPTION.map((table) => table.name))
-  expect<ReadonlyArray<string>>(TABLES).toEqual(madeTables())
-  expect(TABLES.length).toBe(19)
+  // SQLite's schema has each table but the hosted schema's own (the lease).
+  const all: ReadonlyArray<Described> = DESCRIPTION
+  expect(all.filter((table) => table.hosted !== true).map((table) => table.name)).toEqual(madeTables())
+  expect(all.filter((table) => table.hosted === true).map((table) => table.name)).toEqual(["everchat_lease"])
+  expect(TABLES.length).toBe(20)
 })
 
 test("each file is what the description makes of its table, byte for byte: one CREATE TABLE of its name, the options, ; and one newline (just schema writes them)", () => {
@@ -224,7 +227,7 @@ if (GIVEN === undefined) {
 
 for (const server of PATHS) {
   describe(`the schema's files on MariaDB ${versionOf(server)} (${server})`, () => {
-    test("make gives a schema of exactly the 19 tables and no view, and show create table of each is its file less ; and the newline", async () => {
+    test("make gives a schema of exactly the 20 tables and no view, and show create table of each is its file less ; and the newline", async () => {
       await onServer(server, async (one) => {
         await make(one, "acme_dev")
         expect(await rows(one, "acme_dev", "select table_name, table_type from information_schema.tables where table_schema = 'acme_dev' order by table_name")).toEqual(

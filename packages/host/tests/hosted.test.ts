@@ -13,39 +13,74 @@
 //   message (the fake vendor answers each message by its text: a reply
 //   sent to the other tenant's chat fails the case); a token of one tenant reads no chat of the other, also when it
 //   names that chat; each launch ended.
-// - Two processes on one schema: the second refuses to start (the guard,
-//   `GuardTaken`, exit code 1) while the first serves; after the first is
-//   killed (SIGKILL: its launch stays open, its lock goes with its
-//   connection), a new one starts, and a message to the chat closes the
-//   dead launch as a crash; the new turn's own end is awaited, by its
-//   number, and the chat's events are 1 to 8 with two `accepted`.
-// - The guard lost: root kills the first host's guard connection; the
-//   first host prints that the lock is lost and exits with code 1; a send
-//   after that line is refused (`503`, or no connection) and writes
-//   nothing; then a second host starts and serves the chat.
-// - The guard lost in the bind: the entry with its bind held
-//   (`tests/held.ts`); root kills the guard's connection while it is held;
-//   the loss line and the start of the bound on the end come before the
-//   bind is let go, and then the host exits with code 1 and prints no
+//   The lease is then at epoch 2: the second took it after the first
+//   released it.
+// - Two processes on one schema: the second waits for the lease (its line
+//   on the standard error) and serves nothing while the first serves;
+//   after the first is killed (SIGKILL: its launch stays open, and its
+//   lease runs until its `until`), the second takes it (epoch 2), serves,
+//   and a message to the chat closes the dead launch as a crash; the new
+//   turn's own end is awaited, by its number, and the chat's events are 1
+//   to 8 with two `accepted`.
+// - A paused past its lease, with a turn in flight (the fake vendor holds
+//   its reply): A is stopped (SIGSTOP); B takes the lease (epoch 2) once
+//   A's `until` has passed, and writes (a message into another chat); the
+//   held reply is let go and A resumes (SIGCONT): A says that the lease is
+//   lost and exits with code 1, and A writes nothing after B's take: no
+//   reply of its turn, no end of its turn, no end of its launch (the
+//   unload's write is refused too), no diagnostic; the chat's rows are
+//   those of before the pause. Then B loads that chat, and closes A's
+//   launch as a crash.
+// - A takeover waits for a write in flight: root holds a chat's row; A's
+//   write of a message passes the fence and waits for the row; root's end
+//   of A's lease (an update of the lease's row) waits behind A's write
+//   (the server's list of its threads says so), and B, which waits for the
+//   lease, does not take it; root lets the row go: A's message commits
+//   (its answer `200`, with its turn's start, in one commit), then the
+//   lease ends, then B takes it (epoch 2); A writes nothing more (no
+//   reply, no end of its turn or of its launch), says that the lease is
+//   lost, and exits with code 1.
+// - Different chats at the same time under one lease: root holds the row
+//   of one chat; A's message into it waits, while A's message into another
+//   chat commits (`200`); root lets the row go, and the first commits.
+// - The hand-over at SIGTERM: B waits for the lease; A is stopped by
+//   SIGTERM (code 130): its chats unloaded, its launch ended (`exit`), and
+//   the lease released; B takes it within a bound (epoch 2) and serves:
+//   the key again gives `repeat`, and a new message its turn.
+// - The lease lost: root gives the lease to another owner; the first
+//   host's next renew finds it, the host says that the lease is lost and
+//   exits with code 1; a send after that line is refused (`503`, or no
+//   connection) and writes nothing; its launch stays open (its end is
+//   refused). Then root ends that lease, and a second host takes it
+//   (epoch 3), closes the first launch as a crash, and serves the chat.
+// - The lease lost in the bind: the entry with its bind held
+//   (`tests/held.ts`); root gives the lease to another owner while it is
+//   held; the loss line and the start of the bound on the end come before
+//   the bind is let go, and then the host exits with code 1 and prints no
 //   address.
 // - A port that is taken: the host exits with code 1 and one line that
-//   names the field `listen.host` and the platform's code, and no host.
+//   names the field `listen.host` and the platform's code, and no host;
+//   its lease is released.
 //
 // No case sleeps a fixed time: a host's start is awaited on its standard
 // output (its first line, or the stream's end), its end on its process and
-// its standard error (a line, or the stream's end), and a turn's end by
-// R5's wait for the chat's next events, under a deadline.
+// its standard error (a line, or the stream's end), a turn's end by R5's
+// wait for the chat's next events, a statement's wait for a lock on the
+// server's list of its threads, and the end of a lease on the database's
+// clock, each under a deadline. The hosts' lease (`LEASE`) runs 3 s,
+// renewed every 0.5 s, a take tried every 0.1 s.
 //
 // With `EVERCHAT_MARIADB` not there (the unit tier, the scoped check), the
 // cases skip, and their name says so.
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test"
-import { Effect, Layer, Redacted } from "effect"
+import { Context, Effect, Exit, Layer, Redacted, Scope } from "effect"
+import { SqlClient } from "effect/sql"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { Chats, type Pick } from "@everchat/core/store"
-import { Guard } from "@everchat/mariadb/guard"
+import { Lease, NOW } from "@everchat/mariadb/lease"
 import { session } from "@everchat/mariadb/session"
 import { chatsLayerNoDatabase } from "@everchat/mariadb/store"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "@everchat/mariadb/testing"
@@ -65,9 +100,21 @@ const ORIGIN = "http://app.test"
 const SECRET = crypto.getRandomValues(new Uint8Array(32))
 const SECRET_HEX = Array.from(SECRET, (byte) => byte.toString(16).padStart(2, "0")).join("")
 
-// A guard that is held, for the cases' own store, which makes the chats
-// beside the host's.
-const HELD = Layer.succeed(Guard, Guard.of({ held: Effect.succeed(true), lost: Effect.never }))
+// The lease of the cases' own store, which makes the chats before a host
+// starts, as an administrator would: its fence runs no statement, and it
+// does not take the lease.
+const UNFENCED = Layer.succeed(Lease, Lease.of({ owner: "cases", epoch: 0, fence: () => Effect.void, lost: Effect.never }))
+
+// The hosts' lease: 3 s, renewed every 0.5 s, a take tried every 0.1 s.
+const LEASE = { time: 3_000, renew: 500, wait: 100 }
+
+// The line of a host that waits for the lease.
+const WAITING = "everchat host: another process holds the lease: this one waits for it, and serves nothing before\n"
+
+// The line of a host whose lease of epoch `epoch` is lost, by each way of
+// seeing it.
+const lostLine = (epoch: number, seen: "a renew found it taken or ended" | "a write found it taken or ended" | "no renew passed before its end") =>
+  `everchat host: the lease of epoch ${epoch} is lost (${seen}): this process may no longer write, and stops\n`
 
 const versionOf = (server: string) => /-mariadb-server-([0-9.]+)$/.exec(server)?.[1] ?? "(no version in the path)"
 const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
@@ -75,7 +122,7 @@ const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
 // The fake vendor: each request gets a reply of text, in OpenAI's frames:
 // the answer to the newest of the cases' messages (`MESSAGES`) in the
 // request, so that each reply's text is known before the case runs.
-const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message"]
+const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message"]
 const answerTo = (body: string): string => {
   const newest = MESSAGES.map((said) => ({ said, at: body.lastIndexOf(said) })).filter((one) => one.at >= 0).sort((x, y) => y.at - x.at)[0]
   return newest === undefined ? "no message of the cases" : `the answer to ${newest.said}`
@@ -95,16 +142,33 @@ const reply = (said: string) => [
     }
   }
 ]
+// The first request whose newest message is "the held message" is held:
+// `arrived` resolves when it comes, and its reply is sent at `release()`.
 const vendor = () => {
+  let arrive: () => void = () => {}
+  let release: () => void = () => {}
+  const arrived = new Promise<void>((resolve) => {
+    arrive = resolve
+  })
+  const released = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let held = false
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
+    idleTimeout: 0,
     fetch: async (request) => {
       const said = answerTo(await request.text())
+      if (said === "the answer to the held message" && !held) {
+        held = true
+        arrive()
+        await released
+      }
       return new Response(reply(said).map(frame).join(""), { status: 200, headers: { "content-type": "text/event-stream" } })
     }
   })
-  return { address: "http://127.0.0.1:" + server.port, stop: () => server.stop(true) }
+  return { address: "http://127.0.0.1:" + server.port, stop: () => server.stop(true), arrived, release: () => release() }
 }
 
 const open: Array<() => unknown> = []
@@ -172,15 +236,15 @@ for (const server of PATHS) {
       return started
     }
 
-    // A schema of its own, its config file, and a home with no gateway
-    // file.
-    const place = async () => {
+    // A schema of its own, its config file (the lease's times `lease`),
+    // and a home with no gateway file.
+    const place = async (lease = LEASE) => {
       const name = named()
       await make(one(), name)
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "hosted-"))
       const config = path.join(root, "config.json")
       fs.writeFileSync(config, JSON.stringify({
-        store: { server: { socket: one().socket }, schema: name, pool: 4 },
+        store: { server: { socket: one().socket }, schema: name, pool: 4, lease },
         listen: { host: "127.0.0.1", port: 0 },
         origins: [ORIGIN]
       }))
@@ -193,7 +257,7 @@ for (const server of PATHS) {
       Effect.runPromise(Effect.gen(function*() {
         const chats = yield* Chats
         return yield* Effect.forEach(Array.from({ length: count }), () => chats.make(tenant, PICK))
-      }).pipe(Effect.provide(chatsLayerNoDatabase.pipe(Layer.provide(HELD), Layer.provide(session({ socket: one().socket, user: USER, password: Redacted.make(PASSWORD), schema: at.name }))))))
+      }).pipe(Effect.provide(chatsLayerNoDatabase.pipe(Layer.provide(UNFENCED), Layer.provide(session({ socket: one().socket, user: USER, password: Redacted.make(PASSWORD), schema: at.name }))))))
 
     const token = (tenant: string, chats: ReadonlyArray<string>) =>
       Effect.runPromise(Effect.orDie(makeToken(Redacted.make(SECRET), { tenant, chats: [...chats], exp: Math.floor(Date.now() / 1000) + 600 })))
@@ -228,18 +292,22 @@ for (const server of PATHS) {
     }
 
     // The host as a process on the place, with `config` (the place's when
-    // not given): its address once it prints its first line, or, when its
-    // standard output ends first, none. `err` is all of its standard
-    // error, at the stream's end, and `told(line)` its text once it holds
-    // `line`; `exited` its code.
-    const host = async (at: Place, config = at.config) => {
+    // not given), as it starts: `ready`, the host once it prints its first
+    // line (its address), or, when its standard output ends first, with
+    // none; `told(line)`, its standard error once it holds `line`. In the
+    // host, `err` is all of its standard error, at the stream's end, and
+    // `exited` its code.
+    const begin = (at: Place, config = at.config) => {
       const { proc, out, err } = launch(at, config, ENTRY)
       // The first line of the standard output, or all of it at its end:
       // the entry prints one line there, or none.
-      const first = await out.seen("\n")
-      const address = /^http:\/\/127\.0\.0\.1:\d+\n$/.test(first) ? first.trim() : undefined
-      return { proc, out: first, err: err.all, told: err.seen, exited: proc.exited, address, api: address + "/v1/chats/" }
+      const ready = out.seen("\n").then((first) => {
+        const address = /^http:\/\/127\.0\.0\.1:\d+\n$/.test(first) ? first.trim() : undefined
+        return { proc, out: first, err: err.all, told: err.seen, exited: proc.exited, address, api: address + "/v1/chats/" }
+      })
+      return { proc, told: err.seen, ready }
     }
+    const host = (at: Place, config = at.config) => begin(at, config).ready
     type Host = Awaited<ReturnType<typeof host>>
 
     // The end of a host that did not start: its code and what it printed.
@@ -313,6 +381,59 @@ for (const server of PATHS) {
     const launchesOf = async (at: Place) =>
       (await one().query(`use ${at.name}; select concat(n, ' ', coalesce(why, 'open')) from everchat_launch order by chat, n`)).trim().split("\n")
 
+    // The lease's row: its epoch, and whether its `until` has passed by the
+    // database's clock ("<epoch> ended" or "<epoch> live").
+    const leaseOf = async (at: Place) =>
+      (await one().query(`use ${at.name}; select concat(epoch, ' ', if(until <= ${NOW}, 'ended', 'live')) from everchat_lease`)).trim()
+
+    // `check` again until it is true: a poll of the database, under a bound
+    // that only a fault reaches.
+    const until = async (what: string, check: () => Promise<boolean>) => {
+      for (const end = Date.now() + 20_000; Date.now() < end;) {
+        if (await check()) return
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      throw new Error(`${what} never came`)
+    }
+
+    // Whether `user` runs a statement whose text starts with `start` (the
+    // server's list of its threads: a statement that waits for a lock stays
+    // there until it gets it).
+    const running = async (user: string, start: string) =>
+      (await one().query(
+        `select count(*) from information_schema.processlist where user = '${user}' and command in ('Query', 'Execute') and info like '${start}%'`
+      )).trim() === "1"
+
+    // The lock of a chat's row, as the store sends it.
+    const CHAT_LOCK = "select id from everchat_chat where id = ? and tenant = ? for update"
+
+    // Root holds the row of `chat` in a transaction of a connection of its
+    // own, until `commit`.
+    const holdRow = async (at: Place, chat: string) => {
+      const scope = await Effect.runPromise(Scope.make())
+      open.push(() => Effect.runPromise(Scope.close(scope, Exit.void)))
+      const conn = await Effect.runPromise(Effect.gen(function*() {
+        const sql = Context.get(yield* Layer.build(session({ socket: one().socket, user: "root", schema: at.name, pool: 1 })), SqlClient.SqlClient)
+        const conn = yield* sql.reserve
+        yield* conn.executeUnprepared("start transaction", [], undefined)
+        yield* conn.executeUnprepared(`select id from everchat_chat where uuid = unhex('${chat.replaceAll("-", "")}') for update`, [], undefined)
+        return conn
+      }).pipe(Scope.provide(scope)))
+      return { commit: () => Effect.runPromise(conn.executeUnprepared("commit", [], undefined)) }
+    }
+
+    // The rows of a chat that a launch writes, as lines: each message (its
+    // number, its launch, its text), each turn (its number, its launch, its
+    // status), the count of its diagnostics by launch, and its launches.
+    const rowsOf = async (at: Place, chat: string) => {
+      const id = `(select id from everchat_chat where uuid = unhex('${chat.replaceAll("-", "")}'))`
+      return (await one().query(`use ${at.name};
+        select concat('msg ', i, ' ', launch, ' ', text) from everchat_msg where chat = ${id} order by i;
+        select concat('turn ', n, ' ', launch, ' ', status) from everchat_turn where chat = ${id} order by n;
+        select concat('log ', launch, ' ', count(*)) from everchat_log where chat = ${id} group by launch order by launch;
+        select concat('launch ', n, ' ', coalesce(why, 'open')) from everchat_launch where chat = ${id} order by n`)).trim().split("\n")
+    }
+
     test("a keyed send into two tenants' chats, a restart, the replay: one acceptance for each key, the events numbered with no hole, each chat's reply its own, and no read across tenants", async () => {
       const at = await place()
       const tenantA = crypto.randomUUID()
@@ -361,11 +482,12 @@ for (const server of PATHS) {
       expect(told).toEqual(["R3", "R5", "R3", "R5", "R1"].map((route) => `the gate's answer ${route} 404 no_chat`))
 
       // Each launch ended by its unload at the host's stop, and none as a
-      // crash.
+      // crash; the second took the lease after the first released it.
       expect((await launchesOf(at)).sort()).toEqual(["1 exit", "1 exit", "2 exit", "2 exit"])
+      expect(await leaseOf(at)).toBe("2 ended")
     }, SLOW)
 
-    test("two processes on one schema: the second refuses to start while the first serves; after the first is killed a new one starts, closes the dead launch as a crash, and its turn's own end comes after the first's", async () => {
+    test("two processes on one schema: the second waits for the lease and serves nothing while the first serves; after the first is killed the second takes it at its end (epoch 2), closes the dead launch as a crash, and its turn's own end comes after the first's", async () => {
       const at = await place()
       const tenant = crypto.randomUUID()
       const [chat] = await chatsOf(at, tenant, 1)
@@ -376,22 +498,21 @@ for (const server of PATHS) {
       expect(await send(first, chat!, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
       await ended(first, chat!, auth, 1)
 
-      const second = await refused(await host(at))
-      expect(second).toEqual({ code: 1, out: "", err: `everchat host: another process holds the lock everchat-${at.name}: one process at a time serves a schema\n` })
+      // The second waits: its line, and no address.
+      const waiting = begin(at)
+      expect(await within(waiting.told(WAITING), 15_000)).toBe(WAITING)
+      expect(await leaseOf(at)).toBe("1 live")
 
-      // The first is killed: its launch stays open, and its lock goes with
-      // its connection, once the server sees the end of it.
+      // The first is killed: its launch stays open, and its lease runs
+      // until its `until`; then the second takes it.
       expect(await stop(first, "SIGKILL")).not.toBe(0)
-      let third: Host | undefined
-      for (let k = 0; k < 20; k++) {
-        third = await host(at)
-        if (third.address !== undefined) break
-        expect(await refused(third)).toEqual({ code: 1, out: "", err: `everchat host: another process holds the lock everchat-${at.name}: one process at a time serves a schema\n` })
-      }
-      expect(third?.address !== undefined).toBe(true)
-      expect(await send(third!, chat!, auth, "the second message", "key-2")).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
+      const second = await within(waiting.ready, 15_000)
+      if (second === "late") throw new Error("the second host did not take the lease")
+      expect(second.address !== undefined).toBe(true)
+      expect(await leaseOf(at)).toBe("2 live")
+      expect(await send(second, chat!, auth, "the second message", "key-2")).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
       // The new turn's own end: after its `accepted`, the event 5.
-      const all = await ended(third!, chat!, auth, 5)
+      const all = await ended(second, chat!, auth, 5)
       expect(all.map((event) => [event.n, event.type])).toEqual([
         [1, "accepted"],
         [2, "start"],
@@ -402,33 +523,178 @@ for (const server of PATHS) {
         [7, "message"],
         [8, "end"]
       ])
-      expect(await messages(third!, chat!, auth)).toEqual([
+      expect(await messages(second, chat!, auth)).toEqual([
         { i: 0, kind: "user", text: "the first message" },
         { i: 1, kind: "asst", text: "the answer to the first message" },
         { i: 2, kind: "user", text: "the second message" },
         { i: 3, kind: "asst", text: "the answer to the second message" }
       ])
-      expect(await stop(third!, "SIGTERM")).toBe(130)
+      expect(await stop(second, "SIGTERM")).toBe(130)
+      expect(await second.err).toBe(WAITING)
       expect(await launchesOf(at)).toEqual(["1 crash", "2 exit"])
     }, SLOW)
 
-    test("the guard lost: root kills the first host's guard connection; the first host says that the lock is lost and exits with code 1, its launch ended; then a second host starts and serves the chat", async () => {
+    test("A paused past its lease with a turn in flight: B takes it (epoch 2) and writes; A resumes, says that the lease is lost, exits with code 1, and writes nothing after B's take: no reply, no end of its turn or its launch; then B closes A's launch as a crash", async () => {
+      const at = await place()
+      const tenant = crypto.randomUUID()
+      const [chat, other] = await chatsOf(at, tenant, 2)
+      const auth = await token(tenant, [chat!, other!])
+
+      const a = await host(at)
+      expect(a.address !== undefined).toBe(true)
+      // A's turn asks the vendor, which holds its reply.
+      expect(await send(a, chat!, auth, "the held message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
+      expect(await within(fake!.arrived, 15_000)).toBe(undefined)
+      const b = begin(at)
+      expect(await within(b.told(WAITING), 15_000)).toBe(WAITING)
+
+      // A is paused; its `until` passes, and B takes the lease.
+      a.proc.kill("SIGSTOP")
+      const served = await within(b.ready, 15_000)
+      if (served === "late") throw new Error("B did not take the lease")
+      expect(await leaseOf(at)).toBe("2 live")
+      // B writes: a message into the other chat, and its turn.
+      expect(await send(served, other!, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
+      await ended(served, other!, auth, 1)
+      const atTake = await rowsOf(at, chat!)
+      expect(atTake).toEqual(["msg 0 1 the held message", "turn 1 1 running", "launch 1 open"])
+
+      // The held reply goes, and A resumes: its turn's writes, its
+      // unload's and its diagnostics' are refused.
+      fake!.release()
+      a.proc.kill("SIGCONT")
+      expect(await within(a.exited, 15_000)).toBe(1)
+      expect([lostLine(1, "no renew passed before its end"), lostLine(1, "a renew found it taken or ended"), lostLine(1, "a write found it taken or ended")]).toContain(await a.err)
+      expect(await rowsOf(at, chat!)).toEqual(atTake)
+      expect(await leaseOf(at)).toBe("2 live")
+
+      // B loads the chat: A's launch is closed as a crash by the holder.
+      // (Its cut turn goes on at this load, so its numbers are not the
+      // case's.)
+      expect((await send(served, chat!, auth, "the second message", "key-2")).status).toBe(200)
+      expect(await stop(served, "SIGTERM")).toBe(130)
+      expect((await rowsOf(at, chat!)).filter((line) => line.startsWith("launch"))).toEqual(["launch 1 crash", "launch 2 exit"])
+    }, SLOW)
+
+    test("a takeover waits for a write in flight: A's message waits for its chat's row with the fence's lock held; the lease's end waits behind it; A's message commits first, then B takes the lease (epoch 2), and A writes nothing more", async () => {
+      // A long lease, so that only root's update ends it.
+      const at = await place({ time: 60_000, renew: 500, wait: 100 })
+      const tenant = crypto.randomUUID()
+      const [chat] = await chatsOf(at, tenant, 1)
+      const auth = await token(tenant, [chat!])
+
+      const a = await host(at)
+      expect(a.address !== undefined).toBe(true)
+      // The chat loaded, and its first turn ended.
+      expect(await send(a, chat!, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
+      await ended(a, chat!, auth, 1)
+      const b = begin(at)
+      expect(await within(b.told(WAITING), 15_000)).toBe(WAITING)
+
+      // Root holds the chat's row; A's message waits for it.
+      const row = await holdRow(at, chat!)
+      const sending = send(a, chat!, auth, "the second message", "key-2")
+      await until("A's wait for the chat's row", () => running(USER, CHAT_LOCK))
+      // Root ends the lease: the update waits for A's write, which holds
+      // the lease's row by the fence's shared lock.
+      const ending = one().query(`use ${at.name}; update everchat_lease set until = 0 where id = 1`)
+      await until("the lease's end's wait", () => running("root", "update everchat_lease set until = 0"))
+      expect(await leaseOf(at)).toBe("1 live")
+      // Root lets the row go: A's message commits, then the lease ends.
+      await row.commit()
+      expect(await sending).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
+      await ending
+      const served = await within(b.ready, 15_000)
+      if (served === "late") throw new Error("B did not take the lease")
+      expect(await leaseOf(at)).toBe("2 live")
+      expect(await within(a.exited, 15_000)).toBe(1)
+      expect([lostLine(1, "a renew found it taken or ended"), lostLine(1, "a write found it taken or ended")]).toContain(await a.err)
+      // A's message is in the log, with its turn, which the same commit
+      // started; nothing of A after it: no reply, no end of that turn
+      // (its next write was refused), and no end of its launch.
+      expect(await rowsOf(at, chat!)).toEqual([
+        "msg 0 1 the first message",
+        "msg 1 1 the answer to the first message",
+        "msg 2 1 the second message",
+        "turn 1 1 done",
+        "turn 2 1 running",
+        "launch 1 open"
+      ])
+      expect(await stop(served, "SIGTERM")).toBe(130)
+    }, SLOW)
+
+    test("different chats at the same time under one lease: A's message into one chat waits for its row, while A's message into another chat commits", async () => {
+      const at = await place()
+      const tenant = crypto.randomUUID()
+      const [first, second] = await chatsOf(at, tenant, 2)
+      const auth = await token(tenant, [first!, second!])
+
+      const a = await host(at)
+      expect(a.address !== undefined).toBe(true)
+      // Both chats loaded, each with its first turn ended.
+      for (const chat of [first!, second!]) {
+        expect(await send(a, chat, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
+        await ended(a, chat, auth, 1)
+      }
+      const row = await holdRow(at, first!)
+      let done = false
+      const waiting = send(a, first!, auth, "the second message", "key-2").then((got) => {
+        done = true
+        return got
+      })
+      await until("A's wait for the first chat's row", () => running(USER, CHAT_LOCK))
+      expect(await send(a, second!, auth, "the second message", "key-2")).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
+      expect({ done, waits: await running(USER, CHAT_LOCK) }).toEqual({ done: false, waits: true })
+      await row.commit()
+      expect(await waiting).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
+      await ended(a, first!, auth, 5)
+      await ended(a, second!, auth, 5)
+      expect(await stop(a, "SIGTERM")).toBe(130)
+      expect(await a.err).toBe("")
+    }, SLOW)
+
+    test("the hand-over at SIGTERM: B waits; A stops (130), its launch ended and its lease released; B takes it within a bound (epoch 2) and serves", async () => {
       const at = await place()
       const tenant = crypto.randomUUID()
       const [chat] = await chatsOf(at, tenant, 1)
       const auth = await token(tenant, [chat!])
-      const lock = `everchat-${at.name}`
+
+      const a = await host(at)
+      expect(await send(a, chat!, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
+      await ended(a, chat!, auth, 1)
+      const b = begin(at)
+      expect(await within(b.told(WAITING), 15_000)).toBe(WAITING)
+      expect(await stop(a, "SIGTERM")).toBe(130)
+      expect(await a.err).toBe("")
+      expect(await launchesOf(at)).toEqual(["1 exit"])
+      // The lease's `until` (3 s) is far: B's take within 2 s is the
+      // release's, not the lease's end.
+      const served = await within(b.ready, 2_000)
+      if (served === "late") throw new Error("B did not take the lease within 2 s of A's end")
+      expect(await leaseOf(at)).toBe("2 live")
+      expect(await send(served, chat!, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: true } })
+      expect(await send(served, chat!, auth, "the second message", "key-2")).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
+      await ended(served, chat!, auth, 5)
+      expect(await stop(served, "SIGTERM")).toBe(130)
+      expect(await served.err).toBe(WAITING)
+      expect(await launchesOf(at)).toEqual(["1 exit", "2 exit"])
+      expect(await leaseOf(at)).toBe("2 ended")
+    }, SLOW)
+
+    test("the lease lost: root gives it to another owner; the first host says so and exits with code 1, writing nothing more, its launch left open; then a second host takes it, closes that launch as a crash, and serves the chat", async () => {
+      const at = await place()
+      const tenant = crypto.randomUUID()
+      const [chat] = await chatsOf(at, tenant, 1)
+      const auth = await token(tenant, [chat!])
 
       const first = await host(at)
       expect(first.address !== undefined).toBe(true)
       expect(await send(first, chat!, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
       await ended(first, chat!, auth, 1)
 
-      // The guard's connection, as root sees it, killed.
-      const holder = (await one().query(`select is_used_lock('${lock}')`)).trim()
-      expect(holder).toMatch(/^\d+$/)
-      await one().query(`kill ${holder}`)
-      const loss = `everchat host: the lock ${lock} is lost (its connection ended): this process is no longer the one process on the schema, and stops\n`
+      // The lease, given to another owner by root.
+      await one().query(`use ${at.name}; update everchat_lease set owner = 'another', epoch = epoch + 1, until = ${NOW} + 60000 where id = 1`)
+      const loss = lostLine(1, "a renew found it taken or ended")
       expect(await within(first.told(loss), 15_000)).toBe(loss)
       // After the line, a send is refused: `503 busy` while the host ends,
       // or no connection once it has ended.
@@ -442,19 +708,18 @@ for (const server of PATHS) {
       // host that does not.
       expect(await within(first.exited, 15_000)).toBe(1)
       expect(await first.err).toBe(loss)
-      // Its chat was unloaded at its end: its launch ended, not left open.
-      expect(await launchesOf(at)).toEqual(["1 exit"])
+      // Its unload's end of its launch was refused: the launch is open.
+      expect(await launchesOf(at)).toEqual(["1 open"])
 
+      // Root ends that lease; a second host takes it.
+      await one().query(`use ${at.name}; update everchat_lease set until = 0 where id = 1`)
       const second = await host(at)
       expect(second.address !== undefined).toBe(true)
+      expect(await leaseOf(at)).toBe("3 live")
       // The refused send wrote nothing: the chat holds the first turn alone.
       const before = await events(second, chat!, auth)
       if (!Array.isArray(before)) throw new Error(`no events: ${before}`)
       expect(before.map(said)).toEqual([[1, "accepted", "the first message"], [2, "start", 1], [3, "message", "the answer to the first message"], [4, "end", "done"]])
-      expect(await messages(second, chat!, auth)).toEqual([
-        { i: 0, kind: "user", text: "the first message" },
-        { i: 1, kind: "asst", text: "the answer to the first message" }
-      ])
       expect(await send(second, chat!, auth, "the second message", "key-2")).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
       const all = await ended(second, chat!, auth, 5)
       expect(all.map(said)).toEqual([
@@ -468,24 +733,17 @@ for (const server of PATHS) {
         [8, "end", "done"]
       ])
       expect(await stop(second, "SIGTERM")).toBe(130)
-      expect(await launchesOf(at)).toEqual(["1 exit", "2 exit"])
+      expect(await launchesOf(at)).toEqual(["1 crash", "2 exit"])
     }, SLOW)
 
-    test("the guard lost in the bind: the loss line and the bound on the end come at once, while the bind is held; then code 1, and no address", async () => {
+    test("the lease lost in the bind: the loss line and the bound on the end come at once, while the bind is held; then code 1, and no address", async () => {
       const at = await place()
-      const lock = `everchat-${at.name}`
       const held = launch(at, at.config, HELD_ENTRY)
-      // The guard is taken before the bind, so it is held here.
+      // The lease is taken before the bind, so it is held here.
       expect(await within(held.err.seen("held: the bind is held\n"), 15_000)).toBe("held: the bind is held\n")
-      const holder = (await one().query(`select is_used_lock('${lock}')`)).trim()
-      expect(holder).toMatch(/^\d+$/)
-      await one().query(`kill ${holder}`)
+      await one().query(`use ${at.name}; update everchat_lease set owner = 'another', epoch = epoch + 1, until = ${NOW} + 60000 where id = 1`)
       // The loss line and the bound's start, while the bind is still held.
-      const told = [
-        "held: the bind is held",
-        `everchat host: the lock ${lock} is lost (its connection ended): this process is no longer the one process on the schema, and stops`,
-        "held: the limit started"
-      ].map((line) => line + "\n").join("")
+      const told = "held: the bind is held\n" + lostLine(1, "a renew found it taken or ended") + "held: the limit started\n"
       expect(await within(held.err.seen("held: the limit started\n"), 15_000)).toBe(told)
       // The bind let go: the start ends there, with no address.
       held.proc.stdin.end()
@@ -495,7 +753,7 @@ for (const server of PATHS) {
       expect(await launchesOf(at)).toEqual([""])
     }, SLOW)
 
-    test("a port that is taken: the host exits with code 1 and one line that names listen.host and the platform's code, and not the host; its guard is freed", async () => {
+    test("a port that is taken: the host exits with code 1 and one line that names listen.host and the platform's code, and not the host; its lease is released", async () => {
       const at = await place()
       const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("taken") })
       open.push(() => taken.stop(true))
@@ -507,7 +765,7 @@ for (const server of PATHS) {
       }))
       const got = await refused(await host(at, config))
       expect(got).toEqual({ code: 1, out: "", err: `everchat host: the server could not listen at listen.host, port ${taken.port} (EADDRINUSE)\n` })
-      expect((await one().query(`select is_used_lock('everchat-${at.name}')`)).trim()).toBe("NULL")
+      expect(await leaseOf(at)).toBe("1 ended")
     }, SLOW)
   })
 }

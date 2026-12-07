@@ -112,17 +112,19 @@ for its script's hash.
 The host serves the store on MariaDB with no change of its own: the
 hosted entry, `packages/host/src/main.ts` (`@everchat/host`, `just host
 <config>`), gives `serve` the `Chats` of `@everchat/mariadb`
-(`chatsFromConfig`: the start's check of the schema, then the guard of one
-process for each schema), the stack of `@everchat/stack`, Bun's
+(`chatsFromConfig`: the start's check of the schema, then the take of the
+lease of the deployment, whose fence is the first statement of each
+write), the stack of `@everchat/stack`, Bun's
 server with `serverOptions(limits)`, and the secret of tokens from its
 environment, which a backend that makes the tokens (`./backend`) shares.
-It ends at the loss of the guard: from then on `serve`'s end gives no
+It ends at the loss of the lease: from then on `serve`'s end gives no
 request to a route. It lives in its own package, not here, because it
 needs a store, a wire, an engine and Bun, which this package does not
 import ("Its imports"; the root `AGENTS.md`, "Be modular", says why the
 package is there). The tests that need it run the entry as a process:
 `packages/host/tests/hosted.test.ts` (a keyed send, a restart and the
-replay, two tenants, two processes, the guard lost, a port that is taken),
+replay, two tenants, two processes and the lease between them, the lease
+lost, a port that is taken),
 which imports `./backend` for its tokens. This package's smoke test
 (`src/smoke.test.ts`) takes the host's stack, a development package.
 

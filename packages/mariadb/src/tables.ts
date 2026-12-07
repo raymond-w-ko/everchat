@@ -35,7 +35,7 @@
 
 import { type Check, type Column, NAMES, referenceName, type Table, TABLES as DESCRIPTION, type TableName, type Type } from "@everchat/core/tables"
 
-// The names of the 19 tables, in the order in which a schema is made.
+// The names of the 20 tables, in the order in which a schema is made.
 export const TABLES: ReadonlyArray<TableName> = NAMES
 
 // The name of one table of the store on MariaDB.

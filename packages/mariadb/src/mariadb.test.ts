@@ -6,6 +6,9 @@
 // repository's files (`tests/schema.ts`), with a random name, and builds
 // the layers for it.
 //
+// Each schema's lease is the harness's holding (`HELD`, `HOLD` of
+// `../tests/harness.ts`), but the story's, which the product's layer takes.
+//
 // - The story: a chat made, its store, writes of several kinds, the
 //   launch's end, and the reads of them through `Chats`.
 // - The numbers: two fibers of one chat, each with 100 commits of a
@@ -22,8 +25,9 @@
 // - `putView`: the same values two times, another value, and two writes of
 //   one new key at once, ordered by the test's hook.
 // - `version`, `ownerLive` (a launch left open is closed as a crash),
-//   `beforeWrite` (a chat whose row is gone; the lock as each write's first
-//   statement, and a transition's statements after it), the ids that are
+//   `beforeWrite` (a chat whose row is gone; the lease's fence as each
+//   write's first statement, and the chat's lock as its second, and a
+//   transition's statements after them), the ids that are
 //   no UUID, the lock's wait (1205), three once-only acts under contention
 //   (`pendCall`, and the commits that tell an approval and fire a
 //   wake-up), and two stores of one chat at once.
@@ -48,15 +52,16 @@ import { ProcessAlive } from "@everchat/sqlite/bun"
 import { change } from "@everchat/sqlite/contract/harness"
 import { putView } from "@everchat/sqlite/contract/writes"
 import { uuidBytes } from "@everchat/sqlite/sql"
-import { HELD } from "../tests/harness.ts"
+import { HELD, HOLD } from "../tests/harness.ts"
 import { make, texts } from "../tests/schema.ts"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
-import { Guard } from "./guard.ts"
+import { Lease } from "./lease.ts"
 import { chatsLayer, chatsLayerNoDatabase, mariadbDialect } from "./mariadb.ts"
 import { errnoOf, session } from "./session.ts"
 
-// The dialect with a guard that is held.
-const MARIADB = mariadbDialect(Guard.of({ held: Effect.succeed(true), lost: Effect.never }))
+// The dialect, for its members that write no transaction of their own
+// (`pickOf`, `putView`): a lease whose fence runs no statement.
+const MARIADB = mariadbDialect(Lease.of({ owner: "harness", epoch: 1, fence: () => Effect.void, lost: Effect.never }))
 
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
@@ -78,8 +83,10 @@ const versionOf = (server: string) => /-mariadb-server-([0-9.]+)$/.exec(server)?
 // A new schema's name for a case.
 const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
 
-// The lock of a chat's row, as `beforeWrite` sends it.
+// The lock of a chat's row, as `beforeWrite` sends it, and the lease's
+// fence before it (./lease.ts).
 const LOCK = "select id from everchat_chat where id = ? and tenant = ? for update"
+const FENCE = "select owner, epoch, until > cast(unix_timestamp(now(3)) * 1000 as signed) as live from everchat_lease where id = ? lock in share mode"
 
 // A statement's text with its spaces made one.
 const flat = (text: string) => text.replace(/\s+/g, " ").trim()
@@ -157,10 +164,13 @@ for (const server of PATHS) {
       return started
     }
 
-    // A new schema of the store, from the files, with the seed.
-    const schema = async () => {
+    // A new schema of the store, from the files, with the seed, and its
+    // lease given to the harness's holding (`HELD`); with `taken` false,
+    // its lease as the seed made it, for the product's layer to take.
+    const schema = async (taken = true) => {
       const name = named()
       await make(one(), name)
+      if (taken) await one().query(`use ${name}; ${HOLD}`)
       return name
     }
 
@@ -169,10 +179,10 @@ for (const server of PATHS) {
 
     // Runs `body` with `Chats` and the store's client over the schema
     // `name`, one pool for both, built for this run and closed after it,
-    // in a scope that closes at its end, with the guard `guard` (held with
-    // none): how it ended.
-    const run = <A, E>(name: string, body: Effect.Effect<A, E, Chats | SqlClient.SqlClient | Scope.Scope>, guard: Layer.Layer<Guard> = HELD) =>
-      Effect.runPromise(Effect.exit(Effect.scoped(body).pipe(Effect.provide(chatsLayerNoDatabase.pipe(Layer.provide(guard), Layer.provideMerge(session(options(name))))))))
+    // in a scope that closes at its end, with the lease `lease` (the
+    // harness's holding with none): how it ended.
+    const run = <A, E>(name: string, body: Effect.Effect<A, E, Chats | SqlClient.SqlClient | Scope.Scope>, lease: Layer.Layer<Lease> = HELD) =>
+      Effect.runPromise(Effect.exit(Effect.scoped(body).pipe(Effect.provide(chatsLayerNoDatabase.pipe(Layer.provide(lease), Layer.provideMerge(session(options(name))))))))
 
     // The rows of a query as root, one line each.
     const lines = async (name: string, query: string) => (await one().query(`use ${name}; ${query}`)).split("\n").filter((line) => line !== "")
@@ -182,7 +192,7 @@ for (const server of PATHS) {
       Effect.map(sql<{ id: number }>`select id from everchat_chat where uuid = ${uuidBytes(chat)}`, (rows) => rows[0]!.id)
 
     test("the story: a chat made, its store, writes of several kinds, the launch's end, and the reads of them equal what was written", async () => {
-      const name = await schema()
+      const name = await schema(false)
       const tenant = crypto.randomUUID()
       const got = await Effect.runPromise(Effect.exit(Effect.gen(function*() {
         const chats = yield* Chats
@@ -511,7 +521,7 @@ for (const server of PATHS) {
       expect(got.value.counts).toEqual({ msg: 0, view: 0, event: 0, chat: 0 })
     }, SLOW)
 
-    test("beforeWrite: the chat's lock is the first statement of each of three writes, once, and the one locking read of each; a transition is a plain select and an update by the key of the changed columns; Chats.make sends no lock", async () => {
+    test("beforeWrite: the lease's fence is the first statement of each of three writes and of Chats.make, once, then the chat's lock, once; they are the two locking reads of each; a transition is a plain select and an update by the key of the changed columns; Chats.make locks no chat", async () => {
       const name = await schema()
       const tenant = crypto.randomUUID()
       const got = await run(name, Effect.gen(function*() {
@@ -530,19 +540,20 @@ for (const server of PATHS) {
       if (!Exit.isSuccess(got)) return
       const { madeTrace, traces } = got.value
       for (const trace of traces) {
-        expect(trace[0]).toBe(LOCK)
-        expect(trace.filter((text) => text.includes("for update"))).toEqual([LOCK])
-        expect(trace.length).toBeGreaterThan(1)
+        expect(trace.slice(0, 2)).toEqual([FENCE, LOCK])
+        expect(trace.filter((text) => text.includes("for update") || text.includes("lock in share mode"))).toEqual([FENCE, LOCK])
+        expect(trace.length).toBeGreaterThan(2)
       }
       // The chat's switch, a transition: the row read by its key, with no
       // lock of its own, then the changed columns updated by the key.
       expect(traces[2]).toEqual([
+        FENCE,
         LOCK,
         "select wakeups, updated from everchat_chat where tenant = ? and id = ?",
         "update everchat_chat set wakeups = ?, updated = ? where tenant = ? and id = ?"
       ])
-      expect(madeTrace.filter((text) => text.includes("for update"))).toEqual([])
-      expect(madeTrace[0]).toBe("select id from everchat_tenant where id = ?")
+      expect(madeTrace.filter((text) => text.includes("for update") || text.includes("lock in share mode"))).toEqual([FENCE])
+      expect(madeTrace.slice(0, 2)).toEqual([FENCE, "select id from everchat_tenant where id = ?"])
     }, SLOW)
 
     test("an id: a tenant that is no UUID fails make with the store's error, store and reads with NoChat, and no row of a tenant or a chat is added", async () => {

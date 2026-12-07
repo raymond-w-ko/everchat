@@ -67,8 +67,8 @@
 // - No stream: the store runs none, and `executeStream` fails.
 //
 // `session(options)` builds its own driver's client (`./client`);
-// `sessionOver` takes the one in the context, so that the store's layer
-// (`./store`) shares that pool with the guard (`./guard`).
+// `sessionOver` takes the one in the context, so that a caller can share
+// one pool among its layers.
 //
 // What it is not: no statement of the store, no dialect, and no limit of a
 // lock's wait (the server's own holds); the server, TCP and TLS are the
@@ -93,6 +93,13 @@ export const CONSTRAINTS: ReadonlySet<number> = new Set([1451, 1452, 4025])
 
 // The server's errors that end the whole transaction: a deadlock.
 export const ENDS: ReadonlySet<number> = new Set([1213])
+
+// The rows that an update's key matched: the driver's `affectedRows`,
+// which counts them under the client's flag `FOUND_ROWS` (mysql2's default).
+export const matched = (header: unknown): Effect.Effect<number> => {
+  const count = typeof header === "object" && header !== null && "affectedRows" in header ? header.affectedRows : undefined
+  return typeof count === "number" ? Effect.succeed(count) : Effect.die(new Error("the driver gave no count of an update's rows"))
+}
 
 // The error's number that the driver's cause holds, if any.
 export const errnoOf = (error: SqlError.SqlError): number | undefined => {

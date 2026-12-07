@@ -74,7 +74,13 @@ Where the research recommends something else, this document holds:
   GB (about 2 MB for a loaded chat, about 6 MB for a program that runs); a second process
   (a rolling deploy, a standby) cannot write until it takes the lease, and then the old
   one cannot write. Evidence: `docs/research/mysql.md`, "D. Ownership" (D2);
-  `docs/research/mariadb.md`, "Does `mysql.md` hold on 10.11?".
+  `docs/research/mariadb.md`, "Does `mysql.md` hold on 10.11?". The lease is the one row
+  of `everchat_lease`, in the hosted schema only, with the database's clock; the first
+  statement of each write's transaction reads it with a shared lock and checks the epoch
+  (the fence). It is the store's (`packages/mariadb/src/lease.ts`), not the server's: the
+  fence runs inside the store's transactions. The local file has no lease: one process
+  writes it. The guard of before (a named lock for each schema) is gone: a new process
+  waits for the lease, it is not refused.
 - **An idle chat uses no memory. EverChat unloads it after 6 minutes with no work, and a
   load makes all again from the database: a chat carries a recipe, not values.** [Q12,
   Q20] Reason: the state is in the database, and a load took 30 ms in a warm process; the
@@ -98,11 +104,11 @@ Where the research recommends something else, this document holds:
 | `core` | the memory, the turn loop, requests, the cache, the head | none |
 | `openai` | the wire for OpenAI; Anthropic's comes next to it later | `fetch` only |
 | `sqlite` | the store on SQLite, one entry each for Bun, Node and a Durable Object | each entry its own |
-| `mariadb` | the store on MariaDB | Bun |
+| `mariadb` | the store on MariaDB, the lease and its fence | Bun |
 | `codemode` | the engine for programs: in a worker thread, or in a separate Worker | each entry its own |
 | `mcp` | the client of functions from outside (MCP), for the local connectors and the hosted provider | `fetch` only |
 | `local` | the terminal, the shell, the files, the inspector, the executable | Bun |
-| `server` | HTTP and WebSocket, the lease, the provider | Bun |
+| `server` | HTTP and WebSocket, the provider | Bun |
 | `cloudflare` | the Durable Object of a chat | `workerd` |
 | `wakeups` | reminders and routines, optional | none |
 

@@ -79,10 +79,10 @@ only the version of the protocol, with no client yet. And `wakeups` has
 only its first module, `./time`: the check of a zone and the parse of a
 wake-up's time. `mariadb` has the store on MariaDB (`./store`: `Chats`,
 whose product's layer runs the start's check of the schema, `./check`, then
-the guard of one process for each schema, `./guard`), its config and
-credentials' interface (`./config`), and the driver's client over a socket
-or TCP with verified TLS (`./client`), with no lease yet and no reading of
-AWS Secrets Manager; the store's user's rights are
+takes the lease of the deployment, `./lease`, whose fence is the first
+statement of each write), its config and credentials' interface
+(`./config`), and the driver's client over a socket or TCP with verified
+TLS (`./client`), with no reading of AWS Secrets Manager; the store's user's rights are
 `schema/mariadb-admin/grants.sql`, and the hosted entry that serves it is
 `packages/host/src/main.ts` (`just host <config>`). `host` holds that
 entry, and `stack` the stack of a host's chat, which the entry and
@@ -301,11 +301,11 @@ The ten packages of the design (`docs/design.md`, "Packages"), and two more,
 | `@everchat/core` | the memory, the turn loop, requests, the cache, the head, the tags of the seams | `effect` |
 | `@everchat/openai` | the wire for OpenAI; Anthropic's comes next to it | `core` (its requests) |
 | `@everchat/sqlite` | the store on SQLite: an entry each for Bun, Node and a Durable Object | `core` |
-| `@everchat/mariadb` | the store on MariaDB | `core`, `sqlite` (its entry `./sql` only), `@effect/sql-mysql2` |
+| `@everchat/mariadb` | the store on MariaDB, the lease and its fence | `core`, `sqlite` (its entry `./sql` only), `@effect/sql-mysql2` |
 | `@everchat/codemode` | the engine: in a worker thread, or in a separate Worker | `core`, `quickjs-wasi` |
 | `@everchat/mcp` | the client of functions from outside (MCP): the load of a server's definitions, the checks, a call | `core`, `@modelcontextprotocol/client`, `@earendil-works/pi-schema` |
 | `@everchat/local` | the terminal, the shell, the files, the inspector, the executable; for now `everchat serve` | `core`, `openai`, `sqlite`, `codemode`, `mcp`, `wakeups`, `server`, `stack` (for `everchat serve`), `@modelcontextprotocol/client` (its stdio entry), `pi-tui`, `@effect/platform-bun`; not `mariadb`, not `host` |
-| `@everchat/server` | HTTP and WebSocket, the lease, the provider | `core`, `openai`, `mariadb`, `codemode`, `mcp` |
+| `@everchat/server` | HTTP and WebSocket, the provider | `core`, `openai`, `mariadb`, `codemode`, `mcp` |
 | `@everchat/cloudflare` | the Durable Object of a chat | `core`, `openai`, `sqlite`, `codemode` |
 | `@everchat/wakeups` | reminders and routines, optional | `core` |
 | `@everchat/host` | the hosted entry (the host on the store on MariaDB, a process of Bun) | `core`, `server`, `mariadb`, `openai`, `stack`, `codemode`, `mcp`, `@effect/platform-bun` |
@@ -321,9 +321,10 @@ chat, which `everchat serve` of `local` and the hosted entry share, is a
 package of its own too, `@everchat/stack`, which imports neither of them
 and not `mariadb`. So the manifests have no cycle, and no package that
 `local` depends on depends on `mariadb`: a change of the store on MariaDB
-does not reach `local` or `just test-build`. When the server's package
-takes the lease and the provider, its rule of imports is the design's to
-settle again, and `host` may then go into it.
+does not reach `local` or `just test-build`. The lease is the store's
+(`@everchat/mariadb/lease`): its fence runs inside the store's
+transactions. When the server's package takes the provider, its rule of
+imports is the design's to settle again, and `host` may then go into it.
 
 The rules that keep the boundaries:
 

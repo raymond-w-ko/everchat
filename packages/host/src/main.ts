@@ -19,7 +19,7 @@
 //   depth:
 //
 //     store     the config of the store on MariaDB (`@everchat/mariadb/config`:
-//               `server`, `schema`, `pool`)
+//               `server`, `schema`, `pool`, and `lease`, the lease's times)
 //     listen    `{ host, port }`: where the HTTP server listens. `host` is
 //               a host's name (letters, digits, `-` and `.`, as DNS has
 //               them) or an IP address (IPv4, or IPv6 with no zone), and
@@ -46,12 +46,14 @@
 //
 // Its start, in this order: the config; the secret; the gateway; the
 // schema's files; the store's layer (`chatsFromConfig`: the client, the
-// start's check, then the guard, so a second process on the same schema
-// does not start); the HTTP server; the stack (`hostedStack`, with the
-// terminal's compactor); then `serve`. A failure of any step ends the
-// process with code 1 and one line on the standard error that says why
-// (`HostRefused`, `WrongSchema`'s differences, `GuardTaken`), with no
-// secret in it, and no value of the config's `listen.host`.
+// start's check, then the lease of the deployment, `@everchat/mariadb/lease`:
+// while another process holds it, this one prints `WAITING` once on the
+// standard error and waits, and serves nothing, not even its port); the
+// HTTP server; the stack (`hostedStack`, with the terminal's compactor);
+// then `serve`. A failure of any step ends the process with code 1 and one
+// line on the standard error that says why (`HostRefused`, `WrongSchema`'s
+// differences, `LeaseMissing`), with no secret in it, and no value of the
+// config's `listen.host`.
 //
 // What it prints: on the standard output one line, the server's address
 // (`http://<host>:<port>`, an IPv6 address in brackets), once it listens,
@@ -64,21 +66,28 @@
 // - SIGINT or SIGTERM interrupts it (`BunRuntime.runMain`), and the scope
 //   closes in reverse: `serve`'s end (from its first step no request is
 //   given to a route: `503 busy`; then each loaded chat unloaded, so each
-//   launch ends), the wires, the server, the guard (its lock freed), then
-//   the store's pool.
-// - The loss of the guard (`Guard.lost`: its connection ended, or a check
-//   of the lock failed or did not answer; `@everchat/mariadb/guard`): this
-//   process is no longer the one process on the schema. It prints the line
-//   `everchat host: the lock everchat-<schema> is lost (...)` on the
-//   standard error at once, then fails, so the scope closes as above: no
-//   request is given to a route from then on, and the process exits with
-//   code 1. A store that does not answer could hold the scope's end, so
-//   the process exits with code 1 after `END_MAX` whatever is left. The
-//   watch starts when the guard is taken, and races the rest of the
-//   start (the bind, the stack, `serve`): a loss before the address is
-//   printed ends the start the same way, with no address on the standard
-//   output, and the bound starts at once, also while a step of the start
-//   (a lookup of `listen.host`) cannot be stopped.
+//   turn in flight is cut and each launch ends), the wires, the server,
+//   then the lease, released (its `until` the database's now: the process
+//   that waits for it takes it at its next try, within the lease's `wait`),
+//   then the store's pool. This is the hand-over of a rolling deploy: the
+//   new process waits for the lease, and the old one gives it back at its
+//   end.
+// - The loss of the lease (`Lease.lost`: a renew found it taken or ended,
+//   no renew passed before its end, or a write's fence found it not this
+//   process's): this process may no longer write. It prints the line
+//   `everchat host: the lease of epoch <n> is lost (...)` on the standard
+//   error at once, then fails, so the scope closes as above: no request is
+//   given to a route from then on, each turn in flight is cut, and each
+//   chat is unloaded; the fence refuses each of their writes (the launch's
+//   end too), so the process writes nothing after the loss, and the next
+//   holder closes its launches as crashes. The process exits with code 1.
+//   A store that does not answer could hold the scope's end, so the
+//   process exits with code 1 after `END_MAX` whatever is left. The watch
+//   starts when the lease is taken, and races the rest of the start (the
+//   bind, the stack, `serve`): a loss before the address is printed ends
+//   the start the same way, with no address on the standard output, and
+//   the bound starts at once, also while a step of the start (a lookup of
+//   `listen.host`) cannot be stopped.
 
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer"
 import * as BunRuntime from "@effect/platform-bun/BunRuntime"
@@ -89,7 +98,7 @@ import * as net from "node:net"
 import * as os from "node:os"
 import { Chats, type Pick } from "@everchat/core/store"
 import { type Config as StoreConfig, Credentials, CredentialsFailed, decodeConfig, fieldPath } from "@everchat/mariadb/config"
-import { Guard, GuardLost } from "@everchat/mariadb/guard"
+import { Lease, LeaseLost } from "@everchat/mariadb/lease"
 import { chatsFromConfig } from "@everchat/mariadb/store"
 import { TABLES } from "@everchat/mariadb/tables"
 import { openaiLayer } from "@everchat/openai"
@@ -104,8 +113,11 @@ export const VERSION = "0.1.0"
 // (packages/local/src/main.ts, `COMPACTOR`), at a low effort.
 export const COMPACTOR: Pick = { vendor: "openai", model: "gpt-6-luna", effort: "low", speed: "slow" }
 
-// The most time from the loss of the guard to the process's end, in ms.
+// The most time from the loss of the lease to the process's end, in ms.
 export const END_MAX = 10_000
+
+// The line on the standard error while another process holds the lease.
+export const WAITING = "everchat host: another process holds the lease: this one waits for it, and serves nothing before"
 
 // The variables of the environment that it reads, and deletes.
 export const USER_VARIABLE = "EVERCHAT_MARIADB_USER"
@@ -269,7 +281,7 @@ export const SEAMS: Seams = {
 }
 
 // The hosted host, from the config file at `file`, until an interruption
-// or the guard's loss ends it.
+// or the lease's loss ends it.
 export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never, unknown, FileSystem.FileSystem | Path.Path> =>
   Effect.scoped(Effect.gen(function*() {
     const fs = yield* FileSystem.FileSystem
@@ -279,8 +291,8 @@ export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never
     const secret = yield* secretFromEnv()
     const gateway = yield* gatewayFromEnv()
     const texts = yield* schemaTexts
-    const store = yield* Layer.build(chatsFromConfig(config.store, texts).pipe(Layer.provide(credentialsFromEnv())))
-    // From here the guard is held, and its loss may come at any time: in
+    const store = yield* Layer.build(chatsFromConfig(config.store, texts, Console.error(WAITING)).pipe(Layer.provide(credentialsFromEnv())))
+    // From here the lease is held, and its loss may come at any time: in
     // the bind (a lookup of the host's name may take long), in the build
     // of the stack, or while the host serves. So the start and the watch
     // race: the first to end ends the other. At the loss the line comes at
@@ -310,7 +322,7 @@ export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never
       return yield* Effect.never
     })
     const watch = Effect.gen(function*() {
-      const lost = yield* Effect.flip(Context.get(store, Guard).lost)
+      const lost = yield* Effect.flip(Context.get(store, Lease).lost)
       yield* lines.withPermit(Ref.set(gone, true).pipe(Effect.andThen(Console.error("everchat host: " + lost.message))))
       yield* Effect.sync(seams.limit)
       return yield* lost
@@ -327,15 +339,15 @@ const reason = (cause: Cause.Cause<unknown>): string => {
 
 // The process, with `argv`'s one argument, the config file's path, and
 // `seams` (a test's program gives its own); its code by
-// `BunRuntime.runMain`: 1 at a failed start or at the guard's loss, 130 at
+// `BunRuntime.runMain`: 1 at a failed start or at the lease's loss, 130 at
 // SIGINT or SIGTERM.
 export const run = (argv: ReadonlyArray<string>, seams: Seams = SEAMS): void => {
   const file = argv[2]
   const program = file === undefined || argv.length !== 3
     ? Console.error("everchat host: give one argument, the path of the config file").pipe(Effect.andThen(Effect.fail("usage")))
     : hosting(file, seams).pipe(
-      // The loss of the guard was told at once (`hosting`).
-      Effect.tapCause((cause) => (Cause.hasInterruptsOnly(cause) || Cause.squash(cause) instanceof GuardLost ? Effect.void : Console.error("everchat host: " + reason(cause))))
+      // The loss of the lease was told at once (`hosting`).
+      Effect.tapCause((cause) => (Cause.hasInterruptsOnly(cause) || Cause.squash(cause) instanceof LeaseLost ? Effect.void : Console.error("everchat host: " + reason(cause))))
     )
   BunRuntime.runMain(program.pipe(Effect.provide(BunServices.layer)), { disableErrorReporting: true })
 }

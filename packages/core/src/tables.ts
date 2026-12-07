@@ -118,6 +118,10 @@ export interface Table {
   readonly deletes: "yes" | "no" | "with parent"
   // SQLite: a table with no rowid (its key is the row's place).
   readonly rowid: boolean
+  // Whether only the hosted schema (MariaDB's) has the table: the local
+  // file has no such table (`@everchat/sqlite/schema` leaves it out), and
+  // its mark does not change with it. None: both have it.
+  readonly hosted?: true
 }
 
 // The columns
@@ -587,6 +591,25 @@ export const TABLES = [
     ],
     deletes: "yes",
     rowid: true
+  },
+  {
+    name: "everchat_lease",
+    purpose: "The lease of the deployment, one row: the one process that may write, its epoch, and until when (ms, the database's clock).",
+    // The one row, `id` 1, is the administrator's seed
+    // (schema/mariadb-admin/seed.sql): the store's user has no insert.
+    columns: [
+      column("id", INT8),
+      column("owner", varchar(64, true), CHANGES),
+      column("epoch", INT64, { check: { min: 0 }, changes: true }),
+      column("until", INT64, CHANGES)
+    ],
+    primary: ["id"],
+    unique: [],
+    indexes: [],
+    references: [],
+    deletes: "no",
+    rowid: true,
+    hosted: true
   }
 ] as const satisfies ReadonlyArray<Table>
 

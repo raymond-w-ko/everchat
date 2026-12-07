@@ -1,6 +1,6 @@
 // The store on MariaDB
 // ====================
-// MariaDB's dialect of the shared store (`mariadbDialect(guard)`, a
+// MariaDB's dialect of the shared store (`mariadbDialect(lease)`, a
 // `Dialect` of `@everchat/sqlite/sql`) and the layers of the tag `Chats`
 // over it: the shared store's statements, with MariaDB's own words where
 // the two databases differ, over the store's client (`./session`). MariaDB
@@ -9,20 +9,22 @@
 //
 // The layers:
 //
-// - `chatsLayer(options, texts)`, the product's: the driver's client
-//   (`./client`), the store's client over it (`./session`), then, at its
-//   build and in this order, the start's check of the schema against
-//   `texts` (`./check`: the tables' files, the kinds, the binary log),
-//   which fails the build with `WrongSchema` and every difference, and the
-//   guard (`./guard`), which fails it with `GuardTaken` while another
-//   process serves the schema. Then `Chats`, and the `Guard` with it, so
-//   that a host can end at its loss (`Guard.lost`).
-// - `chatsFromConfig(config, texts)`: the same from the config
+// - `chatsLayer(options, texts, holding)`, the product's: the driver's
+//   client (`./client`), the store's client over it (`./session`), then,
+//   at its build and in this order, the start's check of the schema
+//   against `texts` (`./check`: the tables' files, the kinds, the binary
+//   log), which fails the build with `WrongSchema` and every difference,
+//   and the lease (`./lease`), taken on a client of one connection of its
+//   own: the build waits while another process holds it, and fails with
+//   `LeaseMissing` when its row is not there. Then `Chats`, and the
+//   `Lease` with it, so that a host can end at its loss (`Lease.lost`).
+// - `chatsFromConfig(config, texts, waiting)`: the same from the config
 //   (`./config`): the user and the password from `Credentials`, the
-//   certificate authorities' file read by `FileSystem`.
-// - `chatsLayerNoDatabase`: `Chats` over the `SqlClient` and the `Guard` in
-//   the context, with no check: for the tests and the comparison of the two
-//   stores, which make their schemas from the files.
+//   certificate authorities' file read by `FileSystem`, the lease's times.
+// - `chatsLayerNoDatabase`: `Chats` over the `SqlClient` and the `Lease` in
+//   the context, with no check and no take: for the tests and the
+//   comparison of the two stores, which make their schemas from the files
+//   and set the lease's row by hand.
 //
 // The dialect's rules (the package's `AGENTS.md`, "The store on MariaDB"):
 //
@@ -44,12 +46,14 @@
 //   values matches its row, changes none, and is no insert.
 // - `version`: none. `Reads.version` is SQLite's `data_version`; MariaDB has
 //   no such number, and the store fails with a `StoreError`.
-// - `ownerLive`: the opposite of the guard's `held` (`./guard`). While this
-//   process holds the guard, it is the one process on the schema, and a
-//   launch that is not ended is of a process that is gone: `open` closes it
-//   as a crash and takes the chat, with no probe of a pid or a host. When
-//   the guard is not held (its connection lost), such a launch is refused
-//   as live (`LaunchLive`), and the chat is not taken.
+// - `ownerLive`: false, with no probe of a pid or a host. It is asked only
+//   in the launch's transaction, whose first statement is the fence: a
+//   launch that gets there holds the lease to its commit (the fence's
+//   shared lock), so it is the one process that may write, and a launch
+//   that is not ended is of a process that may not (a crash, or a holder
+//   that lost the lease): `open` closes it as a crash and takes the chat.
+//   Only the holder of the lease closes a launch so; a process that lost
+//   it fails at the fence before.
 // - `snapshotBegin`: `set transaction isolation level repeatable read;
 //   start transaction read only`, two statements in one text. The session
 //   reads at READ COMMITTED (`./session`), where each statement of a
@@ -58,14 +62,18 @@
 //   that the next event gives again. `set transaction` without `session`
 //   holds for the next transaction alone, so the writes stay at READ
 //   COMMITTED; the snapshot's state is that of its first read.
-// - `beforeWrite`: with a chat, one statement, the first of each write's
-//   transaction, which locks the chat's row by its id and its tenant
-//   (` for update`); with no such row it fails with a `StoreError`, and the
-//   write writes nothing. So the writes of one chat run one after another,
-//   and each reads, after its lock, what the one before committed.
-//   With null (the launch's transaction of `open`, `Chats.make`): no
-//   statement yet. The lease's epoch, read by a locking read, comes here
-//   with the lease (a later batch), before the chat's lock.
+// - `beforeWrite`: first the lease's fence (`Lease.fence`, `./lease`), the
+//   first statement of each write's transaction, with or without a chat:
+//   a locking read of the lease's row (`lock in share mode`); when the row
+//   is not this process's holding, or the lease was lost or released
+//   before, the write fails with a `StoreError` (op `lease`) whose cause is
+//   `LeaseLost`, writes nothing, and the lease is lost (`Lease.lost`).
+//   Then, with a chat, the statement that locks the chat's row by its id
+//   and its tenant (` for update`); with no such row it fails with a
+//   `StoreError`, and the write writes nothing. So the writes of one chat
+//   run one after another, and each reads, after its lock, what the one
+//   before committed. With null (the launch's transaction of `open`,
+//   `Chats.make`): the fence alone.
 //
 // An id: the schema holds an id's 16 bytes (`varbinary(16)` with a check
 // of its length, which refuses a short one; `binary(16)` would pad it with
@@ -80,8 +88,8 @@ import { chatsOf, type Dialect, only } from "@everchat/sqlite/sql"
 import { check, type WrongSchema } from "./check.ts"
 import { client, type Options, POOL } from "./client.ts"
 import { type Config, Credentials, type CredentialsFailed } from "./config.ts"
-import { Guard, type GuardTaken, takeGuard } from "./guard.ts"
-import { errnoOf, sessionOver } from "./session.ts"
+import { Lease, type LeaseMissing, statements, takeLease, type Timing, TIMING } from "./lease.ts"
+import { errnoOf, matched, session, sessionOver } from "./session.ts"
 
 // The text after the select of the chat's row that locks it.
 const FOR_UPDATE = " for update"
@@ -104,20 +112,8 @@ const pickRows = (sql: SqlClient.SqlClient, { effort, model, speed, vendor }: Pi
     select id from everchat_pick
     where vendor = ${vendor} and model = ${model} and effort = ${effort} and speed = ${speed}`
 
-// The rows that an update's key matched: the driver's `affectedRows`,
-// which counts them under the client's flag `FOUND_ROWS` (mysql2's default).
-const matched = (header: unknown): Effect.Effect<number> => {
-  const count = typeof header === "object" && header !== null && "affectedRows" in header ? header.affectedRows : undefined
-  return typeof count === "number" ? Effect.succeed(count) : Effect.die(new Error("the driver gave no count of an update's rows"))
-}
-
-// The error that the store logs when its guard is not held.
-const notHeld = Effect.logError("the guard of this process is not held: a launch that is not ended is taken as live").pipe(
-  Effect.annotateLogs("source", "mariadb")
-)
-
-// MariaDB's dialect, with the guard of this process.
-export const mariadbDialect = (guard: typeof Guard.Service): Dialect => ({
+// MariaDB's dialect, with the lease of this process.
+export const mariadbDialect = (lease: typeof Lease.Service): Dialect => ({
   pickOf: (sql, pick) =>
     Effect.gen(function*() {
       const have = (yield* pickRows(sql, pick))[0]
@@ -143,51 +139,67 @@ export const mariadbDialect = (guard: typeof Guard.Service): Dialect => ({
         cause: new Error("the store on MariaDB has no version number: SQLite's data_version has no counterpart there")
       })
     ),
-  // No probe: the guard decides whether a launch's process is gone.
-  ownerLive: () =>
-    Effect.flatMap(guard.held, (held) => (held ? Effect.succeed(false) : Effect.as(notHeld, true))),
+  // No probe: the launch's transaction passed the fence first, so this
+  // process holds the lease, and a launch that is not ended is of a
+  // process that may no longer write.
+  ownerLive: () => Effect.succeed(false),
   snapshotBegin: "set transaction isolation level repeatable read; start transaction read only",
   beforeWrite: (sql, bound) =>
-    bound === null
-      ? Effect.void
-      : Effect.gen(function*() {
-        const rows = yield* sql<{ id: number }>`
-          select id from everchat_chat where id = ${bound.chat} and tenant = ${bound.tenant}${sql.literal(FOR_UPDATE)}`
-        if (rows.length === 0) {
-          return yield* new StoreError({ op: "lock", cause: new Error("the chat is not there: its row is gone") })
-        }
-      })
+    Effect.gen(function*() {
+      yield* lease.fence(sql).pipe(
+        Effect.catchTag("LeaseLost", (lost) => Effect.fail(new StoreError({ op: "lease", cause: lost })))
+      )
+      if (bound === null) return
+      const rows = yield* sql<{ id: number }>`
+        select id from everchat_chat where id = ${bound.chat} and tenant = ${bound.tenant}${sql.literal(FOR_UPDATE)}`
+      if (rows.length === 0) {
+        return yield* new StoreError({ op: "lock", cause: new Error("the chat is not there: its row is gone") })
+      }
+    })
 })
 
-// The tag `Chats` over the `SqlClient` and the `Guard` in the context, with
-// no start's check.
-export const chatsLayerNoDatabase: Layer.Layer<Chats, never, SqlClient.SqlClient | Guard> = Layer.effect(
+// The tag `Chats` over the `SqlClient` and the `Lease` in the context, with
+// no start's check and no take: the lease is the caller's (a test's, which
+// sets the row by hand, `holding` of `./lease`).
+export const chatsLayerNoDatabase: Layer.Layer<Chats, never, SqlClient.SqlClient | Lease> = Layer.effect(
   Chats,
   Effect.gen(function*() {
     const sql = yield* SqlClient.SqlClient
-    const guard = yield* Guard
-    return chatsOf(sql, mariadbDialect(guard))
+    const lease = yield* Lease
+    return chatsOf(sql, mariadbDialect(lease))
   })
 )
 
+// What the product's layer takes beside the server's options: the lease's
+// times (`TIMING` of `./lease` by default), and what it runs once while
+// another process holds the lease (the host's line that it waits).
+export interface Holding {
+  readonly timing?: Timing | undefined
+  readonly waiting?: Effect.Effect<void> | undefined
+}
+
 // The tag `Chats` over the server of `options`, the product's: the start's
 // check of the schema against `texts` (each table's file, by its name),
-// then the guard of `options.schema`, then `Chats`. It gives the guard too,
-// so that a host can end at its loss (`Guard.lost`). The pool has
-// `options.pool` connections for the store, and one more, the guard's. Its
-// build fails with the client's `SqlError`, `WrongSchema` or `GuardTaken`.
+// then the lease, taken on a connection of its own (a pool of one, so that
+// no write of the store holds a renew back): the build waits while another
+// process holds it. Then `Chats`, and the `Lease` with it, so that a host
+// can end at its loss (`Lease.lost`). Its build fails with the client's
+// `SqlError`, `WrongSchema` or `LeaseMissing`.
 export const chatsLayer = (
   options: Options & { readonly schema: string },
-  texts: Readonly<Record<string, string>>
-): Layer.Layer<Chats | Guard, SqlError.SqlError | WrongSchema | GuardTaken> =>
+  texts: Readonly<Record<string, string>>,
+  holding: Holding = {}
+): Layer.Layer<Chats | Lease, SqlError.SqlError | WrongSchema | LeaseMissing> =>
   Layer.effectContext(
     Effect.gen(function*() {
       const sql = yield* SqlClient.SqlClient
       yield* check(texts)
-      const guard = yield* takeGuard(options.schema)
-      return Context.make(Chats, chatsOf(sql, mariadbDialect(guard))).pipe(Context.add(Guard, guard))
+      const timing = holding.timing ?? TIMING
+      const own = yield* Layer.build(session({ ...options, pool: 1 }))
+      const lease = yield* takeLease(statements(Context.get(own, SqlClient.SqlClient), timing.time), timing, holding.waiting)
+      return Context.make(Chats, chatsOf(sql, mariadbDialect(lease))).pipe(Context.add(Lease, lease))
     })
-  ).pipe(Layer.provide(sessionOver), Layer.provide(client({ ...options, pool: (options.pool ?? POOL) + 1 })))
+  ).pipe(Layer.provide(sessionOver), Layer.provide(client({ ...options, pool: options.pool ?? POOL })))
 
 // The certificate authorities' file of a config could not be read. It
 // names the field and the platform's reason, never the path or the text.
@@ -199,23 +211,26 @@ export class CaUnreadable extends Schema.TaggedError<CaUnreadable>()("CaUnreadab
   }
 }
 
-// The tags `Chats` and `Guard` from a config (`./config`): `chatsLayer` over its server,
-// its schema and its pool, with the user and the password of
-// `Credentials`, and with the text of its certificate authorities' file,
-// when it names one, read by `FileSystem`.
+// The tags `Chats` and `Lease` from a config (`./config`): `chatsLayer`
+// over its server, its schema, its pool and its lease's times, with the
+// user and the password of `Credentials`, and with the text of its
+// certificate authorities' file, when it names one, read by `FileSystem`.
+// `waiting` runs once while another process holds the lease.
 export const chatsFromConfig = (
   config: Config,
-  texts: Readonly<Record<string, string>>
-): Layer.Layer<Chats | Guard, SqlError.SqlError | WrongSchema | GuardTaken | CredentialsFailed | CaUnreadable, Credentials | FileSystem.FileSystem> =>
+  texts: Readonly<Record<string, string>>,
+  waiting: Effect.Effect<void> = Effect.void
+): Layer.Layer<Chats | Lease, SqlError.SqlError | WrongSchema | LeaseMissing | CredentialsFailed | CaUnreadable, Credentials | FileSystem.FileSystem> =>
   Layer.unwrap(Effect.gen(function*() {
     const login = yield* (yield* Credentials).get
     const { server } = config
     const common = { user: login.user, password: login.password, schema: config.schema, pool: config.pool }
-    if ("socket" in server) return chatsLayer({ ...common, socket: server.socket }, texts)
+    const holding: Holding = { timing: config.lease, waiting }
+    if ("socket" in server) return chatsLayer({ ...common, socket: server.socket }, texts, holding)
     const path = server.tls.ca
     const fs = yield* FileSystem.FileSystem
     const ca = path === undefined
       ? undefined
       : yield* fs.readFileString(path).pipe(Effect.mapError((error) => new CaUnreadable({ reason: error.reason._tag })))
-    return chatsLayer({ ...common, host: server.host, port: server.port, tls: ca === undefined ? {} : { ca } }, texts)
+    return chatsLayer({ ...common, host: server.host, port: server.port, tls: ca === undefined ? {} : { ca } }, texts, holding)
   }))

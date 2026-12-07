@@ -8,7 +8,9 @@
 // another mark is refused (docs/design.md, "The database"). They are code,
 // so they are part of the executable.
 //
-// For each table of the description, in its order: its `create table`
+// For each table of the description, in its order, but a table of the
+// hosted schema only (`hosted`: the lease, which one process of a local
+// file does not need): its `create table`
 // (`strict`; `without rowid` for a table that has none), each column with
 // its type (`TYPES`), `not null`, its default and its checks; its primary
 // key, its references; then its unique keys and its indexes, each by its
@@ -119,7 +121,7 @@ const triggers = (one: Table): ReadonlyArray<string> => {
 const kinds = `insert into everchat_kind (id, name) values ${Object.entries(KINDS).map(([name, id]) => `(${id}, '${name}')`).join(", ")}`
 
 export const schema: ReadonlyArray<string> = [
-  ...TABLES.flatMap((one: Table) => [
+  ...TABLES.filter((one: Table) => one.hosted !== true).flatMap((one: Table) => [
     createTable(one),
     ...one.unique.map((key) => `create unique index ${key.name} on ${one.name} (${key.columns.join(", ")})`),
     ...one.indexes.map((key) => `create index ${key.name} on ${one.name} (${key.columns.join(", ")})`),

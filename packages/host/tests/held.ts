@@ -1,4 +1,4 @@
-// The hosted entry with its bind held, for the case "the guard lost in the
+// The hosted entry with its bind held, for the case "the lease lost in the
 // bind" of hosted.test.ts: the entry's own `run`, with two seams of its
 // own. The server's: it says "held: the bind is held" on the standard
 // error, then waits, and no interruption stops the wait (as a lookup of a

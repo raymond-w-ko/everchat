@@ -229,6 +229,7 @@ instead.
 | recipe | noun | What a chat keeps so that a load can make it again: rows and settings, never a value that a load cannot make again, such as a secret. A chat carries a recipe, not values. |
 | lease | noun | The row that names the one active process of a deployment. Each write transaction checks its epoch. A second process cannot write until it takes the lease, and then the first cannot write. |
 | epoch | noun | The number of a lease. It grows at each new holder; a write with an old epoch is refused. |
+| fence | noun | The check of the lease at the start of each write transaction on MariaDB: a read of the lease's row with a shared lock. A write of a process that does not hold the lease rolls back. The local build has none. |
 | product | noun | The other program whose schema on MariaDB holds EverChat's tables. |
 | stage | noun | One copy of a product, each with its own schema: `acme_dev`, `acme_qa`. A copy of EverChat's tables into a different stage is refused at the start until an administrator clears it. |
 | schema | noun | The definitions of EverChat's tables: one for all builds. On MariaDB, also the named set of tables of a product, which holds EverChat's tables. |

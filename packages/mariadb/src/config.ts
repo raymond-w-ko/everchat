@@ -20,6 +20,12 @@
 //   schema   the schema's name: 1 to 64 letters, digits or `_`
 //   pool     the most connections of the store, a whole number from 1 to
 //            `POOL_MAX`
+//   lease    optional: the lease's times in ms (`./lease`, `Timing`; none:
+//            its `TIMING`, 30 s renewed every 5 s, a take tried every 1 s):
+//            { time, renew, wait }, each a whole number, `time` from 1,000
+//            to 600,000, `renew` from 100 to half of `time`, `wait` from
+//            50 to 60,000. The lease's own connection is one more than
+//            `pool`.
 //
 // TLS over TCP is always on and always verified: the server's certificate
 // must chain to a certificate authority and name the host (`./client`).
@@ -35,6 +41,7 @@
 // caller that read them itself.
 
 import { Context, Effect, Layer, type Redacted, Schema, SchemaIssue } from "effect"
+import type { Timing } from "./lease.ts"
 
 // The most connections of a pool.
 export const POOL_MAX = 256
@@ -74,10 +81,20 @@ const ServerSchema = Schema.Struct({
   }))
 }))
 
+const between = (minimum: number, maximum: number) =>
+  Schema.Int.check(Schema.isBetween({ minimum, maximum }, { message: `Expected a whole number from ${minimum} to ${maximum}` }))
+
+const LeaseSchema = Schema.Struct({
+  time: between(1_000, 600_000),
+  renew: between(100, 300_000),
+  wait: between(50, 60_000)
+}).check(Schema.makeFilter((lease) => (lease.renew * 2 <= lease.time ? undefined : { path: ["renew"], issue: "Expected at most half of time" })))
+
 const ConfigSchema = Schema.Struct({
   server: ServerSchema,
   schema: Schema.String.check(Schema.makeFilter((name) => (SCHEMA_NAME.test(name) ? undefined : "Expected 1 to 64 letters, digits or _"))),
-  pool: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: POOL_MAX }, { message: `Expected a whole number from 1 to ${POOL_MAX}` }))
+  pool: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: POOL_MAX }, { message: `Expected a whole number from 1 to ${POOL_MAX}` })),
+  lease: Schema.optionalKey(LeaseSchema)
 })
 
 // A server as the config gives it.
@@ -89,6 +106,7 @@ export interface Config {
   readonly server: ConfigServer
   readonly schema: string
   readonly pool: number
+  readonly lease?: Timing | undefined
 }
 
 // The config could not be used. Each fault is one line: the field's path
@@ -137,11 +155,11 @@ const line = (path: ReadonlyArray<PropertyKey>, what: string) => (path.length ==
 export const decodeConfig = (input: unknown, at: ReadonlyArray<string> = []): Effect.Effect<Config, ConfigRefused> => {
   const decoded = Schema.decodeUnknownExit(ConfigSchema)(input, { errors: "all", onExcessProperty: "error" })
   if (decoded._tag === "Success") {
-    const { pool, schema, server } = decoded.value
+    const { lease, pool, schema, server } = decoded.value
     const made: ConfigServer = server.socket !== undefined
       ? { socket: server.socket }
       : { host: server.host!, port: server.port!, tls: server.tls!.ca === undefined ? {} : { ca: server.tls!.ca } }
-    return Effect.succeed({ server: made, schema, pool })
+    return Effect.succeed(lease === undefined ? { server: made, schema, pool } : { server: made, schema, pool, lease: { time: lease.time, renew: lease.renew, wait: lease.wait } })
   }
   const error = decoded.cause.reasons.find((reason) => reason._tag === "Fail")?.error
   const faults = error === undefined

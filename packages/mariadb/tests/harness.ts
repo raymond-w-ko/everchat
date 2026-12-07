@@ -18,8 +18,11 @@
 //   defect, as on SQLite. `withChats`: the tag `Chats` over the place.
 //   `withReads`: `Chats.reads` of the place's one chat; with none, a
 //   `StoreError` (op `open`), as SQLite's reads. `alive` is not read: the
-//   store on MariaDB has no probe of a pid; its guard is `HELD`, so its
-//   `ownerLive` is false.
+//   store on MariaDB has no probe of a pid; its `ownerLive` is false.
+// - The lease: each place's making sets the lease's row (the seed's) to
+//   the harness's holding (`OWNER`, `EPOCH`, `until` far ahead), and each
+//   store's layer has that holding (`HELD`), with the real fence: every
+//   write of the suites runs its locking read of the row first.
 // - The store's layers connect as the store's user (`USER` of
 //   `./server.ts`), with the rights of `schema/mariadb-admin/grants.sql`,
 //   which each place's making runs; `rows`, `write` and `copy` as root.
@@ -69,18 +72,29 @@ import { SqlClient, type SqlConnection } from "effect/sql"
 import { Chats, type Options, Reads, Store, StoreError } from "@everchat/core/store"
 import { type Harness, options } from "@everchat/sqlite/contract/harness"
 import { uuidText } from "@everchat/sqlite/sql"
-import { Guard } from "../src/guard.ts"
+import { holding, Lease } from "../src/lease.ts"
 import { chatsLayerNoDatabase } from "../src/mariadb.ts"
 import { SESSION, session } from "../src/session.ts"
 import { TABLES } from "../src/tables.ts"
 import { grants, seed, texts } from "./schema.ts"
 import { PASSWORD, type Server, USER } from "./server.ts"
 
-// The guard of a store's layer of the harness: held. A place is a schema of
-// its own, and the suites open a place's reads inside its store (two
-// layers at once), which the real guard (`../src/guard.ts`, one process
-// for each schema) would refuse; its own tests prove it.
-export const HELD = Layer.succeed(Guard, Guard.of({ held: Effect.succeed(true), lost: Effect.never }))
+// The holding of the lease of every place of the harness, which its
+// making writes in the lease's row: a place is a schema of its own, and
+// the suites open a place's reads inside its store (two layers at once),
+// which a take for each layer (`takeLease`, one process at a time) would
+// make wait; the lease's own tests prove the take.
+export const OWNER = "harness"
+export const EPOCH = 1
+// The lease's `until` of a place: far ahead (ms).
+export const FAR = 9_000_000_000_000_000
+
+// The lease of a store's layer of the harness: the holding of `OWNER` and
+// `EPOCH`, with the real fence, and no renew.
+export const HELD = Layer.effect(Lease, Effect.map(holding(OWNER, EPOCH), (held) => held.lease))
+
+// The statement that gives a place's lease to the harness's holding.
+export const HOLD = `update everchat_lease set owner = '${OWNER}', epoch = ${EPOCH}, until = ${FAR} where id = 1`
 
 // The tenant of a place's first launch, as the local file's is made once.
 export const TENANT = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c"
@@ -153,7 +167,10 @@ export const mariadbHarness = () => {
         throw new Error(`The file of ${table} failed in the schema ${name}: ${String(cause)}`)
       }
     }
-    if (seeded) await statement(root, seed())
+    if (seeded) {
+      await statement(root, seed())
+      await statement(root, HOLD)
+    }
     await statement(root, grants())
   }
 

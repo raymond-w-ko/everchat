@@ -16,9 +16,10 @@
 -- shared lists and the approvals are kept for ever, and a delete of a
 -- tenant, a chat, a launch, a head, a turn, a call or an image would
 -- reach them through a cascade. Without delete, no `replace` either. An
--- update is a right on the columns that change only, on the seven tables
+-- update is a right on the columns that change only, on the eight tables
 -- whose rows change: no update moves a row to another chat or changes its
--- key, and the others refuse every update.
+-- key, and the others refuse every update. The lease's one row is the
+-- seed's (seed.sql): the user reads it and updates it, and inserts none.
 grant select, insert on everchat_tenant to everchat;
 grant select, insert on everchat_pick to everchat;
 grant select on everchat_kind to everchat;
@@ -38,3 +39,4 @@ grant select, insert, delete on everchat_log to everchat;
 grant select, insert on everchat_event to everchat;
 grant select, insert, update (status, who, answer, answered, output, ended, msg, updated) on everchat_approval to everchat;
 grant select, insert, update (due, slot, pending, missed, fired, last_turn, settled, failed, stopped, why, stop_call, updated) on everchat_wake to everchat;
+grant select, update (owner, epoch, until) on everchat_lease to everchat;

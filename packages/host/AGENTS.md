@@ -14,17 +14,28 @@ every file, and says why the package is there ("Be modular").
   tests: `src/main.test.ts` (no server), and `tests/hosted.test.ts`.
 - `packages/host/tests/held.ts`: the entry (its `run`) with its bind held
   until its standard input gives a line or ends, and with no interruption
-  of that wait (as a lookup of a host's name), for the case of the guard
+  of that wait (as a lookup of a host's name), for the case of the lease
   lost in the bind; it says on the standard error when the bind is held
   and when the bound on the end starts (`Seams` of `main.ts`).
 - `packages/host/tests/hosted.test.ts`: the hosted entry end to end, as a
   process, on a private MariaDB server: a keyed send, a restart and the
   replay with two tenants, each event's text its own tenant's; two
-  processes on one schema; the guard lost (root kills the first host's
-  guard connection: the first says so and exits with code 1, a send after
-  that line is refused and writes nothing, a second starts); the guard lost
-  in the bind (`tests/held.ts`); a port that is taken. A turn's end is
-  awaited by R5's `wait`, with no fixed sleep. It
+  processes on one schema (the second waits for the lease, says so once,
+  and serves nothing; after a SIGKILL of the first it takes the lease and
+  closes the dead launch as a crash); a host paused (SIGSTOP) past its
+  lease with a turn in flight (a second takes it at epoch 2 and writes;
+  the first resumes, writes nothing more, its unload included, and exits
+  with code 1); a take that waits for a write in flight (root holds the
+  chat's row inside the write, after the fence); the writes of two chats
+  at the same time; the hand-over at SIGTERM (the second serves within
+  2 s, both launches end as `exit`, the lease released); the lease lost
+  (root gives it to another owner: the first says so and exits with code
+  1, a send after that line is refused and writes nothing, a second
+  takes it); the lease lost in the bind (`tests/held.ts`); a port that is
+  taken (the lease released). The orders come from signals and from rows
+  that root holds, not from timers; the fake vendor holds one answer
+  until the case lets it go. A turn's end is awaited by R5's `wait`, with
+  no fixed sleep. It
   is a file of the MariaDB tier (`mariadb_more` of the `justfile`), and it
   skips with no `EVERCHAT_MARIADB`. `just alone
   packages/host/tests/hosted.test.ts` runs it on the servers of the depth;
@@ -62,16 +73,24 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   a failed start (code 1) or its diagnostics on the standard error. A
   failure to listen names the field `listen.host`, the port and the
   platform's code (such as `EADDRINUSE`), never the host or the platform's
-  message. A second process on the same schema does not start (the guard).
-- Its end: SIGINT or SIGTERM (code 130), or the loss of the guard
-  (`Guard.lost` of `@everchat/mariadb/guard`: its connection ended, or a
-  check of the lock failed or did not answer). At the loss it prints
-  `everchat host: the lock everchat-<schema> is lost (...)` at once, the
-  scope closes (`serve`'s end: no request is given to a route from its first
-  step; each loaded chat unloaded), and the process exits with code 1; a
-  store that does not answer cannot hold it longer than `END_MAX` (10 s).
-  The watch of the loss starts when the guard is taken, and races the rest
-  of the start (the bind, the stack, `serve`): a loss before the address is
+  message. A second process on the same schema waits for the lease
+  (`@everchat/mariadb/lease`): it prints `everchat host: another process
+  holds the lease: this one waits for it, and serves nothing before` once,
+  and does not listen before it holds the lease.
+- Its end: SIGINT or SIGTERM (code 130): the scope closes, `serve`'s end
+  unloads each chat, then the lease is released (`until` the database's
+  now), so a process that waits takes it at its next try. That is the
+  hand-over of a rolling deploy. Or the loss of the lease (`Lease.lost`: a
+  renew found it taken or ended, no renew passed before its end, or a
+  write's fence found it not this process's). At the loss it prints
+  `everchat host: the lease of epoch <n> is lost (...): this process may
+  no longer write, and stops` at once, the scope closes (`serve`'s end: no
+  request is given to a route from its first step; each loaded chat
+  unloaded), and the process exits with code 1; a store that does not
+  answer cannot hold it longer than `END_MAX` (10 s). From the loss on,
+  the fence refuses each write, the unload's too, with no statement. The
+  watch of the loss starts when the lease is taken, and races the rest of
+  the start (the bind, the stack, `serve`): a loss before the address is
   printed gives the same line, no address, the bound at once, and code 1.
 
 ## Its check

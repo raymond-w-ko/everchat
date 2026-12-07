@@ -17,3 +17,12 @@ from (
   union all select 8, 'wake'
 ) as seed
 where not exists (select 1 from everchat_kind as kind where kind.id = seed.id or kind.name = seed.name);
+
+-- The one row of the lease of the deployment, `everchat_lease`: id 1, no
+-- owner, epoch 0, and until 0, so that the first process takes it at once
+-- (epoch 1). The store's user may not insert it (it updates the row only:
+-- grants.sql). It can run again: it adds the row only when the table has
+-- none, and changes no row that is there.
+insert into everchat_lease (id, owner, epoch, until)
+select 1, '', 0, 0 from dual
+where not exists (select 1 from everchat_lease);

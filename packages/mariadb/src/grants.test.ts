@@ -61,8 +61,13 @@ const UPDATES: Readonly<Record<string, ReadonlyArray<string>>> = {
   everchat_call: ["status", "output", "size", "shown", "pgid", "ended"],
   everchat_view: ["parts", "batch", "updated"],
   everchat_approval: ["status", "who", "answer", "answered", "output", "ended", "msg", "updated"],
-  everchat_wake: ["due", "slot", "pending", "missed", "fired", "last_turn", "settled", "failed", "stopped", "why", "stop_call", "updated"]
+  everchat_wake: ["due", "slot", "pending", "missed", "fired", "last_turn", "settled", "failed", "stopped", "why", "stop_call", "updated"],
+  everchat_lease: ["owner", "epoch", "until"]
 }
+
+// The tables with no insert: the kinds and the lease, whose rows are the
+// seed's.
+const NO_INSERT = ["everchat_kind", "everchat_lease"]
 
 // The one table with delete.
 const DELETES = ["everchat_log"]
@@ -115,7 +120,7 @@ for (const server of PATHS) {
       }
     }
 
-    test("the store's user: the start's check passes; each table can be read; each but the kinds takes an insert's right; each column of UPDATES can be updated, and the old diagnostics deleted", async () => {
+    test("the store's user: the start's check passes; each table can be read; each but the kinds and the lease takes an insert's right; each column of UPDATES can be updated, and the old diagnostics deleted", async () => {
       const got = await asUser((sql) =>
         Effect.gen(function*() {
           const user = (yield* sql.unsafe<{ user: string }>("select current_user() as user"))[0]?.user
@@ -133,7 +138,7 @@ for (const server of PATHS) {
       expect(got.user).toBe(`${USER}@%`)
       expect(got.checked).toBe("ok")
       expect(got.reads).toEqual(TABLES.map((table): Array<string | number> => [table, "ok"]) as typeof got.reads)
-      expect(got.inserts).toEqual(TABLES.map((table): Array<string | number> => [table, table === "everchat_kind" ? 1142 : "ok"]) as typeof got.inserts)
+      expect(got.inserts).toEqual(TABLES.map((table): Array<string | number> => [table, NO_INSERT.includes(table) ? 1142 : "ok"]) as typeof got.inserts)
       expect(got.updates).toEqual(Object.keys(UPDATES).map((table) => [table, "ok"]))
       expect(got.deleted).toBe("ok")
     }, SLOW)
@@ -155,7 +160,8 @@ for (const server of PATHS) {
             "update everchat_call set fn = fn where false",
             "update everchat_view set chat = chat, name = name where false",
             "update everchat_approval set input = input where false",
-            "update everchat_wake set text = text where false"
+            "update everchat_wake set text = text where false",
+            "update everchat_lease set id = id where false"
           ], (text) => Effect.map(run(text), (code) => [text, code]))
           const deletes = yield* Effect.forEach(TABLES.filter((table) => !DELETES.includes(table)), (table) =>
             Effect.map(run(`delete from ${table} where false`), (code) => [table, code]))

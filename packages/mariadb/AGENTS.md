@@ -1,10 +1,10 @@
 `packages/mariadb/` (`@everchat/mariadb`): the store on MariaDB, for a hosted
 deployment (`docs/design.md`, "The database"). Today it holds the config
 of the store and the interface of its credentials, the driver's client (a
-socket, or TCP with verified TLS), the store's client over it, the guard
-of one process for each schema, the store on MariaDB (its dialect of the
-shared store and the layers of `Chats`, the product's with the start's
-check and the guard), the list of the schema's tables and the start's check
+socket, or TCP with verified TLS), the store's client over it, the lease
+of the deployment with its fence of every write, the store on MariaDB (its
+dialect of the shared store and the layers of `Chats`, the product's with
+the start's check and the lease), the list of the schema's tables and the start's check
 of a schema against its files; the schema itself and the rights of its
 user are `schema/mariadb/` and `schema/mariadb-admin/` at the root ("The
 schema's files", "The rights"). The hosted entry that serves it is
@@ -46,38 +46,43 @@ the rules for every file.
   (each fault a field's path and what is wrong); `Credentials`, the
   interface of the user and the password, with `Credentials.fixed`, and its
   error `CredentialsFailed`.
-- `./guard` (`packages/mariadb/src/guard.ts`): the guard of one process for
-  each schema ("The guard"): `takeGuard(schema, watch)` and
-  `guardLayer(schema, watch)`, the tag `Guard` (`held`, `lost`), its errors
-  `GuardTaken` and `GuardLost`, `lockName`, `WAIT_TIMEOUT`, and the watch's
-  times (`Watch`, `WATCH`).
+- `./lease` (`packages/mariadb/src/lease.ts`): the lease of the deployment
+  ("The lease"): the tag `Lease` (`owner`, `epoch`, `fence(sql)`, `lost`),
+  `statements(sql, time)`, the take, the renew and the release on one
+  client (`Statements`), `takeLease(statements, timing, waiting)`, the
+  holding in the caller's scope, and `holding(owner, epoch)`, a holding
+  with no renew (the tests'); its errors `LeaseLost` (`epoch`, `how`) and
+  `LeaseMissing`; `ROW`, `NOW` (the database's time in ms) and the times
+  (`Timing`, `TIMING`).
 - `./session` (`packages/mariadb/src/session.ts`): `session(options)`, the
   store's client ("The store's client"): the layer of `effect`'s
   `SqlClient` alone, over `client(options)` with the same `Options`, through
   which every statement of the store goes; `sessionOver`, the same over the
-  driver's client in the context (the store's layer shares that pool with
-  the guard). It sets each connection's
+  driver's client in the context. It sets each connection's
   session, sends bytes as bytes and gives the errors the store's classes.
   Its constants: `SQL_MODE`, `SESSION` (the text that sets a session) and
   `CONSTRAINTS` (the errors that are a `ConstraintError`); `errnoOf(error)`
-  reads the server's number of an error under its reason.
+  reads the server's number of an error under its reason, and `matched(header)`
+  the count of the rows that an update matched.
 - `./store` (`packages/mariadb/src/mariadb.ts`): the store on MariaDB ("The
-  store on MariaDB"): `mariadbDialect(guard)`, MariaDB's `Dialect` of the
-  shared store (`@everchat/sqlite/sql`) with the guard of the process;
-  `chatsLayer(options, texts)`, the product's layer of the tags `Chats` and
-  `Guard` (a host ends at the guard's loss): the
-  driver's client, the store's client, then at its build the start's check
-  of the schema against `texts` (`WrongSchema`), then the guard of
-  `options.schema` (`GuardTaken`); `chatsFromConfig(config, texts)`, the
-  same from a `Config`, with `Credentials` and `FileSystem` (the
-  authorities' file; `CaUnreadable`); and `chatsLayerNoDatabase`, `Chats`
-  over the `SqlClient` and the `Guard` in the context, with no check, for
-  the tests and the comparison. No layer of `Store` or `Reads` for one chat
+  store on MariaDB"): `mariadbDialect(lease)`, MariaDB's `Dialect` of the
+  shared store (`@everchat/sqlite/sql`) with the lease of the process;
+  `chatsLayer(options, texts, holding)`, the product's layer of the tags
+  `Chats` and `Lease` (a host ends at the lease's loss): the driver's
+  client, the store's client, then at its build the start's check of the
+  schema against `texts` (`WrongSchema`), then the take of the lease on a
+  client of its own, one connection (`LeaseMissing` with no row), with the
+  times and the line of the wait of `holding` (`Holding`);
+  `chatsFromConfig(config, texts, waiting)`, the same from a `Config` (its
+  `lease`), with `Credentials` and `FileSystem` (the authorities' file;
+  `CaUnreadable`); and `chatsLayerNoDatabase`, `Chats` over the `SqlClient`
+  and the `Lease` in the context, with no check, for the tests and the
+  comparison. No layer of `Store` or `Reads` for one chat
   of a file: MariaDB serves only through `Chats`.
 - `./tables` (`packages/mariadb/src/tables.ts`): the maker of the
   schema's files from the one description of the tables
   (`@everchat/core/tables`, "The schema's files"). `TABLES`, the names of
-  the 19 tables, in the description's order (an order in which each
+  the 20 tables, in the description's order (an order in which each
   table's references are there before it), and their type `Table`;
   `TYPES`, each type of the description as MariaDB writes it; `OPTIONS`,
   the line of each table's options; `showCreate(table)`, the server's
@@ -108,17 +113,19 @@ the rules for every file.
   `Harness` of the store's contract on MariaDB, with `open(server)` and
   `close()` of the server that its new places are on ("The contract on
   MariaDB"). It makes a schema from `texts()`, `seed()` and `grants()`
-  itself, on its own connection. `HELD`, the layer of a guard that is held,
-  which its stores take (a place is a schema of its own, and the suites open
-  a place's reads inside its store).
+  itself, on its own connection, and gives the lease's row to the harness's
+  holding (`HOLD`: the owner `harness`, the epoch 1, an `until` far away).
+  `HELD`, the layer of that holding, which its stores take (a place is a
+  schema of its own, and the suites open a place's reads inside its store):
+  so every write of the suites passes the fence.
 - The tests of one module sit next to it, in `packages/mariadb/src/`; the
   helper's own tests are `packages/mariadb/tests/server.test.ts`. The tests
   of the schema's files are `packages/mariadb/src/tables.test.ts`, and those
   of the start's check `packages/mariadb/src/check.test.ts`, and those of
   the store's client `packages/mariadb/src/session.test.ts`, and those of
   the store `packages/mariadb/src/mariadb.test.ts`; the config's
-  `packages/mariadb/src/config.test.ts`, the guard's and the product's
-  layer's `packages/mariadb/src/guard.test.ts`, and the user's rights
+  `packages/mariadb/src/config.test.ts`, the lease's and its fence's
+  `packages/mariadb/src/lease.test.ts`, and the user's rights
   `packages/mariadb/src/grants.test.ts`. The store's contract
   runs on MariaDB in `packages/mariadb/src/store.test.ts` (the store's
   cases and the reads' cases) and `packages/mariadb/src/tenant.test.ts`
@@ -135,9 +142,8 @@ Each of these is a later bead of the plan of the store on MariaDB
   driver's client (`./client`) sets nothing of the session; the store's
   client (`./session`) sets it, and holds no SQL of the store and no
   dialect.
-- No lease yet, and no stage rule: the guard refuses a second process on
-  a schema at its start, and its watch ends a host that lost it ("The
-  guard"), but it fences no write.
+- No stage rule: one lease for each schema ("The lease"), so a stage of
+  its own is a schema of its own.
 - No implementation of `Credentials` that reads AWS Secrets Manager (a
   later task's): the hosted entry reads the environment in its place.
 
@@ -471,13 +477,12 @@ deployment's chats are made, opened and read on a MariaDB server through
   values is one update, leaves one row and gives no error.
 - **`version`** fails with a `StoreError` that says that the store on
   MariaDB has no such number (`Reads.version` is SQLite's `data_version`).
-- **`ownerLive`** is the opposite of the guard's `held` ("The guard"): while
-  the process holds its guard, it is the one process on the schema, so a
-  launch that is not ended is of a process that is gone, and `open` closes
-  it as a crash and takes the chat, with no probe of a pid or a host. When
-  the guard is not held (its connection lost), such a launch is refused as
-  live (`LaunchLive`: the host's `409 chat_elsewhere`), and the store logs
-  an error (`source` `mariadb`).
+- **`ownerLive`** is false, with no probe of a pid or a host: a launch that
+  is not ended is of a process that held the lease before, and `open`
+  closes it as a crash and takes the chat. Only the holder of the lease
+  does so: the launch's transaction of `open` begins with the fence ("The
+  lease"), so a process that does not hold it closes no launch, and its
+  `open` fails with a `StoreError` (op `lease`).
 - **`snapshotBegin`**, the text that begins a snapshot's transaction
   (`Reading.snapshot`), is `set transaction isolation level repeatable
   read; start transaction read only`. The session reads at READ COMMITTED,
@@ -489,14 +494,16 @@ deployment's chats are made, opened and read on a MariaDB server through
   snapshot's state is the one of its first read. The contract's case "a
   snapshot is one state of the database" commits a message between the
   snapshot's reads; with READ COMMITTED it fails on both versions.
-- **`beforeWrite`**, given a chat, is one statement, the first of each
-  write's transaction: `select id from everchat_chat where id = ? and
-  tenant = ? for update`, the lock of the chat's row by its id and its
-  tenant. With no such row it fails with a `StoreError` (op `lock`: the
-  chat is not there), and the write writes nothing. Given null (the
-  launch's transaction of `open`, and `Chats.make`) it sends no statement:
-  the lease's epoch, by a locking read, comes there with the lease, before
-  the chat's lock.
+- **`beforeWrite`** is the first statements of each write's transaction.
+  First the fence (`Lease.fence`, "The lease"): the lease's row, read with
+  a shared lock; when it is not this holding's, it fails with a
+  `StoreError` (op `lease`, its cause the `LeaseLost`), the transaction
+  rolls back, and the write writes nothing. Then, given a chat: `select id
+  from everchat_chat where id = ? and tenant = ? for update`, the lock of
+  the chat's row by its id and its tenant. With no such row it fails with
+  a `StoreError` (op `lock`: the chat is not there), and the write writes
+  nothing. Given null (the launch's transaction of `open`, and
+  `Chats.make`) it sends the fence alone.
 - **An id.** The schema holds an id's 16 bytes (`varbinary(16)` with a
   check of its length; "The schema's files"). The store's edge holds it
   first: `Chats.make`,
@@ -516,9 +523,6 @@ other, with no error of the server.
 
 What the first version does not have:
 
-- No lease: the guard refuses a second process at its start, and a
-  process that lost its guard takes no chat with an open launch; a process
-  that lost it still writes the chats that it holds.
 - No second run of a transaction after 1213, 1205 or a lost connection:
   the write fails with a `StoreError` whose cause holds the driver's
   error, and wrote nothing. A lock's wait is the server's
@@ -540,7 +544,11 @@ reads it, and it holds no secret. The form, each field required:
   certificate authorities (none: the system's list).
 - `schema`: the schema's name, 1 to 64 letters, digits or `_`.
 - `pool`: the most connections of the store, from 1 to `POOL_MAX` (256).
-  The pool has one connection more, the guard's.
+  The lease has one connection more, on a client of its own.
+- `lease`, optional: the lease's times in ms ("The lease"), `time` from
+  1,000 to 600,000, `renew` from 100 to 300,000 and at most half of `time`,
+  `wait` from 50 to 60,000, each a whole number. With none, `TIMING`: 30 s,
+  renewed every 5 s, a take tried every 1 s.
 
 TLS over TCP is always on and verified ("Files and entries", `./client`):
 `tls` is required with `host`, `tls: false` is refused, and a field that is
@@ -565,54 +573,95 @@ config: the credentials, the authorities' file (read by `FileSystem`;
 `CaUnreadable` names the field and the platform's reason), then
 `chatsLayer`.
 
-## The guard
+## The lease
 
-One process at a time serves a schema (G-lite: the lease of task G
-replaces it). `chatsLayer`, after the start's check, takes the server's
-named lock `everchat-<schema>` (`lockName`) with `get_lock(name, 0)`, on one
-connection of the pool that the guard keeps out of the pool for the
-layer's life, with its `wait_timeout` at the server's most (`WAIT_TIMEOUT`):
-the server would close an idle connection after its `wait_timeout`, and
-free the lock. When another connection holds the lock, the build fails with
-`GuardTaken`, and the process does not start. At the layer's end the guard
-frees the lock, then gives the connection back.
+One process at a time writes a schema (`docs/design.md`, Q22): the
+process that holds the lease. The table `everchat_lease` has one row
+(`id` 1, the seed's): `owner`, a random UUID of each start; `epoch`, one
+more at each take; `until`, the end of the holding, in ms of the
+database's clock. `NOW` is `cast(unix_timestamp(now(3)) * 1000 as
+signed)`: no clock of a machine decides. The statements
+(`src/lease.ts`, its head says each rule):
 
-`held`, on the guard's connection (`is_used_lock(name) =
-connection_id()`), uninterruptible (a kill that takes too long destroys
-the connection, and the lock), false on any failure, is what the dialect's
-`ownerLive` asks ("The store on MariaDB"): a launch that is not ended is
-taken as a crash only while the guard is held. A server that drops the
-guard's connection (a kill, a restart, a network fault) frees the lock;
-then the process takes no chat with an open launch, and a second process
-may start.
+- **take**, in one transaction on the lease's own connection: `update
+  everchat_lease set owner = ?, epoch = epoch + 1, until = NOW + ? where
+  id = 1 and (until <= NOW or owner = ?)`, then the epoch of the row of
+  this owner. No row matched: another process holds it (with no row at
+  all, `LeaseMissing`: the seed was not run). The take is tried every
+  `wait` until it passes; `waiting` (the host's line) runs once, at the
+  first that does not. The process serves nothing before. A take that
+  meets a lock's wait past the server's bound or a deadlock (1205, 1213)
+  is tried again.
+- **renew**, every `renew`: `update everchat_lease set until = NOW + ?
+  where id = 1 and owner = ? and epoch = ? and until > NOW`. No row
+  matched: the lease is lost (`LeaseLost`, `how` `renew`). A renew that
+  fails (a connection's error) or does not answer is tried again every
+  `wait`, until the time of the last renew that passed and `time` after
+  it (the `deadline`, on this machine's clock, before the database's
+  `until`): a hiccup of the database shorter than the lease's time does
+  not stop the work. At the deadline the lease is lost (`late`).
+- **release**, at the scope's end (after the host unloaded its chats):
+  `update everchat_lease set until = NOW where id = 1 and owner = ? and
+  epoch = ?`. The next process takes it at its next try. The fence of
+  this one refuses each write from then on (`released`, which is no
+  loss).
+- **fence**, the first statement of each write's transaction
+  (`beforeWrite`, "The store on MariaDB"): `select owner, epoch, until >
+  NOW as live from everchat_lease where id = 1 lock in share mode`. Not
+  this owner, not this epoch, or not live: the write rolls back, and
+  fails with a `StoreError` (op `lease`) whose cause is the `LeaseLost`
+  (`fence`), and the lease is lost. After a loss or a release, the fence
+  fails at once, with no statement.
 
-`lost` fails with `GuardLost` once the guard's watch sees the loss, and
-never ends before. The watch, a fiber of the guard's scope, sees it by the
-driver's connection's events `end` and `error` (`closed`: a kill, the
-server's end, a reset), by a check of `held` each `WATCH.every` (1 s) that
-answers false or fails (`check`), or by such a check that does not answer
-within `WATCH.within` (5 s; `slow`: a server that stopped, or a network that
-drops packets with no reset). At the loss the watch destroys the guard's
-connection's socket: the driver fails each statement that waits on it, and
-the scope's end does not wait on the server (no `release_lock` then: the
-server freed the lock, or frees it when it sees the end). `held` is then
-false with no statement. The hosted entry (`@everchat/host`) races its
-serving against `lost`, and exits at the loss. The guard fences no write
-between the loss and the moment the watch sees it: that is the lease's.
+Why a shared lock: a plain select reads the transaction's snapshot, which
+can be older than a take. The locking read sees the last committed row,
+and holds it to the write's commit. So a take, an update (an exclusive
+lock), waits for each write in flight, and each write that begins after
+the take reads the new epoch. Shared locks do not wait for each other, so
+the writes of different chats run at the same time. One rule of InnoDB to
+know: under READ COMMITTED an update skips a row that a write holds when
+the row's last committed version does not match its `where` (a
+semi-consistent read). So a take does not wait while the lease is live by
+its committed `until`; it waits for the writes in flight once the lease
+has ended.
 
-The guard reads the driver's own connection under a reserved one (the
-field `conn` of `@effect/sql-mysql2`'s connection, which its type does not
-name, and mysql2's `stream`); without them the take dies, so an upgrade of
-the driver that drops them fails every case of the guard.
+Every write of the store goes through `beforeWrite`, so every write is
+fenced: each member of `Store` (`writer`: a commit, a turn's start and
+end, the calls, the approvals, the wake-ups, the draft, the diagnostics'
+add and drop), the end of a launch (the scope's finalizer), the launch of
+`open` (with null, so a launch not ended is closed as a crash only by the
+holder) and `Chats.make` (with null). `src/writes.test.ts` pins every
+write statement, the lease's three among them.
 
-The cases: `src/guard.test.ts` (a second take refused, another schema's
-passing, the lock freed at the end and at a killed connection, the watch
-seeing a kill by the connection's events with no check, and a stopped
-server (SIGSTOP) by the check's bound, with a scope's end that does not
-wait on it; the layer's check before the guard, the takeover with the
-guard held and refused with it lost), and two processes in
-`packages/host/tests/hosted.test.ts` (a second host refused; a killed guard
-connection that ends the first host, and a second host that then starts).
+`lost` fails with `LeaseLost` at the loss, and never ends before (and not
+at a release). The hosted entry (`@everchat/host`) races its serving
+against it: it stops admitting work, ends the turns in flight, unloads,
+and exits with code 1.
+
+The guard of before (one connection's `get_lock` for each schema) is
+gone: the lease is the fence, and a guard would refuse to start the new
+process of a rolling deploy, which must wait for the lease instead.
+
+What the lease does not do: it does not take back a request that a turn
+sent to a vendor before the loss. It does not end a write's transaction
+that a stopped holder left open: a take waits for it until the server
+ends the holder's connection.
+
+The local build (SQLite) has no lease: its file has no table
+`everchat_lease` (the description's `hosted`), its dialect has no
+`beforeWrite`, and so its writes have no fence. One process writes a
+file: SQLite's own lock and the probe of the pid of a launch
+(`ownerLive`) keep it so.
+
+The cases: `src/lease.test.ts`. With no server, by a fake of the
+statements and the test's clock: the take waits and tells its line once;
+a hiccup is kept; the deadline loses it (`late`) and the fence then sends
+no statement; a renew that hangs; a renew of no row (`renew`); the release
+at the scope's end. On a server: the statements and their epochs; a write
+refused after another's take (`StoreError lease`, nothing written); a take
+that waits for a write in flight; two chats written at the same time; a
+holding of another owner refused. End to end, with two host processes,
+`packages/host/tests/hosted.test.ts` ("The hosted entry, end to end").
 
 ## The rights
 
@@ -625,6 +674,7 @@ no table that is not EverChat's). From `docs/schema.html`, section 1:
 | --- | --- |
 | `everchat_tenant`, `everchat_pick`, `everchat_head`, `everchat_turn_item`, `everchat_msg`, `everchat_image`, `everchat_msg_image`, `everchat_node`, `everchat_usage`, `everchat_event` | `select, insert` |
 | `everchat_kind` | `select` (the seed fills it) |
+| `everchat_lease` | `select, update (owner, epoch, until)` (the seed makes its one row) |
 | `everchat_log` | `select, insert, delete` (the old diagnostics at a launch) |
 | `everchat_chat` | `select, insert, update (pick, goal, draft, taken, seq, wakeups, updated)` |
 | `everchat_launch` | `select, insert, update (ended, why)` |
@@ -642,14 +692,14 @@ image) and no `replace` (it needs delete). The start's check needs
 
 `tests/server.ts` makes the user (`'everchat'@'%'`) on each private server,
 `tests/schema.ts` and the harness run the grants on each schema, and the
-store's tests (the contract, `src/mariadb.test.ts`, `src/guard.test.ts`,
+store's tests (the contract, `src/mariadb.test.ts`, `src/lease.test.ts`,
 the comparison, and the hosted entry's `packages/host/tests/hosted.test.ts`)
 run as that user. `src/grants.test.ts`
 proves what passes (the check, a read and an insert of each table, each
 column's update, the old diagnostics' delete) and what is refused, each
 with the server's number: an update of each table that refuses one (1142),
 of a column that does not change (1143), a delete of each table but the
-log of diagnostics (1142), a `replace`, an insert of a kind, a read and an
+log of diagnostics (1142), a `replace`, an insert of a kind or of the lease's row, an update of the lease's `id`, a read and an
 update of a table of the product in the same schema (and `show tables`
 does not list it), and a table made, altered, dropped or truncated. With
 no server, it ties the file to the description (`@everchat/core/tables`):
@@ -659,8 +709,8 @@ too, and drive SQLite's triggers; the rights are narrower, and are not
 made from them.
 
 `src/writes.test.ts` pins the store's writes. It lists each write
-statement of the store's SQL (`@everchat/sqlite/sql`, `@everchat/sqlite/bun`
-and `src/mariadb.ts`) as its literal text, with its table and the columns
+statement of the store's SQL (`@everchat/sqlite/sql`, `@everchat/sqlite/bun`,
+`src/mariadb.ts` and `src/lease.ts`) as its literal text, with its table and the columns
 that it writes, and fails when a write is added, removed or changed. No
 SQL is parsed: with its comments of SQL taken out (`/* ... */`, `-- `;
 not MariaDB's `/*! ... */`, which the server runs), a unit of a source is
@@ -688,11 +738,17 @@ server, as the store's user, with a fake vendor on this machine, over HTTP
 
 - two tenants, a keyed send into each, a restart and the replay, each
   chat's events and its own reply, and no read across tenants;
-- two processes: a second refuses to start while the first serves; after
-  the first is killed (SIGKILL) a new one starts, and closes the dead
-  launch as a crash;
-- the guard lost: root kills the first host's guard connection, the first
-  host exits with code 1 and the line of `GuardLost`, and a second starts;
+- two processes: a second waits for the lease and serves nothing while
+  the first serves; after the first is killed (SIGKILL) the second takes
+  it, and closes the dead launch as a crash;
+- a host paused (SIGSTOP) past its lease with a turn in flight: a second
+  takes it and writes; the first resumes, writes nothing more, and exits
+  with code 1;
+- a take waits for a write in flight; the writes of two chats run at the
+  same time under one lease;
+- the hand-over at SIGTERM: the second serves within a bound;
+- the lease lost (root gives it to another owner, and in the bind): the
+  first host exits with code 1 and the line of `LeaseLost`;
 - a port that is taken: code 1, and a line with no host.
 
 It runs in the MariaDB tier (`mariadb_more` of the `justfile`), on the
@@ -705,7 +761,7 @@ servers of the depth. `just land` runs it with that tier, and alone
 The server build never changes the schema: an administrator applies the
 files. What keeps a build from work on a schema that is not its own is
 `check(texts)` (`src/check.ts`), which the product's layer of the store
-(`chatsLayer`) runs at its build, before the guard: an effect that needs `effect`'s `SqlClient`, ends with nothing when
+(`chatsLayer`) runs at its build, before the lease: an effect that needs `effect`'s `SqlClient`, ends with nothing when
 the schema that the client's connection uses is the files', and fails with
 `WrongSchema` when it is not. Another failure of a statement is the
 driver's `SqlError`, passed on.
@@ -813,7 +869,7 @@ other.
   `opts.pick`), then `Chats.store` with `opts.launch`, in one scope;
   `withChats` gives `Chats` over the place; `withReads` gives `Chats.reads`
   of the place's one chat. `alive` is not read: the store on MariaDB has
-  no probe of a pid, and its guard is `HELD`. The store's layers connect
+  no probe of a pid, and its lease is `HELD`. The store's layers connect
   as the store's user (`everchat`), with the rights of
   `schema/mariadb-admin/grants.sql`, which the making of each place runs.
   `rows` and `write` are plain SQL in the place as the
@@ -860,7 +916,7 @@ other.
   and the reason's `_tag`) and no text of the driver: MariaDB's text of a
   duplicate key holds the key's values, the chat's row number among them.
 - **What is not proved here.** The rights themselves ("The rights": their
-  own cases). No lease and a guard that is held: two processes on one chat
+  own cases). The lease is held, by the harness: two processes on one chat
   are not refused here, so the suites' live launches of other chats prove
   only that a store does not touch them.
 
@@ -870,7 +926,7 @@ The scoped check of the package (the root `AGENTS.md`, "Checks"):
 `just scoped packages/mariadb/src/check.test.ts
 packages/mariadb/src/client.test.ts packages/mariadb/src/compare.test.ts
 packages/mariadb/src/config.test.ts packages/mariadb/src/grants.test.ts
-packages/mariadb/src/guard.test.ts
+packages/mariadb/src/lease.test.ts
 packages/mariadb/src/mariadb.test.ts packages/mariadb/src/session.test.ts
 packages/mariadb/src/store.test.ts packages/mariadb/src/tables.test.ts
 packages/mariadb/src/tenant.test.ts packages/mariadb/tests/server.test.ts
