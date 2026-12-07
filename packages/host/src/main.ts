@@ -73,12 +73,17 @@
 //   standard error at once, then fails, so the scope closes as above: no
 //   request is given to a route from then on, and the process exits with
 //   code 1. A store that does not answer could hold the scope's end, so
-//   the process exits with code 1 after `END_MAX` whatever is left.
+//   the process exits with code 1 after `END_MAX` whatever is left. The
+//   watch starts when the guard is taken, and races the rest of the
+//   start (the bind, the stack, `serve`): a loss before the address is
+//   printed ends the start the same way, with no address on the standard
+//   output, and the bound starts at once, also while a step of the start
+//   (a lookup of `listen.host`) cannot be stopped.
 
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer"
 import * as BunRuntime from "@effect/platform-bun/BunRuntime"
 import * as BunServices from "@effect/platform-bun/BunServices"
-import { Cause, Console, Context, Effect, FileSystem, Layer, Logger, Path, Redacted, Schema, SchemaIssue } from "effect"
+import { Cause, Console, Context, Effect, FileSystem, Layer, Logger, Path, Redacted, Ref, Schema, SchemaIssue, Semaphore } from "effect"
 import { HttpServer } from "effect/http"
 import * as net from "node:net"
 import * as os from "node:os"
@@ -246,9 +251,26 @@ const schemaTexts = Effect.gen(function*() {
 // The host's own diagnostics: to the standard error, in logfmt.
 const STDERR = Logger.layer([Logger.withConsoleError(Logger.formatLogFmt)])
 
+// What a test may give in place of the process's own: the HTTP server
+// that listens at `listen.host` and `listen.port`, and the start of the
+// bound on the end. `SEAMS` are the process's.
+export interface Seams {
+  readonly server: (listen: Hosted["listen"]) => Layer.Layer<HttpServer.HttpServer, unknown>
+  readonly limit: () => void
+}
+
+export const SEAMS: Seams = {
+  server: (listen) => BunHttpServer.layer({ hostname: listen.host, port: listen.port, ...serverOptions(LIMITS) }),
+  // The process exits with code 1 after `END_MAX`, whatever is left of its
+  // end; the timer does not hold the process up.
+  limit: () => {
+    setTimeout(() => process.exit(1), END_MAX).unref()
+  }
+}
+
 // The hosted host, from the config file at `file`, until an interruption
-// ends it.
-export const hosting = (file: string): Effect.Effect<never, unknown, FileSystem.FileSystem | Path.Path> =>
+// or the guard's loss ends it.
+export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never, unknown, FileSystem.FileSystem | Path.Path> =>
   Effect.scoped(Effect.gen(function*() {
     const fs = yield* FileSystem.FileSystem
     const text = yield* fs.readFileString(file).pipe(Effect.mapError((error) => new HostRefused({ reason: `the config file could not be read (${error.reason._tag})` })))
@@ -258,30 +280,42 @@ export const hosting = (file: string): Effect.Effect<never, unknown, FileSystem.
     const gateway = yield* gatewayFromEnv()
     const texts = yield* schemaTexts
     const store = yield* Layer.build(chatsFromConfig(config.store, texts).pipe(Layer.provide(credentialsFromEnv())))
-    const server = yield* Layer.build(BunHttpServer.layer({ hostname: config.listen.host, port: config.listen.port, ...serverOptions(LIMITS) })).pipe(
-      Effect.catchCause((cause) =>
-        Effect.fail(new HostRefused({ reason: `the server could not listen at listen.host, port ${config.listen.port} (${listenFault(Cause.squash(cause))})` }))
+    // From here the guard is held, and its loss may come at any time: in
+    // the bind (a lookup of the host's name may take long), in the build
+    // of the stack, or while the host serves. So the start and the watch
+    // race: the first to end ends the other. At the loss the line comes at
+    // once, then the bound on the end, then the failure, which closes the
+    // scope; the address is printed only when no loss came before it (one
+    // lock for both lines, so neither comes between the other's check and
+    // its print).
+    const lines = yield* Semaphore.make(1)
+    const gone = yield* Ref.make(false)
+    const serving = Effect.gen(function*() {
+      const server = yield* Layer.build(seams.server(config.listen)).pipe(
+        Effect.catchCause((cause) =>
+          Effect.fail(new HostRefused({ reason: `the server could not listen at listen.host, port ${config.listen.port} (${listenFault(Cause.squash(cause))})` }))
+        )
       )
-    )
-    const port = (Context.get(server, HttpServer.HttpServer).address as { readonly port: number }).port
-    const wire = openaiLayer.pipe(Layer.provide(Layer.succeed(Gateway, gateway)))
-    const stack = yield* hostedStack({ compactor: COMPACTOR, hub: LIMITS.hub, wire, worker: WORKER })
-    yield* Layer.build(
-      serve({ stack, launch: { pid: process.pid, host: os.hostname(), cwd: process.cwd(), version: VERSION }, secret, origins: config.origins, limits: LIMITS }).pipe(
-        Layer.provide(Layer.succeed(Chats, Context.get(store, Chats))),
-        Layer.provide(Layer.succeedContext(server))
+      const port = (Context.get(server, HttpServer.HttpServer).address as { readonly port: number }).port
+      const wire = openaiLayer.pipe(Layer.provide(Layer.succeed(Gateway, gateway)))
+      const stack = yield* hostedStack({ compactor: COMPACTOR, hub: LIMITS.hub, wire, worker: WORKER })
+      yield* Layer.build(
+        serve({ stack, launch: { pid: process.pid, host: os.hostname(), cwd: process.cwd(), version: VERSION }, secret, origins: config.origins, limits: LIMITS }).pipe(
+          Layer.provide(Layer.succeed(Chats, Context.get(store, Chats))),
+          Layer.provide(Layer.succeedContext(server))
+        )
       )
-    )
-    // The address alone on the standard output, for a script.
-    yield* Console.log(addressOf(config.listen.host, port))
-    // Until the guard is lost: then the line at once, a bound on the end,
-    // and the failure, which closes the scope.
-    const lost = yield* Effect.flip(Context.get(store, Guard).lost)
-    yield* Console.error("everchat host: " + lost.message)
-    yield* Effect.sync(() => {
-      setTimeout(() => process.exit(1), END_MAX).unref()
+      // The address alone on the standard output, for a script.
+      yield* lines.withPermit(Effect.flatMap(Ref.get(gone), (lost) => (lost ? Effect.void : Console.log(addressOf(config.listen.host, port)))))
+      return yield* Effect.never
     })
-    return yield* lost
+    const watch = Effect.gen(function*() {
+      const lost = yield* Effect.flip(Context.get(store, Guard).lost)
+      yield* lines.withPermit(Ref.set(gone, true).pipe(Effect.andThen(Console.error("everchat host: " + lost.message))))
+      yield* Effect.sync(seams.limit)
+      return yield* lost
+    })
+    return yield* Effect.raceFirst(serving, watch)
   })).pipe(Effect.provide(STDERR))
 
 // The reason of a failed start, as one line or more: the error's message,
@@ -291,13 +325,19 @@ const reason = (cause: Cause.Cause<unknown>): string => {
   return error instanceof Error ? error.message : String(error)
 }
 
-if (import.meta.main) {
-  const file = process.argv[2]
-  const program = file === undefined || process.argv.length !== 3
+// The process, with `argv`'s one argument, the config file's path, and
+// `seams` (a test's program gives its own); its code by
+// `BunRuntime.runMain`: 1 at a failed start or at the guard's loss, 130 at
+// SIGINT or SIGTERM.
+export const run = (argv: ReadonlyArray<string>, seams: Seams = SEAMS): void => {
+  const file = argv[2]
+  const program = file === undefined || argv.length !== 3
     ? Console.error("everchat host: give one argument, the path of the config file").pipe(Effect.andThen(Effect.fail("usage")))
-    : hosting(file).pipe(
+    : hosting(file, seams).pipe(
       // The loss of the guard was told at once (`hosting`).
       Effect.tapCause((cause) => (Cause.hasInterruptsOnly(cause) || Cause.squash(cause) instanceof GuardLost ? Effect.void : Console.error("everchat host: " + reason(cause))))
     )
   BunRuntime.runMain(program.pipe(Effect.provide(BunServices.layer)), { disableErrorReporting: true })
 }
+
+if (import.meta.main) run(process.argv)

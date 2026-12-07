@@ -7,10 +7,11 @@
 //   a message with a key into each, the turns' ends awaited; the host
 //   stopped (SIGTERM) and started again; the same key again gives the same
 //   numbers with `repeat`; the events of each chat, read from 0, are
-//   numbered 1 to 4 with no hole, with exactly one `accepted`; each chat's
-//   reply is the one to its own message (the fake vendor answers each
-//   message by its text: a reply sent to the other tenant's chat fails the
-//   case); a token of one tenant reads no chat of the other, also when it
+//   numbered 1 to 4 with no hole, with exactly one `accepted`, each
+//   event's text a literal of its own tenant (the message of `accepted`,
+//   the reply of `message`); each chat's reply is the one to its own
+//   message (the fake vendor answers each message by its text: a reply
+//   sent to the other tenant's chat fails the case); a token of one tenant reads no chat of the other, also when it
 //   names that chat; each launch ended.
 // - Two processes on one schema: the second refuses to start (the guard,
 //   `GuardTaken`, exit code 1) while the first serves; after the first is
@@ -19,15 +20,21 @@
 //   dead launch as a crash; the new turn's own end is awaited, by its
 //   number, and the chat's events are 1 to 8 with two `accepted`.
 // - The guard lost: root kills the first host's guard connection; the
-//   first host prints that the lock is lost and exits with code 1, and then
-//   a second host starts and serves the chat.
+//   first host prints that the lock is lost and exits with code 1; a send
+//   after that line is refused (`503`, or no connection) and writes
+//   nothing; then a second host starts and serves the chat.
+// - The guard lost in the bind: the entry with its bind held
+//   (`tests/held.ts`); root kills the guard's connection while it is held;
+//   the loss line and the start of the bound on the end come before the
+//   bind is let go, and then the host exits with code 1 and prints no
+//   address.
 // - A port that is taken: the host exits with code 1 and one line that
 //   names the field `listen.host` and the platform's code, and no host.
 //
 // No case sleeps a fixed time: a host's start is awaited on its standard
 // output (its first line, or the stream's end), its end on its process and
-// its standard error (`new Response(stream).text()`), and a turn's end by
-// polling the chat's events, under a deadline.
+// its standard error (a line, or the stream's end), and a turn's end by
+// R5's wait for the chat's next events, under a deadline.
 //
 // With `EVERCHAT_MARIADB` not there (the unit tier, the scoped check), the
 // cases skip, and their name says so.
@@ -49,8 +56,9 @@ const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
 const SLOW = 4 * WAIT_MAX
 
-// The entry, by its path.
+// The entry, by its path, and the entry with its bind held.
 const ENTRY = path.join(import.meta.dir, "../src/main.ts")
+const HELD_ENTRY = path.join(import.meta.dir, "held.ts")
 
 const PICK: Pick = { vendor: "openai", model: "model-a", effort: "low", speed: "slow" }
 const ORIGIN = "http://app.test"
@@ -113,6 +121,30 @@ const within = <A>(promise: Promise<A>, ms: number): Promise<A | "late"> => {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer))
 }
 
+// A stream's text as it comes: `seen(want)` gives the text once it holds
+// `want`, or at the stream's end; `all`, the whole text at its end.
+const reading = (stream: ReadableStream<Uint8Array>) => {
+  let text = ""
+  let done = false
+  const wake: Array<() => void> = []
+  const all = (async () => {
+    const decoder = new TextDecoder()
+    for await (const chunk of stream) {
+      text += decoder.decode(chunk, { stream: true })
+      for (const one of wake.splice(0)) one()
+    }
+    text += decoder.decode()
+    done = true
+    for (const one of wake.splice(0)) one()
+    return text
+  })()
+  const seen = async (want: string) => {
+    while (!text.includes(want) && !done) await new Promise<void>((resolve) => wake.push(resolve))
+    return text
+  }
+  return { all, seen }
+}
+
 if (GIVEN === undefined) {
   const why = `the cases on a server: skipped, ${VARIABLE} is not set (just test-mariadb sets it)`
   console.log("packages/host/tests/hosted.test.ts: " + why)
@@ -166,17 +198,15 @@ for (const server of PATHS) {
     const token = (tenant: string, chats: ReadonlyArray<string>) =>
       Effect.runPromise(Effect.orDie(makeToken(Redacted.make(SECRET), { tenant, chats: [...chats], exp: Math.floor(Date.now() / 1000) + 600 })))
 
-    // The host as a process on the place, with `config` (the place's when
-    // not given): its address once it prints its first line, or, when its
-    // standard output ends first, none. `err` is all of its standard
-    // error, at the stream's end; `exited` its code.
-    const host = async (at: Place, config = at.config) => {
+    // The entry `entry` as a process on the place, with `config`: its
+    // standard output and its standard error as they come (`reading`).
+    const launch = (at: Place, config: string, entry: string) => {
       // The kernel kills the host when this process dies, by SIGKILL too,
       // as `@everchat/mariadb/testing` does for a server (`setpriv`): no
       // host outlives its test.
-      const proc = Bun.spawn(["setpriv", "--pdeathsig", "KILL", "--", process.execPath, ENTRY, config], {
+      const proc = Bun.spawn(["setpriv", "--pdeathsig", "KILL", "--", process.execPath, entry, config], {
         cwd: at.root,
-        stdin: "ignore",
+        stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
         env: {
@@ -194,20 +224,21 @@ for (const server of PATHS) {
         proc.kill("SIGKILL")
         await proc.exited
       })
-      const err = new Response(proc.stderr).text()
-      // The first line of the standard output, or all of it at its end.
-      const reader = proc.stdout.getReader()
-      const decoder = new TextDecoder()
-      let out = ""
-      for (;;) {
-        const chunk = await reader.read()
-        if (chunk.done) break
-        out += decoder.decode(chunk.value, { stream: true })
-        if (out.includes("\n")) break
-      }
-      reader.releaseLock()
-      const address = /^http:\/\/127\.0\.0\.1:\d+\n$/.test(out) ? out.trim() : undefined
-      return { proc, out, err, exited: proc.exited, address, api: address + "/v1/chats/" }
+      return { proc, out: reading(proc.stdout), err: reading(proc.stderr) }
+    }
+
+    // The host as a process on the place, with `config` (the place's when
+    // not given): its address once it prints its first line, or, when its
+    // standard output ends first, none. `err` is all of its standard
+    // error, at the stream's end, and `told(line)` its text once it holds
+    // `line`; `exited` its code.
+    const host = async (at: Place, config = at.config) => {
+      const { proc, out, err } = launch(at, config, ENTRY)
+      // The first line of the standard output, or all of it at its end:
+      // the entry prints one line there, or none.
+      const first = await out.seen("\n")
+      const address = /^http:\/\/127\.0\.0\.1:\d+\n$/.test(first) ? first.trim() : undefined
+      return { proc, out: first, err: err.all, told: err.seen, exited: proc.exited, address, api: address + "/v1/chats/" }
     }
     type Host = Awaited<ReturnType<typeof host>>
 
@@ -224,19 +255,44 @@ for (const server of PATHS) {
       return { status: got.status, body: (await got.json()) as Record<string, unknown> }
     }
 
-    // The chat's events after `after` (R5, no wait).
-    const events = async (h: Host, chat: string, auth: string, after = 0) => {
-      const got = await fetch(h.api + chat + `/events?after=${after}&limit=100`, { headers: { authorization: "Bearer " + auth } })
-      return got.status === 200 ? ((await got.json()) as { events: Array<{ n: number; type: string }> }).events : got.status
+    // An event as R5 gives it: its number, its type, and what it says.
+    type Told = {
+      n: number
+      type: string
+      messages?: Array<{ text: string }>
+      message?: { text: string }
+      turn?: number
+      status?: string
     }
 
-    // Polls the chat's events until they hold an `end` after the event
-    // `after` (the turn's `accepted`), under a deadline; its events.
+    // The chat's events after `after` (R5), with no wait, or with a wait of
+    // `wait` seconds for the first one.
+    const events = async (h: Host, chat: string, auth: string, after = 0, wait = 0) => {
+      const got = await fetch(h.api + chat + `/events?after=${after}&limit=100&wait=${wait}`, { headers: { authorization: "Bearer " + auth } })
+      return got.status === 200 ? ((await got.json()) as { events: Array<Told> }).events : got.status
+    }
+
+    // An event as a literal: its number, its type and its text (the
+    // person's messages of `accepted`, the text of `message`, the turn of
+    // `start`, the status of `end`).
+    const said = (event: Told) => [
+      event.n,
+      event.type,
+      event.messages?.map((one) => one.text).join(" | ") ?? event.message?.text ?? event.status ?? event.turn ?? null
+    ]
+
+    // The chat's events once they hold an `end` after the event `after`
+    // (the turn's `accepted`): each read waits (R5's `wait`) for the
+    // events after the last one seen, so no read is a fixed sleep; under a
+    // deadline.
     const ended = async (h: Host, chat: string, auth: string, after: number) => {
+      const all: Array<Told> = []
       for (const until = Date.now() + 10_000; Date.now() < until;) {
-        const all = await events(h, chat, auth)
-        if (Array.isArray(all) && all.some((event) => event.type === "end" && event.n > after)) return all
-        await Bun.sleep(20)
+        const more = await within(events(h, chat, auth, all.at(-1)?.n ?? 0, 5), until - Date.now())
+        if (more === "late") break
+        if (!Array.isArray(more)) throw new Error(`no events: ${more}`)
+        all.push(...more)
+        if (all.some((event) => event.type === "end" && event.n > after)) return all
       }
       throw new Error(`the turn of the event ${after} did not end`)
     }
@@ -279,10 +335,12 @@ for (const server of PATHS) {
       expect(second.address !== undefined).toBe(true)
       expect(await send(second, a!, authA, "hello from A", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: true } })
       expect(await send(second, b!, authB, "hello from B", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: true } })
-      for (const [chat, auth] of [[a!, authA], [b!, authB]] as const) {
+      // Each chat's events, numbered with no hole, each with its own
+      // tenant's text.
+      for (const [chat, auth, own] of [[a!, authA, "A"], [b!, authB, "B"]] as const) {
         const all = await events(second, chat, auth)
         if (!Array.isArray(all)) throw new Error(`no events: ${all}`)
-        expect(all.map((event) => [event.n, event.type])).toEqual([[1, "accepted"], [2, "start"], [3, "message"], [4, "end"]])
+        expect(all.map(said)).toEqual([[1, "accepted", `hello from ${own}`], [2, "start", 1], [3, "message", `the answer to hello from ${own}`], [4, "end", "done"]])
       }
       expect(await messages(second, a!, authA)).toEqual([{ i: 0, kind: "user", text: "hello from A" }, { i: 1, kind: "asst", text: "the answer to hello from A" }])
       expect(await messages(second, b!, authB)).toEqual([{ i: 0, kind: "user", text: "hello from B" }, { i: 1, kind: "asst", text: "the answer to hello from B" }])
@@ -370,21 +428,71 @@ for (const server of PATHS) {
       const holder = (await one().query(`select is_used_lock('${lock}')`)).trim()
       expect(holder).toMatch(/^\d+$/)
       await one().query(`kill ${holder}`)
+      const loss = `everchat host: the lock ${lock} is lost (its connection ended): this process is no longer the one process on the schema, and stops\n`
+      expect(await within(first.told(loss), 15_000)).toBe(loss)
+      // After the line, a send is refused: `503 busy` while the host ends,
+      // or no connection once it has ended.
+      const late = await fetch(first.api + chat + "/messages", {
+        method: "POST",
+        headers: { authorization: "Bearer " + auth, "content-type": "application/json", "idempotency-key": "key-late", origin: ORIGIN },
+        body: JSON.stringify({ text: "the third message" })
+      }).then((got) => got.status, () => "no connection")
+      expect([503, "no connection"]).toContain(late)
       // The first ends by itself, by the watch: the bound only fails a
       // host that does not.
       expect(await within(first.exited, 15_000)).toBe(1)
-      expect(await first.err).toBe(`everchat host: the lock ${lock} is lost (its connection ended): this process is no longer the one process on the schema, and stops\n`)
+      expect(await first.err).toBe(loss)
       // Its chat was unloaded at its end: its launch ended, not left open.
       expect(await launchesOf(at)).toEqual(["1 exit"])
 
       const second = await host(at)
       expect(second.address !== undefined).toBe(true)
+      // The refused send wrote nothing: the chat holds the first turn alone.
+      const before = await events(second, chat!, auth)
+      if (!Array.isArray(before)) throw new Error(`no events: ${before}`)
+      expect(before.map(said)).toEqual([[1, "accepted", "the first message"], [2, "start", 1], [3, "message", "the answer to the first message"], [4, "end", "done"]])
+      expect(await messages(second, chat!, auth)).toEqual([
+        { i: 0, kind: "user", text: "the first message" },
+        { i: 1, kind: "asst", text: "the answer to the first message" }
+      ])
       expect(await send(second, chat!, auth, "the second message", "key-2")).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
       const all = await ended(second, chat!, auth, 5)
-      expect(all.map((event) => event.n)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
-      expect(all.filter((event) => event.type === "accepted").length).toBe(2)
+      expect(all.map(said)).toEqual([
+        [1, "accepted", "the first message"],
+        [2, "start", 1],
+        [3, "message", "the answer to the first message"],
+        [4, "end", "done"],
+        [5, "accepted", "the second message"],
+        [6, "start", 2],
+        [7, "message", "the answer to the second message"],
+        [8, "end", "done"]
+      ])
       expect(await stop(second, "SIGTERM")).toBe(130)
       expect(await launchesOf(at)).toEqual(["1 exit", "2 exit"])
+    }, SLOW)
+
+    test("the guard lost in the bind: the loss line and the bound on the end come at once, while the bind is held; then code 1, and no address", async () => {
+      const at = await place()
+      const lock = `everchat-${at.name}`
+      const held = launch(at, at.config, HELD_ENTRY)
+      // The guard is taken before the bind, so it is held here.
+      expect(await within(held.err.seen("held: the bind is held\n"), 15_000)).toBe("held: the bind is held\n")
+      const holder = (await one().query(`select is_used_lock('${lock}')`)).trim()
+      expect(holder).toMatch(/^\d+$/)
+      await one().query(`kill ${holder}`)
+      // The loss line and the bound's start, while the bind is still held.
+      const told = [
+        "held: the bind is held",
+        `everchat host: the lock ${lock} is lost (its connection ended): this process is no longer the one process on the schema, and stops`,
+        "held: the limit started"
+      ].map((line) => line + "\n").join("")
+      expect(await within(held.err.seen("held: the limit started\n"), 15_000)).toBe(told)
+      // The bind let go: the start ends there, with no address.
+      held.proc.stdin.end()
+      expect(await within(held.proc.exited, 15_000)).toBe(1)
+      expect(await held.out.all).toBe("")
+      expect(await held.err.all).toBe(told)
+      expect(await launchesOf(at)).toEqual([""])
     }, SLOW)
 
     test("a port that is taken: the host exits with code 1 and one line that names listen.host and the platform's code, and not the host; its guard is freed", async () => {

@@ -12,11 +12,19 @@ every file, and says why the package is there ("Be modular").
   <config>`); not in the executable `everchat`. Its head comment says its
   config, its environment, its start, what it prints, and its end. Its
   tests: `src/main.test.ts` (no server), and `tests/hosted.test.ts`.
+- `packages/host/tests/held.ts`: the entry (its `run`) with its bind held
+  until its standard input gives a line or ends, and with no interruption
+  of that wait (as a lookup of a host's name), for the case of the guard
+  lost in the bind; it says on the standard error when the bind is held
+  and when the bound on the end starts (`Seams` of `main.ts`).
 - `packages/host/tests/hosted.test.ts`: the hosted entry end to end, as a
   process, on a private MariaDB server: a keyed send, a restart and the
-  replay with two tenants, each reply its own; two processes on one schema;
-  the guard lost (root kills the first host's guard connection: the first
-  says so and exits with code 1, a second starts); a port that is taken. It
+  replay with two tenants, each event's text its own tenant's; two
+  processes on one schema; the guard lost (root kills the first host's
+  guard connection: the first says so and exits with code 1, a send after
+  that line is refused and writes nothing, a second starts); the guard lost
+  in the bind (`tests/held.ts`); a port that is taken. A turn's end is
+  awaited by R5's `wait`, with no fixed sleep. It
   is a file of the MariaDB tier (`mariadb_more` of the `justfile`), and it
   skips with no `EVERCHAT_MARIADB`. `just alone
   packages/host/tests/hosted.test.ts` runs it on the servers of the depth;
@@ -62,6 +70,9 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   scope closes (`serve`'s end: no request is given to a route from its first
   step; each loaded chat unloaded), and the process exits with code 1; a
   store that does not answer cannot hold it longer than `END_MAX` (10 s).
+  The watch of the loss starts when the guard is taken, and races the rest
+  of the start (the bind, the stack, `serve`): a loss before the address is
+  printed gives the same line, no address, the bound at once, and code 1.
 
 ## Its check
 
