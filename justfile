@@ -63,8 +63,8 @@ test *args:
 
 # Check the types, one program for each package: the core alone, with no Bun
 # and no Node types (its guard); the core's tests, with the Bun types; the
-# packages openai, sqlite, mariadb, codemode and local, their tests too, with
-# the Bun types; the server alone, with no Bun and no Node types (its guard),
+# packages openai, sqlite, mariadb, codemode, local and host, their tests
+# too, with the Bun types; the server alone, with no Bun and no Node types (its guard),
 # and the server's tests, with the Bun types; the same two for mcp, the
 # client of functions from outside, and for wakeups, the wake-ups by time;
 # the tools, but tools/golden.ts, with the Bun types (tools/tsconfig.json).
@@ -87,6 +87,7 @@ check:
     bunx tsc --noEmit -p packages/wakeups
     bunx tsc --noEmit -p packages/wakeups/tsconfig.test.json
     bunx tsc --noEmit -p packages/mariadb
+    bunx tsc --noEmit -p packages/host
     bunx tsc --noEmit -p tools
     bun tools/graph.ts
     bun tools/words.ts
@@ -97,14 +98,16 @@ check:
 hooks:
     git config core.hooksPath tools/hooks
 
-# The hosted entry, packages/local/src/hosting.ts, which says the config's
+# The hosted entry, packages/host/src/main.ts, which says the config's
 # form. Its environment gives the store's user and password
-# (EVERCHAT_MARIADB_USER, EVERCHAT_MARIADB_PASSWORD) and the host's secret
-# of tokens (EVERCHAT_HOST_SECRET). With no fake vendor's address it sends
-# real requests: a real run needs the owner's yes first (AGENTS.md).
+# (EVERCHAT_MARIADB_USER, EVERCHAT_MARIADB_PASSWORD), the host's secret
+# of tokens (EVERCHAT_HOST_SECRET), and the inference gateway's address and
+# key (EVERCHAT_GATEWAY_URL, EVERCHAT_GATEWAY_KEY). With the gateway's
+# address it sends real requests: a real run needs the owner's yes first
+# (AGENTS.md); the tests give a fake vendor's.
 # Run the host on the store on MariaDB from its source, with a config file.
 host config:
-    bun packages/local/src/hosting.ts {{quote(config)}}
+    bun packages/host/src/main.ts {{quote(config)}}
 
 # Run EverChat from its source, in this terminal.
 run *args:
@@ -159,6 +162,11 @@ mariadb_servers := if depth == "deep" { mariadb_1011 + " " + mariadb_118 } else 
 # the name and the values of a setting), which only `deep` runs on 11.8.
 mariadb_both := "packages/mariadb/src/session.test.ts packages/mariadb/src/mariadb.test.ts"
 
+# The files of the MariaDB tier outside packages/mariadb: the hosted entry,
+# end to end, on a private server (packages/host/tests/hosted.test.ts). The
+# unit tier runs them too, where they skip.
+mariadb_more := "packages/host/tests/hosted.test.ts"
+
 # With no `nix`, on another system than x86_64-linux, or when a path cannot
 # be fetched, it fails with a line that says which: the full check never
 # passes with the servers left out. packages/mariadb/tests/server.ts starts
@@ -180,15 +188,16 @@ mariadb_both := "packages/mariadb/src/session.test.ts packages/mariadb/src/maria
 # the 3 GB cap of a test run. The 2 is fixed by design, and `workers` does not apply here:
 # each file starts its own servers, so the count of files at one time is
 # bound by memory and by the count of servers, not by the cores.
-# The tests on private MariaDB servers: each file on the servers of the
-# depth (`mariadb_servers`), and at the depth `full`, then, the files of
+# The tests on private MariaDB servers: each file of packages/mariadb and of
+# `mariadb_more` on the servers of the depth (`mariadb_servers`), and at the
+# depth `full`, then, the files of
 # `mariadb_both` on 11.8. Both runs run to their end; the code is the
 # first one's that is not 0.
 test-mariadb: mariadb-servers
     #!/usr/bin/env sh
     . {{quote(justfile_directory() / "tools/scratch.sh")}}
     export EVERCHAT_MARIADB="{{mariadb_servers}}"
-    scratch_run bun test --isolate --parallel=2 --timeout {{test_timeout}} packages/mariadb
+    scratch_run bun test --isolate --parallel=2 --timeout {{test_timeout}} packages/mariadb {{mariadb_more}}
     code=$?
     if [ {{quote(depth)}} = full ]; then
       EVERCHAT_MARIADB="{{mariadb_118}}"
@@ -285,8 +294,9 @@ land *args:
 # tests as `just full` runs them, with no check of the types. The landing's
 # sweep runs a file that failed in the full check by it, once, to tell a
 # flake from a real red. A plain `bun test` of the file is not the same: a
-# file of packages/mariadb runs here on the two MariaDB servers (after the
-# guards of `test-mariadb`), where a plain run skips the cases on a server;
+# file of packages/mariadb, or of `mariadb_more` (written out in the case
+# below), runs here on the MariaDB servers of the depth (after the guards
+# of `test-mariadb`), where a plain run skips the cases on a server;
 # and a file of `test-build` runs here from the source and then, when that
 # passed, on the executable, built for it, where a plain run tries the
 # source only. The full check gives a file its tier by the text of its path,
@@ -340,7 +350,7 @@ alone *args:
       [ "$passed" -gt 0 ] || { printf 'alone: no case passed%s\n' "$1" >&2; exit 1; }
     }
     case $path in
-      packages/mariadb/*)
+      packages/mariadb/* | packages/host/tests/hosted.test.ts)
         {{quote(just_executable())}} --justfile {{quote(justfile())}} --working-directory {{quote(justfile_directory())}} mariadb-servers || exit 1
         # The servers of the depth, and 11.8 too for a file of
         # `mariadb_both`, as `test-mariadb` runs it.

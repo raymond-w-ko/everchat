@@ -1,7 +1,8 @@
-// Tests of the stack of a host's chat (hosted.ts): a chat built over the
+// Tests of the stack of a host's chat (stack.ts): a chat built over the
 // store that `Chats.store` gives, over a real SQLite file and the tests'
-// fake wire (or the fake vendor, for the comparison with the terminal's
-// stack), with the real sandbox's thread. No request goes to a real model.
+// fake wire, with the real sandbox's thread and the host's worker
+// (./worker.ts). No request goes to a real model. The comparison with the
+// terminal's stack, over the gateway's wire: packages/local/src/stacks.test.ts.
 
 import { expect, test } from "bun:test"
 import { Context, Effect, Exit, Layer, PubSub, Scope } from "effect"
@@ -17,13 +18,10 @@ import { Memory } from "@everchat/core/memory"
 import type { Head, Reply, Request, VendorWire } from "@everchat/core/request"
 import { Chats, type Event, type Message, Store } from "@everchat/core/store"
 import { Turns } from "@everchat/core/turn"
+import { fakeWire, newFile, PICK, reply, rows, wireError } from "@everchat/local/testing"
 import { OpenAI } from "@everchat/openai"
 import { chatsLayer } from "@everchat/sqlite/bun"
-import { fakeWire, newFile, PICK, reply, rows, wireError } from "../tests/help.ts"
-import { program as vendorProgram, text as vendorText, vendor } from "../tests/vendor.ts"
-import { CALLS, DEADLINE, engineOptions, hostedStack, MAX } from "./hosted.ts"
-import { KEY_VARIABLE, URL_VARIABLE } from "./gateway.ts"
-import { layer as terminalLayer } from "./main.ts"
+import { CALLS, DEADLINE, engineOptions, hostedStack, MAX, WORKER } from "./stack.ts"
 
 const TENANT_A = "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a"
 const TENANT_B = "0b0b0b0b-0b0b-4b0b-8b0b-0b0b0b0b0b0b"
@@ -67,7 +65,7 @@ interface Chat {
 // store that `Chats.store` gives, in the case's scope.
 const hosted = <A, E>(
   options: {
-    readonly wire?: Layer.Layer<VendorWire> | undefined
+    readonly wire: Layer.Layer<VendorWire>
     readonly hub?: number
     readonly max?: number | undefined
     readonly calls?: number | undefined
@@ -78,7 +76,7 @@ const hosted = <A, E>(
 ) =>
   Effect.runPromise(Effect.gen(function*() {
     const chats = Context.get(yield* Layer.build(chatsLayer(file)), Chats)
-    const stack = yield* hostedStack({ compactor: COMPACTOR, hub: options.hub ?? 1_024, max: options.max, calls: options.calls, deadline: options.deadline, wire: options.wire })
+    const stack = yield* hostedStack({ compactor: COMPACTOR, hub: options.hub ?? 1_024, max: options.max, calls: options.calls, deadline: options.deadline, wire: options.wire, worker: WORKER })
     const open = (tenant: string) =>
       Effect.gen(function*() {
         const uuid = yield* chats.make(tenant, PICK)
@@ -135,50 +133,6 @@ const watchSpawns = () => {
 
 // The files under `dir`, by their paths from it.
 const listing = (dir: string): Array<string> => fs.existsSync(dir) ? (fs.readdirSync(dir, { recursive: true }) as Array<string>).sort() : []
-
-// (a)
-test("a message to a chat built over Chats.store runs a turn whose programs call date and result: the log and the events are those of the terminal's stack for the same answers (the fake vendor, over the gateway's wire)", async () => {
-  const PROGRAMS = ["return 'the first result'", "return [await date(1), await result(1)].join(' | ')"]
-  const answers = (n: number) => (n <= PROGRAMS.length ? vendorProgram("c" + n, PROGRAMS[n - 1]!) : vendorText("Done."))
-  const setGateway = (address: string) => {
-    process.env[URL_VARIABLE] = address
-    process.env[KEY_VARIABLE] = "test-key"
-  }
-  const terminalVendor = vendor((n) => answers(n))
-  const hostVendor = vendor((n) => answers(n))
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "everchat-hosted-"))
-  try {
-    // The terminal's stack (main.ts, `layer`), over its own file.
-    setGateway(terminalVendor.address)
-    const terminal = await Effect.runPromise(Effect.gen(function*() {
-      yield* say({ turns: yield* Turns }, "what is the date?")
-      return yield* stateOf(yield* Store)
-    }).pipe(
-      Effect.provide(terminalLayer({ home: root, file: path.join(root, "terminal.db"), cwd: root, pick: PICK, compactor: COMPACTOR })),
-      Effect.provideService(AskDelay, () => Effect.succeed(0))
-    ))
-    // The host's stack, with the gateway's wire (no `wire` given).
-    setGateway(hostVendor.address)
-    const host = await hosted({}, (open) =>
-      Effect.gen(function*() {
-        const chat = yield* open(TENANT_A)
-        yield* say(chat, "what is the date?")
-        return yield* stateOf(chat.store)
-      }))
-    // The second program got the date of message 1 and the first result.
-    const echoes = host.log.filter((message) => message["kind"] === "echo").map((message) => message["text"])
-    expect(echoes).toEqual(["the first result", "<date> | the first result"])
-    expect(host.events.map((event) => event["type"])).toEqual(terminal.events.map((event) => event["type"]))
-    expect(host).toEqual(terminal)
-    // Each vendor got the three requests of the turn.
-    expect([terminalVendor.bodies.length, hostVendor.bodies.length]).toEqual([3, 3])
-  } finally {
-    terminalVendor.stop()
-    hostVendor.stop()
-    delete process.env[URL_VARIABLE]
-    delete process.env[KEY_VARIABLE]
-  }
-}, 20_000)
 
 // (b)
 test("the declarations of every request are HOSTED's three and no other, a turn's and a compaction's; a program that calls shell, read, write or edit fails for each with the sandbox's error for a name that is not there: no file appears under the watched directory, the file there is the same, and no child process starts", async () => {
@@ -395,10 +349,10 @@ test("the review's programs with calls 8: a result of 50,000 bytes, then a loop 
 
 // (f) of ec-4g2dv
 test("hostedStack with no option gives the thread engine the deadline 600,000 ms and the count 256: a loop of date(0) makes 256 calls and is stopped (the deadline at work is (g)'s)", async () => {
-  const engine = engineOptions({ compactor: COMPACTOR, hub: 1_024 })
+  const engine = engineOptions({ compactor: COMPACTOR, hub: 1_024, wire: model().layer, worker: WORKER })
   expect([DEADLINE, CALLS]).toEqual([600_000, 256])
   expect({ deadline: engine.deadline, calls: engine.calls }).toEqual({ deadline: 600_000, calls: 256 })
-  expect(engine.worker?.pathname.endsWith("/packages/local/src/worker.ts")).toBe(true)
+  expect(engine.worker?.pathname.endsWith("/packages/host/src/worker.ts")).toBe(true)
   // The count at work in a stack built with no option.
   const LOOP = "for (;;) { await date(0) }"
   const file = newFile()
@@ -443,35 +397,6 @@ const oneList = (functions: typeof Functions.Service, names: ReadonlyArray<strin
   expect(compactions.length).toBeGreaterThan(0)
   expect(compactions).toEqual(compactions.map(() => shown))
 }
-
-test("one list in the terminal's stack: the head in a turn's row, the head that the compactor sends and Functions.names name shell, read, write, edit, zoom, date and result in that order (the fake vendor, over the gateway's wire)", async () => {
-  const sentCompaction = (body: unknown) => JSON.stringify(body).includes("Compaction: ")
-  const fake = vendor((_n, body) => vendorText(sentCompaction(body) ? "a line" : "Done."))
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "everchat-hosted-list-"))
-  process.env[URL_VARIABLE] = fake.address
-  process.env[KEY_VARIABLE] = "test-key"
-  try {
-    const got = await Effect.runPromise(Effect.gen(function*() {
-      // A message longer than a node: its leaf is a compaction.
-      yield* say({ turns: yield* Turns }, "a long one " + "and more ".repeat(80))
-      yield* until(() => fake.bodies.some(sentCompaction))
-      return { functions: yield* Functions, turns: (yield* (yield* Store).turns(null, 10)).map((turn) => turn.head) }
-    }).pipe(
-      Effect.provide(terminalLayer({ home: root, file: path.join(root, "terminal.db"), cwd: root, pick: PICK, compactor: COMPACTOR })),
-      Effect.provideService(AskDelay, () => Effect.succeed(0))
-    ))
-    // The head of a compaction's body: its developer message and its tools.
-    type Tool = { readonly type: string; readonly name: string; readonly description: string }
-    const sent = fake.bodies.filter(sentCompaction)
-    const compactions = sent.map((body): Head => ({ system: body.input[0].content[0].text, tools: body.tools.map((tool: Tool) => ({ name: tool.name, description: tool.description })) }))
-    expect(sent.flatMap((body) => body.tools.map((tool: Tool) => tool.type))).toEqual(sent.map(() => "custom"))
-    oneList(got.functions, ["shell", "read", "write", "edit", "zoom", "date", "result"], got.turns, compactions)
-  } finally {
-    fake.stop()
-    delete process.env[URL_VARIABLE]
-    delete process.env[KEY_VARIABLE]
-  }
-}, 20_000)
 
 test("one list in hostedStack: the head in a turn's row, the head that the compactor sends and Functions.names name zoom, date and result in that order", async () => {
   const wire = model()

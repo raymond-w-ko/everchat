@@ -6,14 +6,15 @@ The root `AGENTS.md` holds the rules for every file.
 - `packages/local/` (`@everchat/local`): the rest, the local build. Its
   modules, flat, are in `packages/local/src/`: the terminal, pipe mode, the
   shell and the file functions, the inspector, the command
-  `everchat serve` (`packages/local/src/serve.ts`) and the stack of a
-  host's chat (`packages/local/src/hosted.ts`), the hosted entry, the host
-  on MariaDB (`packages/local/src/hosting.ts`, run by `just host <config>`,
-  outside the executable: "The hosted entry"), the reading of the address
-  and the key from the environment and a file, the worker thread's
-  program (`packages/local/src/worker.ts`, see "Code mode is the only
-  primary tool" in `packages/core/AGENTS.md`), and the entry of the
-  program. Its entries: `./hosted`, `./limitfile`,
+  `everchat serve` (`packages/local/src/serve.ts`, over the stack of a
+  host's chat of `@everchat/host/stack`: "The command `everchat serve`"),
+  the reading of the address and the key from the environment and a file,
+  the worker thread's program (`packages/local/src/worker.ts`, see "Code
+  mode is the only primary tool" in `packages/core/AGENTS.md`), and the
+  entry of the program. The hosted entry, the host on MariaDB, is
+  `@everchat/host`'s (`packages/host/AGENTS.md`): no file of `local`
+  reaches the store on MariaDB (`tools/graph.ts`, local's row). Its
+  entries: `./limitfile`,
   `./localfunctions`, `./shell`, `./testing` (`packages/local/tests/help.ts`),
   and the one for that reading.
 - `packages/local/tests/`: tests of the whole program, or of many modules
@@ -418,26 +419,13 @@ How to test it:
   inspector: a launch of the chat or of the inspector loads no module of the
   host. `packages/local/tests/serve.test.ts` runs it as a process, and
   `just test-build` runs it on the executable too.
-
-## The hosted entry
-
-- `packages/local/src/hosting.ts` is the host (`@everchat/server`) on the
-  store on MariaDB (`@everchat/mariadb`), for a deployment, not for this
-  machine: `just host <config>` runs it from the source. No module of the
-  executable imports it. It lives here because the stack of a host's chat
-  does (`hosted.ts`, with the gateway and the worker), until that moves to
-  the server's package.
-- Its config file (JSON, `Schema`, no field more): `store` (the config of
-  `@everchat/mariadb/config`), `listen` (`host`, `port`) and `origins`. Its
-  environment: `EVERCHAT_MARIADB_USER`, `EVERCHAT_MARIADB_PASSWORD` (the
-  store's `Credentials`, until AWS Secrets Manager) and
-  `EVERCHAT_HOST_SECRET` (the secret of tokens, hex, 32 bytes at least),
-  each deleted once read; the wire's as the terminal's.
-- It prints the server's address on the standard output, and the reason of
-  a failed start (code 1) or its diagnostics on the standard error. A
-  second process on the same schema does not start (the guard).
-- Its tests: `packages/local/src/hosting.test.ts` (no server), and
-  `packages/mariadb/tests/hosted.test.ts` (end to end, on MariaDB).
+- Its stack is the host's package's (`hostedStack` of
+  `@everchat/host/stack`, which the hosted entry shares), with the
+  terminal's wire over the inference gateway (`./gateway.ts`) and the
+  terminal's worker (`./worker.ts`, which the executable needs next to
+  main.ts). `packages/local/src/stacks.test.ts` runs the terminal's stack
+  and that one side by side, over the fake vendor: the same log and events
+  for the same answers, and each stack's one list of functions.
 
 ## Effect in the local build
 

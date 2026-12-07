@@ -7,6 +7,7 @@
       "devDependencies": {
         "@everchat/codemode": "workspace:*",
         "@everchat/core": "workspace:*",
+        "@everchat/host": "workspace:*",
         "@everchat/local": "workspace:*",
         "@everchat/mariadb": "workspace:*",
         "@everchat/mcp": "workspace:*",
@@ -45,6 +46,24 @@
         "@types/bun": "1.4.4",
       },
     },
+    "packages/host": {
+      "name": "@everchat/host",
+      "version": "0.1.0",
+      "dependencies": {
+        "@effect/platform-bun": "4.1.2",
+        "@everchat/codemode": "workspace:*",
+        "@everchat/core": "workspace:*",
+        "@everchat/mariadb": "workspace:*",
+        "@everchat/openai": "workspace:*",
+        "@everchat/server": "workspace:*",
+        "effect": "4.1.2",
+      },
+      "devDependencies": {
+        "@everchat/local": "workspace:*",
+        "@everchat/sqlite": "workspace:*",
+        "@types/bun": "1.4.4",
+      },
+    },
     "packages/local": {
       "name": "@everchat/local",
       "version": "0.1.0",
@@ -53,7 +72,7 @@
         "@effect/platform-bun": "4.1.2",
         "@everchat/codemode": "workspace:*",
         "@everchat/core": "workspace:*",
-        "@everchat/mariadb": "workspace:*",
+        "@everchat/host": "workspace:*",
         "@everchat/mcp": "workspace:*",
         "@everchat/openai": "workspace:*",
         "@everchat/server": "workspace:*",
@@ -78,7 +97,6 @@
         "effect": "4.1.2",
       },
       "devDependencies": {
-        "@everchat/server": "workspace:*",
         "@types/bun": "1.4.4",
       },
     },
@@ -116,6 +134,7 @@
       },
       "devDependencies": {
         "@effect/platform-bun": "4.1.2",
+        "@everchat/host": "workspace:*",
         "@everchat/local": "workspace:*",
         "@everchat/sqlite": "workspace:*",
         "@types/bun": "1.4.4",
@@ -167,6 +186,8 @@
     "@everchat/codemode": ["@everchat/codemode@workspace:packages/codemode"],
 
     "@everchat/core": ["@everchat/core@workspace:packages/core"],
+
+    "@everchat/host": ["@everchat/host@workspace:packages/host"],
 
     "@everchat/local": ["@everchat/local@workspace:packages/local"],
 

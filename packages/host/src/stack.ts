@@ -1,18 +1,22 @@
-// Hosted
-// ======
+// Stack
+// =====
 // The stack of a host's chat: the local program's stack as a function of a
-// store, for `everchat serve` (docs/host.md, section 9, item 5; section 8,
-// "The bytes of one entry", 5). The host gives it as `HostOptions.stack`
+// store, for `everchat serve` (`@everchat/local`) and the hosted entry
+// (`./main.ts`) (docs/host.md, section 9, item 5; section 8, "The bytes of
+// one entry", 5). The host gives it as `HostOptions.stack`
 // (`@everchat/server`), and builds it over the store that `Chats.store`
 // gives for each chat that it loads. The terminal keeps its own stack
-// (main.ts, `layer`).
+// (`packages/local/src/main.ts`, `layer`).
 //
 // `hostedStack(options)` is an effect with a `Scope`. It builds, one time
 // for the process and in that scope, what holds no chat's state: the wire,
-// over the author's inference gateway. `gatewayLayer` deletes the gateway's
-// key from the environment at its first read, so a second build in the
-// process would find none (docs/host.md, section 2, "What a loaded chat
-// holds, and what the process holds"). It gives the function of a store.
+// `options.wire`, which the caller gives: the wire over the author's
+// inference gateway, read as each caller reads it (`everchat serve`: the
+// terminal's `gatewayLayer`, which deletes the gateway's key from the
+// environment at its first read, so a second build in the process would
+// find none; the hosted entry: its environment), or a test's fake
+// (docs/host.md, section 2, "What a loaded chat holds, and what the
+// process holds"). It gives the function of a store.
 // For each store, that function's layer builds every part that holds a
 // chat's state, over that store and for that chat alone: the diagnostics
 // (into the chat's log), the cache watch, the ask service, the compactor
@@ -20,8 +24,9 @@
 // and the turn loop. Two chats share no state of a chat.
 //
 // The chat's diagnostics. The terminal runs its interface inside its stack,
-// so every fiber has the logger of the table `log` (main.ts). The host calls
-// a chat's `Turns` from its own fibers, and the turn loop forks a turn, and
+// so every fiber has the logger of the table `log`
+// (`packages/local/src/main.ts`). The host calls a chat's `Turns` from its
+// own fibers, and the turn loop forks a turn, and
 // the memory a compaction, from the fiber that calls: with the caller's
 // loggers. So this stack's `Turns` runs `say` and `stop` with the chat's own
 // loggers: what a turn or a compaction logs (a retry of a request, a
@@ -51,10 +56,15 @@
 // Its measure in bytes (the page's C, section 8, "The bytes of one entry",
 // 5): 16,384 tokens at up to 24 bytes of JSON for a token is 393,216 bytes,
 // under 394,452, the largest `accepted` at the defaults. The 24 bytes for a
-// token are the lead's assumption, not a measure: a case of hosted.test.ts
+// token are the lead's assumption, not a measure: a case of stack.test.ts
 // gives a fake wire's answer of 393,216 bytes in one program and measures
 // its `call` event's JSON; the vendor's true bytes for a token are for a
 // real run, which no test here makes.
+//
+// The sandbox's worker. The caller names the program of the sandbox's
+// worker thread (`options.worker`): each program that starts this stack has
+// its own, next to its entry (`packages/local/src/worker.ts` says why the
+// executable needs it there).
 //
 // The bounds of one program. The sandbox's thread gets the deadline of a
 // program, `deadline` (600,000 ms when not given: the design's 10 minutes,
@@ -85,9 +95,6 @@ import type { Request, VendorWire } from "@everchat/core/request"
 import { type Pick, Store } from "@everchat/core/store"
 import { Turns } from "@everchat/core/turn"
 import { type Options as ThreadOptions, threadLayer } from "@everchat/codemode/thread"
-import { openaiLayer } from "@everchat/openai"
-import type { GatewayError } from "@everchat/openai/gateway"
-import { gatewayLayer } from "./gateway.ts"
 
 // The cap of one answer, in tokens, when the options give none.
 export const MAX = 16_384
@@ -100,9 +107,17 @@ export const DEADLINE = 600_000
 // none.
 export const CALLS = 256
 
-// The program of the sandbox's worker thread, next to this file as main.ts
-// has it (main.ts, `WORKER`, says why).
-const WORKER = new URL("./worker.ts", import.meta.url)
+// The program of the hosted entry's sandbox's worker thread, next to this
+// file (`./worker.ts`). Each program that starts the stack gives its own:
+// the hosted entry this one; `everchat serve` the executable's
+// (`packages/local/src/worker.ts`).
+export const WORKER = new URL("./worker.ts", import.meta.url)
+
+// The two limits of a host that are needed before the host is made, at the
+// values of its defaults (packages/server/src/limits.ts, `DEFAULTS`): the
+// capacity of each chat's hub, and the store's (`everchat serve`, the
+// hosted entry).
+export const LIMITS = { hub: 1_024, store: 5_000 }
 
 export interface HostedOptions<E> {
   readonly compactor: Pick // the compactor's model
@@ -110,9 +125,11 @@ export interface HostedOptions<E> {
   readonly max?: number | undefined // the cap of one answer in tokens (MAX)
   readonly deadline?: number | undefined // the deadline of one program in ms (DEADLINE)
   readonly calls?: number | undefined // the count of the calls of one program (CALLS)
-  // For the tests: the wires in place of the gateway's (`openaiLayer` over
-  // `gatewayLayer`). Built one time, as that one is.
-  readonly wire?: Layer.Layer<VendorWire, E> | undefined
+  // The wires: the gateway's (`openaiLayer` over the gateway), or a test's
+  // fake. Built one time.
+  readonly wire: Layer.Layer<VendorWire, E>
+  // The program of the sandbox's worker thread.
+  readonly worker: URL
 }
 
 // The stack of one chat over its store, as `HostOptions.stack` has it.
@@ -133,7 +150,7 @@ const ownLogs = Layer.effect(
 // The options of the sandbox's thread for `options`: the worker, and the
 // bounds of one program (the head comment).
 export const engineOptions = <E>(options: HostedOptions<E>): ThreadOptions => ({
-  worker: WORKER,
+  worker: options.worker,
   deadline: options.deadline ?? DEADLINE,
   calls: options.calls ?? CALLS
 })
@@ -142,13 +159,12 @@ export const engineOptions = <E>(options: HostedOptions<E>): ThreadOptions => ({
 const capped = (request: Request, cap: number): Request =>
   request.max !== undefined && request.max <= cap ? request : { ...request, max: cap }
 
-export const hostedStack = <E = GatewayError>(options: HostedOptions<E>): Effect.Effect<HostedStack, E, Scope.Scope> =>
+export const hostedStack = <E>(options: HostedOptions<E>): Effect.Effect<HostedStack, E, Scope.Scope> =>
   Effect.gen(function*() {
     const cap = options.max ?? MAX
     const engine = engineOptions(options)
-    const given: Layer.Layer<VendorWire, E> = options.wire ?? (openaiLayer.pipe(Layer.provide(gatewayLayer)) as Layer.Layer<VendorWire, E>)
     // One time for the process: the wires.
-    const wires = yield* Layer.build(given)
+    const wires = yield* Layer.build(options.wire)
     const wire = Layer.succeedContext(wires as Context.Context<VendorWire>)
     // One time for the process: the chats' functions, for the head and the
     // sandbox, and the head made from them, for the turns and the

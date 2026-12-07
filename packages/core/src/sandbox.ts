@@ -40,7 +40,7 @@
 //   of the calls of one program (`calls`, none by default): the call that
 //   would pass it is not made, and the program is stopped (thread.ts says
 //   both). A host's chat sets 10 minutes and 256 calls
-//   (packages/local/src/hosted.ts). The inline engine
+//   (packages/host/src/stack.ts). The inline engine
 //   (packages/codemode/src/inline.ts) has neither: no limit in time, and
 //   no count of calls.
 // - No function is left at work. When a program ends, the functions that

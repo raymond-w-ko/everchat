@@ -11,7 +11,8 @@
     "./session": "./src/session.ts",
     "./store": "./src/mariadb.ts",
     "./tables": "./src/tables.ts",
-    "./testing": "./tests/server.ts"
+    "./testing": "./tests/server.ts",
+    "./testing/schema": "./tests/schema.ts"
   },
   "dependencies": {
     "@effect/sql-mysql2": "4.1.2",
@@ -20,7 +21,6 @@
     "effect": "4.1.2"
   },
   "devDependencies": {
-    "@everchat/server": "workspace:*",
     "@types/bun": "1.4.4"
   }
 }

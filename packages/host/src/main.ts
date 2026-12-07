@@ -1,15 +1,15 @@
-// Hosting
-// =======
-// The hosted entry: the host (`@everchat/server`) on the store on MariaDB
+// The hosted entry
+// ================
+// The host (`@everchat/server`) on the store on MariaDB
 // (`@everchat/mariadb`), for a deployment. `just host <config>` runs it from
-// the source: `bun packages/local/src/hosting.ts <config>`. It is not part
-// of the executable `everchat`: no module of the local build imports it.
+// the source: `bun packages/host/src/main.ts <config>`. It is not part of
+// the executable `everchat`: no module of the local build imports it.
 //
-// It lives in `local` because the stack of a host's chat does
-// (`./hosted.ts`: the wire over the inference gateway, and the sandbox's
-// worker, `./worker.ts`), and the host's package imports no store, no wire
-// and no engine (packages/server/AGENTS.md, "Its imports"). When the stack
-// moves to the server's package, this entry goes with it.
+// It lives in its own package, `@everchat/host`, and not in the server's:
+// the server's package imports no store, no wire, no engine and no module
+// of Bun or of Node (packages/server/AGENTS.md, "Its imports"), and this
+// entry needs all of them. Its stack is `./stack.ts`, which `everchat serve`
+// shares; its sandbox's worker is `./worker.ts`.
 //
 // What it reads
 //
@@ -20,8 +20,12 @@
 //
 //     store     the config of the store on MariaDB (`@everchat/mariadb/config`:
 //               `server`, `schema`, `pool`)
-//     listen    `{ host, port }`: where the HTTP server listens; `port` 0
-//               takes any free port
+//     listen    `{ host, port }`: where the HTTP server listens. `host` is
+//               a host's name (letters, digits, `-` and `.`, as DNS has
+//               them) or an IP address (IPv4, or IPv6 with no zone), and
+//               nothing else: no user, no password, no port, no path; a
+//               fault names the field and never the value. `port` 0 takes
+//               any free port
 //     origins   the origins of the clients' pages, as `serve` takes them
 //               (`HostOptions.origins`), at most 64
 //
@@ -30,50 +34,80 @@
 //   gets it): `EVERCHAT_MARIADB_USER` and `EVERCHAT_MARIADB_PASSWORD`, the
 //   store's user and password (`Credentials`; the design's first
 //   implementation reads AWS Secrets Manager, a later task's: this one
-//   stands in for it), and `EVERCHAT_HOST_SECRET`, the host's secret of
+//   stands in for it); `EVERCHAT_HOST_SECRET`, the host's secret of
 //   tokens, as hexadecimal digits, 32 bytes at least, which the backend
-//   that makes the tokens shares (`@everchat/server/backend`). The wire's
-//   address and key: as the terminal's (`./gateway.ts`).
+//   that makes the tokens shares (`@everchat/server/backend`); and
+//   `EVERCHAT_GATEWAY_URL` and `EVERCHAT_GATEWAY_KEY`, the address and the
+//   key of the author's inference gateway (`gatewayFromEnv`). A deployment
+//   has no person's home, so the entry does not read the terminal's file of
+//   the gateway (packages/local/src/gateway.ts): both variables are needed.
 // - The schema's files: `schema/mariadb/everchat/<table>.sql` of the
 //   repository, read once at the start, for the start's check.
 //
-// Its start, in this order: the config; the secret; the schema's files; the
-// store's layer (`chatsFromConfig`: the client, the start's check, then the
-// guard, so a second process on the same schema does not start); the HTTP
-// server; the stack (`hostedStack`, with the terminal's compactor); then
-// `serve`. A failure of any step ends the process with code 1 and one line
-// on the standard error that says why (`HostRefused`, `WrongSchema`'s
-// differences, `GuardTaken`), with no secret in it.
+// Its start, in this order: the config; the secret; the gateway; the
+// schema's files; the store's layer (`chatsFromConfig`: the client, the
+// start's check, then the guard, so a second process on the same schema
+// does not start); the HTTP server; the stack (`hostedStack`, with the
+// terminal's compactor); then `serve`. A failure of any step ends the
+// process with code 1 and one line on the standard error that says why
+// (`HostRefused`, `WrongSchema`'s differences, `GuardTaken`), with no
+// secret in it, and no value of the config's `listen.host`.
 //
 // What it prints: on the standard output one line, the server's address
-// (`http://<host>:<port>`), once it listens, and nothing else. On the
-// standard error the host's diagnostics, by Effect's logger, in logfmt, and
-// the reason of a failed start. A chat's diagnostics go into its log.
+// (`http://<host>:<port>`, an IPv6 address in brackets), once it listens,
+// and nothing else. On the standard error the host's diagnostics, by
+// Effect's logger, in logfmt, and the reason of a failed start or of the
+// end. A chat's diagnostics go into its log.
 //
-// Its stop: SIGINT or SIGTERM interrupts it (`BunRuntime.runMain`), and the
-// scope closes in reverse: `serve`'s end (each loaded chat unloaded, so each
-// launch ends), the wires, the server, the guard (its lock freed), then the
-// store's pool.
+// Its end
+//
+// - SIGINT or SIGTERM interrupts it (`BunRuntime.runMain`), and the scope
+//   closes in reverse: `serve`'s end (from its first step no request is
+//   given to a route: `503 busy`; then each loaded chat unloaded, so each
+//   launch ends), the wires, the server, the guard (its lock freed), then
+//   the store's pool.
+// - The loss of the guard (`Guard.lost`: its connection ended, or a check
+//   of the lock failed or did not answer; `@everchat/mariadb/guard`): this
+//   process is no longer the one process on the schema. It prints the line
+//   `everchat host: the lock everchat-<schema> is lost (...)` on the
+//   standard error at once, then fails, so the scope closes as above: no
+//   request is given to a route from then on, and the process exits with
+//   code 1. A store that does not answer could hold the scope's end, so
+//   the process exits with code 1 after `END_MAX` whatever is left.
 
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer"
 import * as BunRuntime from "@effect/platform-bun/BunRuntime"
 import * as BunServices from "@effect/platform-bun/BunServices"
 import { Cause, Console, Context, Effect, FileSystem, Layer, Logger, Path, Redacted, Schema, SchemaIssue } from "effect"
 import { HttpServer } from "effect/http"
+import * as net from "node:net"
 import * as os from "node:os"
-import { Chats } from "@everchat/core/store"
+import { Chats, type Pick } from "@everchat/core/store"
 import { type Config as StoreConfig, Credentials, CredentialsFailed, decodeConfig } from "@everchat/mariadb/config"
+import { Guard, GuardLost } from "@everchat/mariadb/guard"
 import { chatsFromConfig } from "@everchat/mariadb/store"
 import { TABLES } from "@everchat/mariadb/tables"
+import { openaiLayer } from "@everchat/openai"
+import { address, Gateway, GatewayError } from "@everchat/openai/gateway"
 import { serve, serverOptions } from "@everchat/server"
-import { hostedStack } from "./hosted.ts"
-import { COMPACTOR, VERSION } from "./main.ts"
-import { LIMITS } from "./serve.ts"
+import { hostedStack, LIMITS, WORKER } from "./stack.ts"
+
+// The version of the entry, in each launch's row.
+export const VERSION = "0.1.0"
+
+// The compactor's pick: the terminal's compactor model
+// (packages/local/src/main.ts, `COMPACTOR`), at a low effort.
+export const COMPACTOR: Pick = { vendor: "openai", model: "gpt-6-luna", effort: "low", speed: "slow" }
+
+// The most time from the loss of the guard to the process's end, in ms.
+export const END_MAX = 10_000
 
 // The variables of the environment that it reads, and deletes.
 export const USER_VARIABLE = "EVERCHAT_MARIADB_USER"
 export const PASSWORD_VARIABLE = "EVERCHAT_MARIADB_PASSWORD"
 export const SECRET_VARIABLE = "EVERCHAT_HOST_SECRET"
+export const URL_VARIABLE = "EVERCHAT_GATEWAY_URL"
+export const KEY_VARIABLE = "EVERCHAT_GATEWAY_KEY"
 
 // The least bytes of the secret.
 export const SECRET_MIN = 32
@@ -99,10 +133,24 @@ export interface Hosted {
   readonly origins: ReadonlyArray<string>
 }
 
+// A host's name as DNS has it: labels of letters, digits and `-`, not at a
+// label's ends, joined by `.`, 253 characters at most.
+const LABEL = "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+const HOST_NAME = new RegExp(`^(?=.{1,253}$)${LABEL}(?:\\.${LABEL})*$`)
+
+// Whether `host` is a host's name or an IP address (IPv6 with no zone). A
+// name of digits and dots only is an IPv4 address, or nothing.
+export const isListenHost = (host: string): boolean =>
+  (HOST_NAME.test(host) && !/^[0-9.]+$/.test(host)) || net.isIPv4(host) || (net.isIPv6(host) && !host.includes("%"))
+
+// The address of the server at `host` and `port`: an IPv6 address in
+// brackets.
+export const addressOf = (host: string, port: number): string => `http://${net.isIPv6(host) ? `[${host}]` : host}:${port}`
+
 const HostedSchema = Schema.Struct({
   store: Schema.Unknown,
   listen: Schema.Struct({
-    host: Schema.String.check(Schema.isMinLength(1, { message: "Expected a host that is not empty" })),
+    host: Schema.String.check(Schema.makeFilter((host) => (isListenHost(host) ? undefined : "Expected a host's name or an IP address"))),
     port: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 65_535 }, { message: "Expected a whole number from 0 to 65,535" }))
   }),
   origins: Schema.Array(Schema.String).check(Schema.isMaxLength(ORIGINS_MAX, { message: `Expected at most ${ORIGINS_MAX} origins` }))
@@ -166,6 +214,24 @@ export const secretFromEnv = (env: Record<string, string | undefined> = process.
     return Effect.succeed(Redacted.make(Uint8Array.from(text.match(/../g)!, (pair) => Number.parseInt(pair, 16))))
   })
 
+// The gateway of the environment's two variables, read and deleted.
+export const gatewayFromEnv = (env: Record<string, string | undefined> = process.env): Effect.Effect<typeof Gateway.Service, GatewayError> =>
+  Effect.gen(function*() {
+    const url = take(env, URL_VARIABLE)
+    const key = take(env, KEY_VARIABLE)
+    if (url === undefined || key === undefined) {
+      return yield* new GatewayError({ message: `set ${URL_VARIABLE} and ${KEY_VARIABLE}, the address and the key of the inference gateway` })
+    }
+    return Gateway.of({ address: yield* address(url), key: Redacted.make(key) })
+  })
+
+// Why the server could not listen: the platform's code of the error (such
+// as `EADDRINUSE`), never its message, which may hold the host.
+export const listenFault = (error: unknown): string => {
+  const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined
+  return typeof code === "string" && /^E[A-Z0-9]{1,30}$/.test(code) ? code : "an error"
+}
+
 // The text of each table's file, by its name.
 const schemaTexts = Effect.gen(function*() {
   const fs = yield* FileSystem.FileSystem
@@ -187,25 +253,33 @@ export const hosting = (file: string): Effect.Effect<never, unknown, FileSystem.
     const json = yield* Effect.try({ try: (): unknown => JSON.parse(text), catch: () => new HostRefused({ reason: "the config file is no JSON" }) })
     const config = yield* decodeHosted(json)
     const secret = yield* secretFromEnv()
+    const gateway = yield* gatewayFromEnv()
     const texts = yield* schemaTexts
-    const chats = Context.get(yield* Layer.build(chatsFromConfig(config.store, texts).pipe(Layer.provide(credentialsFromEnv()))), Chats)
+    const store = yield* Layer.build(chatsFromConfig(config.store, texts).pipe(Layer.provide(credentialsFromEnv())))
     const server = yield* Layer.build(BunHttpServer.layer({ hostname: config.listen.host, port: config.listen.port, ...serverOptions(LIMITS) })).pipe(
-      Effect.catchCause((cause) => {
-        const error = Cause.squash(cause)
-        return Effect.fail(new HostRefused({ reason: `the server could not listen on port ${config.listen.port} (${error instanceof Error ? error.message : String(error)})` }))
-      })
+      Effect.catchCause((cause) =>
+        Effect.fail(new HostRefused({ reason: `the server could not listen at listen.host, port ${config.listen.port} (${listenFault(Cause.squash(cause))})` }))
+      )
     )
     const port = (Context.get(server, HttpServer.HttpServer).address as { readonly port: number }).port
-    const stack = yield* hostedStack({ compactor: { vendor: "openai", model: COMPACTOR, effort: "low", speed: "slow" }, hub: LIMITS.hub })
+    const wire = openaiLayer.pipe(Layer.provide(Layer.succeed(Gateway, gateway)))
+    const stack = yield* hostedStack({ compactor: COMPACTOR, hub: LIMITS.hub, wire, worker: WORKER })
     yield* Layer.build(
       serve({ stack, launch: { pid: process.pid, host: os.hostname(), cwd: process.cwd(), version: VERSION }, secret, origins: config.origins, limits: LIMITS }).pipe(
-        Layer.provide(Layer.succeed(Chats, chats)),
+        Layer.provide(Layer.succeed(Chats, Context.get(store, Chats))),
         Layer.provide(Layer.succeedContext(server))
       )
     )
     // The address alone on the standard output, for a script.
-    yield* Console.log(`http://${config.listen.host}:${port}`)
-    return yield* Effect.never
+    yield* Console.log(addressOf(config.listen.host, port))
+    // Until the guard is lost: then the line at once, a bound on the end,
+    // and the failure, which closes the scope.
+    const lost = yield* Effect.flip(Context.get(store, Guard).lost)
+    yield* Console.error("everchat host: " + lost.message)
+    yield* Effect.sync(() => {
+      setTimeout(() => process.exit(1), END_MAX).unref()
+    })
+    return yield* lost
   })).pipe(Effect.provide(STDERR))
 
 // The reason of a failed start, as one line or more: the error's message,
@@ -219,6 +293,9 @@ if (import.meta.main) {
   const file = process.argv[2]
   const program = file === undefined || process.argv.length !== 3
     ? Console.error("everchat host: give one argument, the path of the config file").pipe(Effect.andThen(Effect.fail("usage")))
-    : hosting(file).pipe(Effect.tapCause((cause) => (Cause.hasInterruptsOnly(cause) ? Effect.void : Console.error("everchat host: " + reason(cause)))))
+    : hosting(file).pipe(
+      // The loss of the guard was told at once (`hosting`).
+      Effect.tapCause((cause) => (Cause.hasInterruptsOnly(cause) || Cause.squash(cause) instanceof GuardLost ? Effect.void : Console.error("everchat host: " + reason(cause))))
+    )
   BunRuntime.runMain(program.pipe(Effect.provide(BunServices.layer)), { disableErrorReporting: true })
 }

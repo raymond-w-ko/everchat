@@ -75,10 +75,18 @@
 //   no such entry, or an import that the walk cannot follow (a file it
 //   cannot read, a relative path to no file, an entry that the core's
 //   exports lack), each path of the core is the store's.
+// - the hosted entry, end to end (`just alone`, with `HOSTED_FILE`,
+//   packages/host/tests/hosted.test.ts): when `packages/host` is reached
+//   whole (a change of the entry, of its stack, or of a package that it
+//   imports: `server`, `mariadb`, `openai`, `codemode`, the core) and the
+//   MariaDB tier does not run; that tier runs the file too (`mariadb_more`
+//   of the `justfile`). The file needs a MariaDB server, so the unit tier
+//   only skips it.
 //
 // Each tier runs by its own recipe (`just check`, `just test <paths>`,
-// `just test-build`, `just test-mariadb`, `just full`), so that it has the
-// recipe's flags and guards, and a later change of them applies here too.
+// `just test-build`, `just test-mariadb`, `just alone <file>`, `just full`),
+// so that it has the recipe's flags and guards, and a later change of them
+// applies here too.
 // The tiers run in that order, and the first that fails ends the run with
 // its code: the code is 0 only when each one passed.
 //
@@ -128,6 +136,9 @@ export interface Scope {
 
 const FULL_AT_ROOT = new Set(["package.json", "bun.lock", "bunfig.toml", "justfile"])
 const MARIADB_TIER = new Set(["mariadb", "sqlite"])
+// The hosted entry's package, and its file of the MariaDB tier.
+const HOST = "host"
+export const HOSTED_FILE = "packages/host/tests/hosted.test.ts"
 const SCHEMA_PAGE = "docs/schema.html"
 const PAGE_READERS = ["sqlite", "mariadb"]
 const CORE = "core"
@@ -266,6 +277,8 @@ export const scope = (paths: ReadonlyArray<string>, tree: Tree): Scope => {
   const steps: Array<ReadonlyArray<string>> = [["check"], ["test", ...targets]]
   if (build) steps.push(["test-build"])
   if (tier.length > 0) steps.push(["test-mariadb"])
+  const hosted = tier.length === 0 && whole.has(HOST)
+  if (hosted) steps.push(["alone", HOSTED_FILE])
 
   const importers = sorted([...reached].filter((dir) => !changed.has(dir)))
   const why = [
@@ -278,7 +291,8 @@ export const scope = (paths: ReadonlyArray<string>, tree: Tree): Scope => {
     "check",
     "test (" + why.join("; ") + ")",
     ...(build ? ["test-build (local reached)"] : []),
-    ...(tier.length > 0 ? ["test-mariadb (" + tier[0] + (tier.length > 1 ? " and " + (tier.length - 1) + " more" : "") + ")"] : [])
+    ...(tier.length > 0 ? ["test-mariadb (" + tier[0] + (tier.length > 1 ? " and " + (tier.length - 1) + " more" : "") + ")"] : []),
+    ...(hosted ? ["alone " + HOSTED_FILE + " (host reached)"] : [])
   ]
   return { line: "land: " + tiers.join(", "), steps }
 }

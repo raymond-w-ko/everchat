@@ -798,7 +798,8 @@ test("the real tables are the documents' rows: each package's built-ins, for its
     "@everchat/server": { src: [], tests: "any" },
     "@everchat/mcp": { src: [], tests: "any" },
     "@everchat/wakeups": { src: [], tests: "any" },
-    "@everchat/codemode": { src: ["node:fs/promises", "node:module", "node:worker_threads"], tests: "any" }
+    "@everchat/codemode": { src: ["node:fs/promises", "node:module", "node:worker_threads"], tests: "any" },
+    "@everchat/host": { src: ["node:net", "node:os"], tests: "any" }
   })
   expect(BUDGETS).toEqual([
     { package: "@everchat/core", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/mcp/", "packages/wakeups/", "packages/mariadb/"] },
@@ -808,7 +809,9 @@ test("the real tables are the documents' rows: each package's built-ins, for its
     { package: "@everchat/codemode", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/server/", "packages/mcp/", "packages/wakeups/", "packages/mariadb/"] },
     { package: "@everchat/server", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/wakeups/", "packages/mariadb/"] },
     { package: "@everchat/mcp", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/wakeups/", "packages/mariadb/"] },
-    { package: "@everchat/wakeups", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/mcp/", "packages/mariadb/"] }
+    { package: "@everchat/wakeups", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/mcp/", "packages/mariadb/"] },
+    { package: "@everchat/host", from: "files", forbid: ["packages/local/", "packages/wakeups/"] },
+    { package: "@everchat/local", from: "files", forbid: ["packages/mariadb/"] }
   ])
 })
 
@@ -909,8 +912,12 @@ for (const from of ["@everchat/core", "@everchat/sqlite", "@everchat/codemode", 
   })
 }
 
-test("budget: local, with no row, may import @everchat/mariadb", () => {
-  expect(check(importing("@everchat/local", "@everchat/mariadb/client").root)).toEqual([])
+// The store on MariaDB is the hosted entry's (`@everchat/host`): local
+// reaches none of it, also through the host's stack, which it imports.
+test("budget: local may not import @everchat/mariadb, by its row; it may import the host's stack, which reaches no file of mariadb", () => {
+  const { root, file } = importing("@everchat/local", "@everchat/mariadb/client")
+  expect(check(root)).toEqual([file + ":1: budget, @everchat/local must not reach packages/mariadb/: @everchat/mariadb/client"])
+  expect(check(importing("@everchat/local", "@everchat/host/stack").root)).toEqual([])
 })
 
 // No `.sql` file is under a package (lead, ec-z0fwbr, K1: the schema's
@@ -964,7 +971,12 @@ test("the script prints the faults and fails, and passes a clean workspace", () 
   // with them. The failing tree tries each real row: the core's b.ts, and
   // each stub, reach local's x.ts.
   const script = path.join(import.meta.dir, "graph.ts")
-  const failing = workspace({ ...stubs(true), [B]: `import "typescript"\nimport "../../local/src/x.ts"\n` })
+  // Local's row: a file of local reaches mariadb's stub.
+  const failing = workspace({
+    ...stubs(true),
+    [B]: `import "typescript"\nimport "../../local/src/x.ts"\n`,
+    "packages/local/src/zz_store.ts": `import "../../mariadb/src/stub.ts"\n`
+  })
   const bad = Bun.spawnSync(["bun", script, failing], { stderr: "pipe", stdout: "pipe" })
   expect(bad.exitCode).toBe(1)
   const faults = check(failing)

@@ -8,8 +8,8 @@ check and the guard), the list of the schema's tables and the start's check
 of a schema against its files; the schema itself and the rights of its
 user are `schema/mariadb/` and `schema/mariadb-admin/` at the root ("The
 schema's files", "The rights"). The hosted entry that serves it is
-`packages/local/src/hosting.ts`. The root `AGENTS.md` holds the rules for
-every file.
+`packages/host/src/main.ts` (`@everchat/host`). The root `AGENTS.md` holds
+the rules for every file.
 
 ## Files and entries
 
@@ -47,9 +47,10 @@ every file.
   interface of the user and the password, with `Credentials.fixed`, and its
   error `CredentialsFailed`.
 - `./guard` (`packages/mariadb/src/guard.ts`): the guard of one process for
-  each schema ("The guard"): `takeGuard(schema)` and `guardLayer(schema)`,
-  the tag `Guard` (`held`), its error `GuardTaken`, `lockName` and
-  `WAIT_TIMEOUT`.
+  each schema ("The guard"): `takeGuard(schema, watch)` and
+  `guardLayer(schema, watch)`, the tag `Guard` (`held`, `lost`), its errors
+  `GuardTaken` and `GuardLost`, `lockName`, `WAIT_TIMEOUT`, and the watch's
+  times (`Watch`, `WATCH`).
 - `./session` (`packages/mariadb/src/session.ts`): `session(options)`, the
   store's client ("The store's client"): the layer of `effect`'s
   `SqlClient` alone, over `client(options)` with the same `Options`, through
@@ -63,7 +64,8 @@ every file.
 - `./store` (`packages/mariadb/src/mariadb.ts`): the store on MariaDB ("The
   store on MariaDB"): `mariadbDialect(guard)`, MariaDB's `Dialect` of the
   shared store (`@everchat/sqlite/sql`) with the guard of the process;
-  `chatsLayer(options, texts)`, the product's layer of the tag `Chats`: the
+  `chatsLayer(options, texts)`, the product's layer of the tags `Chats` and
+  `Guard` (a host ends at the guard's loss): the
   driver's client, the store's client, then at its build the start's check
   of the schema against `texts` (`WrongSchema`), then the guard of
   `options.schema` (`GuardTaken`); `chatsFromConfig(config, texts)`, the
@@ -84,8 +86,10 @@ every file.
   makes the store's user on it (`USER`, `everchat`, with the tests'
   `PASSWORD`). A file under the package's
   `tests/` is a test to `tools/graph.ts`, so it may import any built-in.
-- `packages/mariadb/tests/schema.ts` (no entry): the tests' help of the
-  schema, the one way in which a test of the package gets one: `texts()`,
+- `./testing/schema` (`packages/mariadb/tests/schema.ts`): the tests' help
+  of the schema, the one way in which a test gets one (the package's, and
+  the hosted entry's end to end, `packages/host/tests/hosted.test.ts`):
+  `texts()`,
   each table's file by its name; `seed()`, the seed's text; and
   `grants()`, the grants' text; and
   `make(server, name)`, which makes the schema `name` on a server of
@@ -100,8 +104,6 @@ every file.
   itself, on its own connection. `HELD`, the layer of a guard that is held,
   which its stores take (a place is a schema of its own, and the suites open
   a place's reads inside its store).
-- `packages/mariadb/tests/hosted.test.ts`: the hosted entry end to end
-  ("The hosted entry, end to end").
 - The tests of one module sit next to it, in `packages/mariadb/src/`; the
   helper's own tests are `packages/mariadb/tests/server.test.ts`. The tests
   of the schema's files are `packages/mariadb/src/tables.test.ts`, and those
@@ -127,7 +129,8 @@ Each of these is a later bead of the plan of the store on MariaDB
   client (`./session`) sets it, and holds no SQL of the store and no
   dialect.
 - No lease yet, and no stage rule: the guard refuses a second process on
-  a schema at its start ("The guard"), but it fences no write.
+  a schema at its start, and its watch ends a host that lost it ("The
+  guard"), but it fences no write.
 - No implementation of `Credentials` that reads AWS Secrets Manager (a
   later task's): the hosted entry reads the environment in its place.
 
@@ -142,11 +145,11 @@ or of Node. `tools/graph.ts` holds it:
 - The package's files (not its tests) may import no built-in module.
 - They may reach only `packages/core/` and `packages/sqlite/src/sql.ts`,
   besides the package's own files.
-- The rows of the core, sqlite, codemode, server, mcp and wakeups there
-  forbid `packages/mariadb/`, so only `packages/local` may import the
-  package today: its hosted entry, `packages/local/src/hosting.ts`. The
-  package's tests import `@everchat/server` (its `./backend`, for a token
-  and a chat), a development dependency.
+- The rows of the core, sqlite, codemode, server, mcp, wakeups and local
+  there forbid `packages/mariadb/`, so only `@everchat/host` may import the
+  package today: its hosted entry, `packages/host/src/main.ts`. The
+  package's tests import no other package of the workspace but the core and
+  sqlite.
 
 The type program `packages/mariadb/tsconfig.json` checks its sources and
 its tests with the Bun types. The driver's declarations need Node's types,
@@ -539,7 +542,7 @@ address.
 `Credentials` is the interface of the user and the password (`get`, read
 once, at the build of the store's layer), as the design says ("One database
 user"): `Credentials.fixed` gives fixed ones (the tests'); the hosted entry
-reads two variables of its environment (`packages/local/src/hosting.ts`)
+reads two variables of its environment (`packages/host/src/main.ts`)
 until the implementation over AWS Secrets Manager, a later task's.
 
 `chatsFromConfig(config, texts)` (`./store`) is the store's layer of a
@@ -566,12 +569,35 @@ the connection, and the lock), false on any failure, is what the dialect's
 taken as a crash only while the guard is held. A server that drops the
 guard's connection (a kill, a restart, a network fault) frees the lock;
 then the process takes no chat with an open launch, and a second process
-may start. The guard fences no write: that is the lease's.
+may start.
+
+`lost` fails with `GuardLost` once the guard's watch sees the loss, and
+never ends before. The watch, a fiber of the guard's scope, sees it by the
+driver's connection's events `end` and `error` (`closed`: a kill, the
+server's end, a reset), by a check of `held` each `WATCH.every` (1 s) that
+answers false or fails (`check`), or by such a check that does not answer
+within `WATCH.within` (5 s; `slow`: a server that stopped, or a network that
+drops packets with no reset). At the loss the watch destroys the guard's
+connection's socket: the driver fails each statement that waits on it, and
+the scope's end does not wait on the server (no `release_lock` then: the
+server freed the lock, or frees it when it sees the end). `held` is then
+false with no statement. The hosted entry (`@everchat/host`) races its
+serving against `lost`, and exits at the loss. The guard fences no write
+between the loss and the moment the watch sees it: that is the lease's.
+
+The guard reads the driver's own connection under a reserved one (the
+field `conn` of `@effect/sql-mysql2`'s connection, which its type does not
+name, and mysql2's `stream`); without them the take dies, so an upgrade of
+the driver that drops them fails every case of the guard.
 
 The cases: `src/guard.test.ts` (a second take refused, another schema's
-passing, the lock freed at the end and at a killed connection, the layer's
-check before the guard, the takeover with the guard held and refused with
-it lost), and two processes in `tests/hosted.test.ts`.
+passing, the lock freed at the end and at a killed connection, the watch
+seeing a kill by the connection's events with no check, and a stopped
+server (SIGSTOP) by the check's bound, with a scope's end that does not
+wait on it; the layer's check before the guard, the takeover with the
+guard held and refused with it lost), and two processes in
+`packages/host/tests/hosted.test.ts` (a second host refused; a killed guard
+connection that ends the first host, and a second host that then starts).
 
 ## The rights
 
@@ -602,7 +628,8 @@ image) and no `replace` (it needs delete). The start's check needs
 `tests/server.ts` makes the user (`'everchat'@'%'`) on each private server,
 `tests/schema.ts` and the harness run the grants on each schema, and the
 store's tests (the contract, `src/mariadb.test.ts`, `src/guard.test.ts`,
-the comparison, `tests/hosted.test.ts`) run as that user. `src/grants.test.ts`
+the comparison, and the hosted entry's `packages/host/tests/hosted.test.ts`)
+run as that user. `src/grants.test.ts`
 proves what passes (the check, a read and an insert of each table, each
 column's update, the old diagnostics' delete) and what is refused, each
 with the server's number: an update of each table that refuses one (1142),
@@ -613,25 +640,24 @@ does not list it), and a table made, altered, dropped or truncated.
 
 ## The hosted entry, end to end
 
-`tests/hosted.test.ts` runs the hosted entry
-(`packages/local/src/hosting.ts`) as a process, by its path, on a private
-server, as the store's user, with a fake vendor on this machine, over HTTP:
+`packages/host/tests/hosted.test.ts` runs the hosted entry
+(`packages/host/src/main.ts`) as a process, by its path, on a private
+server, as the store's user, with a fake vendor on this machine, over HTTP
+(the host's `AGENTS.md` says its cases):
 
-- two tenants, each with a chat; a message with a key into each, both
-  `200` with the same numbers (`n` 1, message 0); the turns' ends; the
-  host's stop (SIGTERM) and a new host; the same key again gives the same
-  numbers with `repeat`; each chat's events from 0 are numbered 1, 2, ...
-  with no hole, with one `accepted`; each chat's messages are 0 and 1, each
-  with its own text; a token of one tenant gets `404` for the other's chat,
-  also one that names it; each launch ended (`exit`), none as a crash;
-- two processes: a second refuses to start (code 1, `GuardTaken`'s line)
-  while the first serves; after the first is killed (SIGKILL: its launch
-  stays open, its lock goes with its connection) a new one starts, and its
-  message closes the dead launch as a crash.
+- two tenants, a keyed send into each, a restart and the replay, each
+  chat's events and its own reply, and no read across tenants;
+- two processes: a second refuses to start while the first serves; after
+  the first is killed (SIGKILL) a new one starts, and closes the dead
+  launch as a crash;
+- the guard lost: root kills the first host's guard connection, the first
+  host exits with code 1 and the line of `GuardLost`, and a second starts;
+- a port that is taken: code 1, and a line with no host.
 
-It runs in the MariaDB tier (the package's files). `just land` runs that
-tier for a change of `packages/mariadb`, not of `local` or `server`: the
-entry's own files run it in `just full`.
+It runs in the MariaDB tier (`mariadb_more` of the `justfile`), on the
+servers of the depth. `just land` runs it with that tier, and alone
+(`just alone`) for a change that reaches `packages/host` and not the tier
+(the entry, its stack, the server).
 
 ## The start's check
 
@@ -802,8 +828,8 @@ packages/mariadb/src/config.test.ts packages/mariadb/src/grants.test.ts
 packages/mariadb/src/guard.test.ts
 packages/mariadb/src/mariadb.test.ts packages/mariadb/src/session.test.ts
 packages/mariadb/src/store.test.ts packages/mariadb/src/tables.test.ts
-packages/mariadb/src/tenant.test.ts packages/mariadb/tests/hosted.test.ts
-packages/mariadb/tests/server.test.ts`,
+packages/mariadb/src/tenant.test.ts packages/mariadb/tests/server.test.ts
+packages/host/tests/hosted.test.ts`,
 where the cases on a server skip. `src/compare.test.ts` is the comparison
 of the two stores.
 The cases of the store (`src/mariadb.test.ts`) are all on a server: one of

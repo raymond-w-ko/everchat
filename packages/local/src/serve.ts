@@ -28,15 +28,19 @@
 //   (`crypto.getRandomValues`), held in memory only (the secret as a
 //   `Redacted`). So a token or a page's address of an earlier start opens
 //   nothing.
-// - Its stack: `hostedStack` (hosted.ts), with the compactor's pick and the
-//   pick of a new chat that main.ts gives (the terminal's defaults), the hub
-//   of the host's limits and the default cap of one answer. The launch's
+// - Its stack: `hostedStack` (`@everchat/host/stack`), with the compactor's
+//   pick and the pick of a new chat that main.ts gives (the terminal's
+//   defaults), the hub of the host's limits, the default cap of one answer,
+//   the terminal's wire over the inference gateway (`openaiLayer` over
+//   `gatewayLayer`, ./gateway.ts) and the terminal's worker (`./worker.ts`,
+//   next to main.ts, as the executable needs it). The launch's
 //   fields are the terminal's: the pid, the host's name, the version; the
 //   work directory is the home (a host's chat has none of its own).
 // - The host's limits: the defaults, but `hub` and `store`, which this module
 //   needs before the host is made (the stack's hub, the file's store limit):
-//   it gives those two to the host with the defaults' values (`LIMITS`), so
-//   the host's limits are the ones that the stack and the file use.
+//   it gives those two to the host with the defaults' values (`LIMITS`, the
+//   host's package's), so the host's limits are the ones that the stack and
+//   the file use.
 //
 // What it prints
 //
@@ -70,7 +74,9 @@ import * as path from "node:path"
 import { Chats, type Pick } from "@everchat/core/store"
 import { serve, serverOptions } from "@everchat/server"
 import { chatsLayer } from "@everchat/sqlite/bun"
-import { hostedStack } from "./hosted.ts"
+import { hostedStack, LIMITS } from "@everchat/host/stack"
+import { openaiLayer } from "@everchat/openai"
+import { gatewayLayer } from "./gateway.ts"
 import { NoPort } from "./inspector.ts"
 
 // The port when no argument gives one (the inspector's is 4680).
@@ -82,9 +88,9 @@ export const FILE = "serve.db"
 // The one local tenant.
 export const TENANT = "00000000-0000-4000-8000-000000000001"
 
-// The two limits of the host that are needed before the host is made, at the
-// values of its defaults (packages/server/src/limits.ts, `DEFAULTS`).
-export const LIMITS = { hub: 1_024, store: 5_000 }
+// The program of the sandbox's worker thread: the terminal's, next to
+// main.ts and this file (main.ts, `WORKER`, says why).
+const WORKER = new URL("./worker.ts", import.meta.url)
 
 export interface ServeOptions {
   readonly home: string // the home, which is there
@@ -129,7 +135,7 @@ export const host = (given: ServeOptions): Effect.Effect<never, unknown> =>
     const origin = `http://${authority}`
     const secret = Redacted.make(crypto.getRandomValues(new Uint8Array(32)))
     const start = hex(crypto.getRandomValues(new Uint8Array(16)))
-    const stack = yield* hostedStack({ compactor: given.compactor, hub: LIMITS.hub })
+    const stack = yield* hostedStack({ compactor: given.compactor, hub: LIMITS.hub, wire: openaiLayer.pipe(Layer.provide(gatewayLayer)), worker: WORKER })
     yield* Layer.build(
       serve(
         { stack, launch: { pid: process.pid, host: os.hostname(), cwd: given.home, version: given.version }, secret, origins: [origin], limits: LIMITS },

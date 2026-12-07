@@ -46,7 +46,7 @@ guide doesn't cover, search through the source code in `node_modules/effect/src`
 ## Layout
 
 The new code is a Bun workspace (`"workspaces"` in the root `package.json`)
-with nine packages, each in `packages/<name>/` with its own `package.json`.
+with ten packages, each in `packages/<name>/` with its own `package.json`.
 A package's entries are the keys of its `exports` (see "Be modular").
 Each package's own matter, its entries too, is in its `AGENTS.md`:
 
@@ -59,13 +59,14 @@ Each package's own matter, its entries too, is in its `AGENTS.md`:
 - `packages/server/AGENTS.md`: `@everchat/server`, the host of many chats over HTTP and WebSocket.
 - `packages/mcp/AGENTS.md`: `@everchat/mcp`, the client of functions from outside (MCP).
 - `packages/wakeups/AGENTS.md`: `@everchat/wakeups`, the wake-ups by time: reminders and routines.
+- `packages/host/AGENTS.md`: `@everchat/host`, the hosted entry: the host on the store on MariaDB, and the stack of a host's chat.
 - `packages/<name>/src/x.test.ts`: the tests of one module sit next to it
   (`x.ts`), in its package. A test goes with the code that it tests.
 
-Today nine of them exist: `@everchat/core`, `@everchat/openai`,
+Today ten of them exist: `@everchat/core`, `@everchat/openai`,
 `@everchat/sqlite`, `@everchat/mariadb`, `@everchat/codemode`,
-`@everchat/local`, `@everchat/server`, `@everchat/mcp` and
-`@everchat/wakeups` ("Be modular" has all ten).
+`@everchat/local`, `@everchat/server`, `@everchat/mcp`,
+`@everchat/wakeups` and `@everchat/host` ("Be modular" has all eleven).
 Each of the three cut out of `local` holds less than its row says:
 `openai` has the wire for OpenAI and none for Anthropic, `sqlite` an
 entry for Bun only (`./bun`), and `codemode` two engines, `./thread`
@@ -81,7 +82,9 @@ credentials' interface (`./config`), and the driver's client over a socket
 or TCP with verified TLS (`./client`), with no lease yet and no reading of
 AWS Secrets Manager; the store's user's rights are
 `schema/mariadb-admin/grants.sql`, and the hosted entry that serves it is
-`packages/local/src/hosting.ts` (`just host <config>`).
+`packages/host/src/main.ts` (`just host <config>`). `host` holds that
+entry and the stack of a host's chat (`./stack`), which `everchat serve`
+of `local` shares.
 `cloudflare` does not exist yet.
 
 Run the full check (see "Checks") before you say that a change is done.
@@ -105,7 +108,7 @@ The rest:
 - `docs/notes.md`: facts about the tools that cost time to find. Read it
   before you work on the store, the inspector, or their tests.
 - `tools/`: scripts outside the packages, which import them by their names
-  (the root `package.json` names all nine); `just check` checks the types of
+  (the root `package.json` names all ten); `just check` checks the types of
   all but `golden.ts` (`tools/tsconfig.json`). `tools/graph.ts` is a step of
   `just check` (see "Be modular"), and `tools/graph.test.ts` its tests.
   `tools/golden.ts` makes `packages/local/tests/golden.json` from the old
@@ -168,7 +171,9 @@ The rest:
   one that failed in the deep check by `just depth=deep alone <file>`.
 - MariaDB check: `just test-mariadb`, every test of `packages/mariadb` (the
   helper `packages/mariadb/tests/server.ts`, the driver's client, and the
-  schema's files of `schema/mariadb/`, made on each server) on private
+  schema's files of `schema/mariadb/`, made on each server), and the hosted
+  entry end to end (`packages/host/tests/hosted.test.ts`, `mariadb_more` in
+  the `justfile`), on private
   MariaDB servers, each on a socket in the test's temporary directory,
   with no TCP port: at the depth `full` on 10.11, and the files whose
   cases differ by version (`mariadb_both` in the `justfile`) on 11.8 too;
@@ -187,7 +192,10 @@ The rest:
   each changed package and of the packages that import it (their tests
   too), with the tests of `tools/` that import one of them, `test-build`
   when `packages/local` is among them, the MariaDB tier for a change of
-  `mariadb`, `sqlite`, the core's store or `schema/`. A change of
+  `mariadb`, `sqlite`, the core's store or `schema/`, and else, when
+  `packages/host` is among them (a change of the hosted entry, its stack,
+  the server, or another package that it imports), the hosted entry's file
+  end to end alone (`just alone packages/host/tests/hosted.test.ts`). A change of
   docs only runs `just check`; a change of what every tier depends on (the
   root's manifests, `bun.lock`, `bunfig.toml`, `tsconfig*.json`, the
   `justfile`, `tools/`) runs `just full`, and so does a symlink anywhere in
@@ -277,8 +285,8 @@ it. In particular, the core (the memory and the agent loop) must not depend on
 the server, the web, accounts, or billing. In the old code the chat logic
 lives in `ref/src/server.ts`, so this is a large change.
 
-The ten packages of the design (`docs/design.md`, "Packages"), and what each
-may import:
+The ten packages of the design (`docs/design.md`, "Packages"), and one more,
+`@everchat/host`, and what each may import:
 
 | Package | Holds | May import |
 | --- | --- | --- |
@@ -288,10 +296,20 @@ may import:
 | `@everchat/mariadb` | the store on MariaDB | `core`, `sqlite` (its entry `./sql` only), `@effect/sql-mysql2` |
 | `@everchat/codemode` | the engine: in a worker thread, or in a separate Worker | `core`, `quickjs-wasi` |
 | `@everchat/mcp` | the client of functions from outside (MCP): the load of a server's definitions, the checks, a call | `core`, `@modelcontextprotocol/client`, `@earendil-works/pi-schema` |
-| `@everchat/local` | the terminal, the shell, the files, the inspector, the executable; for now `everchat serve` and the hosted entry | `core`, `openai`, `sqlite`, `codemode`, `mcp`, `wakeups`, `server` and `mariadb` (the hosts, until the stack moves to `server`), `@modelcontextprotocol/client` (its stdio entry), `pi-tui`, `@effect/platform-bun` |
+| `@everchat/local` | the terminal, the shell, the files, the inspector, the executable; for now `everchat serve` | `core`, `openai`, `sqlite`, `codemode`, `mcp`, `wakeups`, `server` and `host` (its stack, for `everchat serve`), `@modelcontextprotocol/client` (its stdio entry), `pi-tui`, `@effect/platform-bun`; not `mariadb` |
 | `@everchat/server` | HTTP and WebSocket, the lease, the provider | `core`, `openai`, `mariadb`, `codemode`, `mcp` |
 | `@everchat/cloudflare` | the Durable Object of a chat | `core`, `openai`, `sqlite`, `codemode` |
 | `@everchat/wakeups` | reminders and routines, optional | `core` |
+| `@everchat/host` | the hosted entry (the host on the store on MariaDB, a process of Bun), and the stack of a host's chat | `core`, `server`, `mariadb`, `openai`, `codemode`, `mcp`, `@effect/platform-bun` |
+
+`@everchat/host` is not one of the design's ten. The server's package may
+hold no store, no wire, no engine and no module of Bun or of Node
+(`packages/server/AGENTS.md`, "Its imports"), and the hosted entry needs
+all of them; `local` must not hold the store on MariaDB. So the entry and
+its stack have a small package of their own, between the two: it imports
+the server and the store, and `local` imports only its stack. When the
+server's package takes the lease and the provider, its rule of imports is
+the design's to settle again, and `host` may then go into it.
 
 The rules that keep the boundaries:
 
@@ -414,7 +432,7 @@ Write the new code with Effect. In particular:
   usage and what else `effect/cli` prints, the reason why the program could not
   start, and the inspector's address), and `packages/local/src/pipe.ts`, whose
   output is the standard output. The hosted entry,
-  `packages/local/src/hosting.ts`, is a process of its own with no screen:
+  `packages/host/src/main.ts`, is a process of its own with no screen:
   it prints its address, the reason why it could not start, and its
   diagnostics in logfmt. To say something about the program's own work,
   log it with Effect (`Effect.logWarning`, `Effect.logError`), with the

@@ -107,7 +107,8 @@ export const BUILTINS: Builtins = {
   "@everchat/server": { src: [], tests: "any" },
   "@everchat/mcp": { src: [], tests: "any" },
   "@everchat/wakeups": { src: [], tests: "any" },
-  "@everchat/codemode": { src: ["node:fs/promises", "node:module", "node:worker_threads"], tests: "any" }
+  "@everchat/codemode": { src: ["node:fs/promises", "node:module", "node:worker_threads"], tests: "any" },
+  "@everchat/host": { src: ["node:net", "node:os"], tests: "any" }
 }
 type Rule = "any" | ReadonlyArray<string>
 export type Builtins = Readonly<Record<string, { readonly src: Rule; readonly tests: Rule }>>
@@ -136,7 +137,9 @@ export const BUDGETS: ReadonlyArray<Budget> = [
   { package: "@everchat/codemode", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/server/", "packages/mcp/", "packages/wakeups/", "packages/mariadb/"] },
   { package: "@everchat/server", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/wakeups/", "packages/mariadb/"] },
   { package: "@everchat/mcp", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/wakeups/", "packages/mariadb/"] },
-  { package: "@everchat/wakeups", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/mcp/", "packages/mariadb/"] }
+  { package: "@everchat/wakeups", from: "files", forbid: ["packages/local/", "packages/openai/", "packages/sqlite/", "packages/codemode/", "packages/server/", "packages/mcp/", "packages/mariadb/"] },
+  { package: "@everchat/host", from: "files", forbid: ["packages/local/", "packages/wakeups/"] },
+  { package: "@everchat/local", from: "files", forbid: ["packages/mariadb/"] }
 ]
 
 export interface Tables {

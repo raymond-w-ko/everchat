@@ -120,7 +120,7 @@ for (const stop of ["SIGTERM to just", "SIGINT to the group"] as const) {
     const { runs, code, left, scratches } = await stopped(["workers=7", "test_timeout=1234", "seeds=5", "full"], 3, stop)
     const argv = runs.map((run) => [run.argv, run.depth, run.seeds, run.versions]).sort()
     expect(argv).toEqual([
-      ["test --isolate --parallel=2 --timeout 1234 packages/mariadb", "full", "5", "10.11.18"],
+      ["test --isolate --parallel=2 --timeout 1234 packages/mariadb packages/host/tests/hosted.test.ts", "full", "5", "10.11.18"],
       ["test --parallel=7 --timeout 1234 packages/local/tests/main.test.ts packages/local/tests/pipe.test.ts packages/local/tests/inspect.test.ts packages/local/tests/serve.test.ts", "full", "5", ""],
       ["test --parallel=7 --timeout 1234", "full", "5", ""]
     ])
@@ -139,8 +139,8 @@ test.skipIf(JUST === null)("just deep: the three tiers' Bun runs have the depth 
   const argv = runs.map((run) => [run.argv.split(" ").at(-1), run.depth, run.seeds, run.versions]).sort()
   expect(argv).toEqual([
     ["20000", "deep", "", ""],
-    ["packages/local/tests/serve.test.ts", "deep", "", ""],
-    ["packages/mariadb", "deep", "", "10.11.18 11.8.9"]
+    ["packages/host/tests/hosted.test.ts", "deep", "", "10.11.18 11.8.9"],
+    ["packages/local/tests/serve.test.ts", "deep", "", ""]
   ])
   expect(code).not.toBe(0)
   expect(left).toEqual([])

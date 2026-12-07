@@ -5,7 +5,6 @@
   "type": "module",
   "exports": {
     "./gateway": "./src/gateway.ts",
-    "./hosted": "./src/hosted.ts",
     "./limitfile": "./src/limitfile.ts",
     "./localfunctions": "./src/localfunctions.ts",
     "./shell": "./src/shell.ts",
@@ -16,7 +15,7 @@
     "@effect/platform-bun": "4.1.2",
     "@everchat/codemode": "workspace:*",
     "@everchat/core": "workspace:*",
-    "@everchat/mariadb": "workspace:*",
+    "@everchat/host": "workspace:*",
     "@everchat/mcp": "workspace:*",
     "@everchat/openai": "workspace:*",
     "@everchat/server": "workspace:*",

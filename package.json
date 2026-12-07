@@ -10,6 +10,7 @@
   "devDependencies": {
     "@everchat/codemode": "workspace:*",
     "@everchat/core": "workspace:*",
+    "@everchat/host": "workspace:*",
     "@everchat/local": "workspace:*",
     "@everchat/mariadb": "workspace:*",
     "@everchat/mcp": "workspace:*",

@@ -2,8 +2,8 @@
 // "The smallest smoke test"; docs/host.md, section 8, "What is not proved
 // here"): `serve` on a real Bun server built with `serverOptions`, over a real
 // SQLite file, with the stack of a host's chat (`hostedStack` of
-// `@everchat/local/hosted`) and a fake wire in place of the gateway's. No
-// request goes to a real model.
+// `@everchat/host/stack`, with the hosted entry's worker) and a fake wire in
+// place of the gateway's. No request goes to a real model.
 //
 // The body: one message with an outside key in by R1, its turn (a program
 // that calls `date`, then a text), the same whole events by R4, R5 and R6
@@ -20,7 +20,7 @@ import { HttpServer } from "effect/http"
 import * as os from "node:os"
 import { type Event as WireEvent, type Reply, type Request as Asked, VendorWire } from "@everchat/core/request"
 import { Chats, type NewMessage } from "@everchat/core/store"
-import { hostedStack } from "@everchat/local/hosted"
+import { hostedStack, WORKER } from "@everchat/host/stack"
 import { newFile, PICK, reply, rows } from "@everchat/local/testing"
 import { chatsLayer } from "@everchat/sqlite/bun"
 import { makeChat, makeToken } from "./backend.ts"
@@ -74,7 +74,7 @@ const served = async (): Promise<Served> => {
   const built = await Effect.runPromise(Effect.gen(function*() {
     const chats = Context.get(yield* Layer.buildWithScope(chatsLayer(file), scope), Chats)
     const server = yield* Layer.buildWithScope(BunHttpServer.layer({ hostname: "127.0.0.1", port: 0, ...serverOptions() }), scope)
-    const stack = yield* hostedStack({ compactor: PICK, hub: 1_024, wire }).pipe(Effect.provideService(Scope.Scope, scope))
+    const stack = yield* hostedStack({ compactor: PICK, hub: 1_024, wire, worker: WORKER }).pipe(Effect.provideService(Scope.Scope, scope))
     yield* Layer.buildWithScope(
       serve({ stack, launch: LAUNCH, secret: SECRET, origins: [] }).pipe(
         Layer.provide(Layer.succeed(Chats, chats)),
