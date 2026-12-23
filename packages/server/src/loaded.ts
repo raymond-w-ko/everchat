@@ -83,19 +83,23 @@
 //   It waits until the load is published, so a load that fails has sent
 //   nothing. With a paid loss in the chat's count it waits for the count's
 //   pause too, so that a load for a message pays no sooner than one of the
-//   loader's own; the message, once it is in the log, ends that wait. Then
-//   it notes in the load's tally that a request is out.
+//   loader's own; the message, once it is in the log, ends that wait. At
+//   the end of the tries only such a message ends it, however long it takes:
+//   a load that has none when the lock is free is unloaded, so it keeps no
+//   place. Then it notes in the load's tally that a request is out.
 // - The write. `noted` is the store that the stack gets: a commit with the
 //   result (a turn's step, a compaction's node) takes the note back, and one
 //   with a turn's end begins the tally again. A commit that accepts a
-//   message ends the chat's count: all of it begins again.
+//   message ends the chat's count: all of it begins again. So does the
+//   repeat of a message whose commit was reported as failed, but passed.
 // - The end of a try. `release` ends every load, one that failed too, and
 //   puts its tally into the chat's count (`settle`), which gives the pause
 //   before the next try: `first` ms, twice as long after each try in a row
 //   that wrote nothing, `most` ms at the most, with no end, whatever the
 //   fault: such a try costs nothing. A try that sent a request and lost its
 //   result is a paid loss: from the `losses`-th in a row on, the pause is
-//   `long` ms. And `spent` tries of one turn that sent a request end it, also
+//   `long` ms, and a try that lost nothing never makes it shorter. And
+//   `spent` tries of one turn that sent a request end it, also
 //   when each wrote a step: one line of Effect's log, and the chat's next
 //   message loads it. A message that was refused, in a load that did
 //   nothing, changes no count.
@@ -350,6 +354,15 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
     // keeps its count when nobody holds its channel, until its next message.
     const counts = new Map<string, Count>()
     const nameOf = (channel: Channel<LoadedChat>) => JSON.stringify([channel.tenant, channel.uuid])
+    // The keys of a chat's messages whose commit was reported as failed: one
+    // of them may be in the log all the same.
+    const unsure = new Map<string, Set<string>>()
+    const forget = (channel: Channel<LoadedChat>) => {
+      counts.delete(nameOf(channel))
+      unsure.delete(nameOf(channel))
+    }
+    // The end of a chat's tries: only an accepted message lets it go on.
+    const atEnd = (channel: Channel<LoadedChat>) => (counts.get(nameOf(channel)) ?? NONE).spent >= again.spent
     // The start's chats that have one of its places, and those that wait for
     // one, in their order.
     const room = Math.max(1, Math.floor(limits.loaded / 2))
@@ -424,8 +437,11 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
         const tries = (moved ? 0 : past.tries) + 1
         const lost = (moved ? 0 : past.lost) + (did.lost ? 1 : 0)
         const spent = (did.ended ? 0 : past.spent) + (did.sent ? 1 : 0)
-        const pause = spent >= again.spent || (did.lost && lost >= again.losses) ? again.long : Math.min(again.first * 2 ** (tries - 1), again.most)
-        counts.set(nameOf(channel), { tries, lost, spent, pause, until: (yield* Clock.currentTimeMillis) + pause })
+        const pause = did.lost && lost >= again.losses ? again.long : Math.min(again.first * 2 ** (tries - 1), again.most)
+        const until = (yield* Clock.currentTimeMillis) + pause
+        // The rest of a long pause stays.
+        const kept = lost >= again.losses && past.until > until ? { pause: past.pause, until: past.until } : { pause, until }
+        counts.set(nameOf(channel), { tries, lost, spent, ...kept })
         if (did.sent && spent === again.spent) {
           yield* Effect.logError(`a chat sent requests to the model in ${spent} tries that its store then cut: it is not loaded again before its next message`)
         } else if (did.lost && lost === again.losses) {
@@ -491,7 +507,7 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
     // on with.
     const finish = (held: Held, timer: boolean) =>
       Effect.andThen(unloadHeld(held, timer, "done"), Effect.sync(() => {
-        counts.delete(nameOf(held.channel))
+        forget(held.channel)
         leaveStart(held.channel)
       }))
 
@@ -576,14 +592,14 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
       Effect.gen(function*() {
         if (ended || channel.loaded !== undefined) return true
         // The end of its tries, which `settle` said.
-        if ((counts.get(nameOf(channel)) ?? NONE).spent >= again.spent) return true
+        if (atEnd(channel)) return true
         const exit = yield* Effect.exit(Effect.timeoutOption(load(channel, false), limits.lock))
         if (ended || channel.loaded !== undefined) return true
         const error = Exit.isSuccess(exit) ? null : Option.getOrNull(Cause.findErrorOption(exit.cause))
         // A full host refused the load before it began: no release counted it.
         if (error !== null && error._tag === "LoadedFull") yield* settle(channel, tally())
         if (error === null || error._tag !== "NoChat") return false
-        counts.delete(nameOf(channel))
+        forget(channel)
         return true
       }).pipe(Effect.tap((last) =>
         Effect.sync(() => {
@@ -670,26 +686,39 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
     // request's result was written (a turn's step; a compaction's node, whose
     // change has no event), that a turn ended, or that a message is in the
     // log, which ends the count.
-    const noted = (store: typeof Store.Service, held: Held): typeof Store.Service => ({
-      ...store,
-      commit: (change) =>
-        Effect.tap(store.commit(change), () =>
-          Effect.sync(() => {
-            const did = held.tally
-            if (change.event !== null && change.event._tag === "accepted") {
-              did.accepted = true
-              counts.delete(nameOf(held.channel))
-              Deferred.doneUnsafe(held.accepted, Exit.void)
-            }
-            const then = change.event !== null && change.event._tag === "logged" ? change.event.then : []
-            const result = change.event === null ? change.nodes.length > 0 : then.some((one) => one._tag === "addTurnItem" && one.kind === "turn")
-            if (did.lost && result) {
-              did.wrote = true
-              did.lost = false
-            }
-            if (then.some((one) => one._tag === "endTurn")) Object.assign(did, { ...tally(), ended: true })
-          }))
-    })
+    const noted = (store: typeof Store.Service, held: Held): typeof Store.Service => {
+      const accept = () => {
+        held.tally.accepted = true
+        forget(held.channel)
+        Deferred.doneUnsafe(held.accepted, Exit.void)
+      }
+      return {
+        ...store,
+        keyed: (key) =>
+          Effect.tap(store.keyed(key), (known) =>
+            Effect.sync(() => {
+              if (Option.isSome(known) && unsure.get(nameOf(held.channel))?.has(key) === true) accept()
+            })),
+        commit: (change) =>
+          Effect.tap(Effect.tapCause(store.commit(change), () =>
+            Effect.sync(() => {
+              if (change.event === null || change.event._tag !== "accepted" || change.key === null) return
+              const keys = unsure.get(nameOf(held.channel)) ?? new Set<string>()
+              unsure.set(nameOf(held.channel), keys.add(change.key))
+            })), () =>
+            Effect.sync(() => {
+              const did = held.tally
+              if (change.event !== null && change.event._tag === "accepted") accept()
+              const then = change.event !== null && change.event._tag === "logged" ? change.event.then : []
+              const result = change.event === null ? change.nodes.length > 0 : then.some((one) => one._tag === "addTurnItem" && one.kind === "turn")
+              if (did.lost && result) {
+                did.wrote = true
+                did.lost = false
+              }
+              if (then.some((one) => one._tag === "endTurn")) Object.assign(did, { ...tally(), ended: true })
+            }))
+      }
+    }
 
     // A load: for a message (`message`), or by the loader itself.
     const load = (channel: Channel<LoadedChat>, message: boolean): Effect.Effect<LoadedChat, LoadError> =>
@@ -716,13 +745,21 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
           // Each request of the chat to a model passes here, just before the
           // wire: it waits until the load is published, and, with a paid loss
           // in the count, until the count's pause has passed or a message is
-          // in the log; then it is noted.
+          // in the log (at the end of the tries, only the latter); then it is
+          // noted.
           const published = Deferred.makeUnsafe<void>()
           const beforeSend = Effect.gen(function*() {
             yield* Deferred.await(published)
-            const { lost, spent, until } = counts.get(nameOf(channel)) ?? NONE
-            const left = until - (yield* Clock.currentTimeMillis)
-            if (left > 0 && (lost > 0 || spent >= again.spent)) yield* Effect.raceFirst(Deferred.await(held.accepted), Effect.sleep(left))
+            if (atEnd(channel)) {
+              // The unload waits for the lock, so for the message that this
+              // load came for. It ends this wait, if no message did.
+              yield* Effect.forkIn(Semaphore.withPermit(channel.lock, Effect.suspend(() => (atEnd(channel) ? recoverHeld(held, false, "refused") : Effect.void))), own)
+              yield* Deferred.await(held.accepted)
+            } else {
+              const { lost, until } = counts.get(nameOf(channel)) ?? NONE
+              const left = until - (yield* Clock.currentTimeMillis)
+              if (left > 0 && lost > 0) yield* Effect.raceFirst(Deferred.await(held.accepted), Effect.sleep(left))
+            }
             held.tally.sent = true
             held.tally.lost = true
           })

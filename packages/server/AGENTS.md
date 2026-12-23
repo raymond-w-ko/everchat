@@ -32,7 +32,8 @@ The root `AGENTS.md` holds the rules for every file.
     model whose results were lost are counted for each chat, at the send,
     the write and the end of a try (5 in a row: a pause of 10 minutes; 20
     tries of a turn: the end; an accepted message begins the count again, a
-    refused one changes nothing); a load that is not whole sends none. B: the
+    refused one changes nothing, and at the end nothing is sent before one is
+    accepted); a load that is not whole sends none. B: the
     start's chats alone count against its half of `loaded`, also while they
     wait for another try, and give their place back soon. The pauses are
     `HostOptions.again`, for a test.

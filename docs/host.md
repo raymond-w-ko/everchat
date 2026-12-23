@@ -421,14 +421,23 @@ that ran.
     as long after each try, up to 30 s, with no end, whatever the fault is.
   - A try that sent a request and lost its result is a **paid loss**. After five in a row
     the pause is 10 minutes, with one line of the log: so the turn still gets its reply by
-    itself once the store is well. A result that was written sets this count back.
+    itself once the store is well. A result that was written sets this count back. A try
+    that lost nothing paid, as one whose read fails, never makes that pause shorter.
   - Twenty tries of one turn that sent a request, whether a result was written or not, are
-    the end, with one line of the log: the chat's next message loads it. A turn's end sets
-    this count back.
+    the end, with one line of the log. A turn's end sets this count back. At the end, no
+    request goes out until a new message is accepted (its text is in the log), however long
+    that takes. A load that came for a message that is then refused, or for a `repeat`, is
+    unloaded as soon as that send is over, so it keeps no place.
   - A message that is in the log begins all of the count again, and the turn goes on at
     once. A message that is refused changes no count and no pause, so a client that sends
     it again and again gets no more requests sent than the pauses allow. One whose key is in
-    the log (`repeat`) is no new message: its turn goes on once the pause has passed.
+    the log (`repeat`) is no new message: its turn goes on once the pause has passed, and
+    at the end of the twenty tries not before a new message.
+  - One `repeat` counts as an accepted message: that of a message whose commit passed, but
+    was reported to the host as failed (the connection was lost before the answer). Its
+    client got an error first, and the `200` only now, so the reply must come. The host
+    keeps the keys of such commits in memory; after a restart, its start goes on with the
+    turn anyway.
 - A message whose send met the stop gets `503 busy` when the fault is a passing one, else
   `500 internal`. Its send again with the same key passes once the store is well. A key
   that is in the log gives `repeat`. So each message is in the log once and gets its one

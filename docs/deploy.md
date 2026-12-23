@@ -283,11 +283,12 @@ bounded. At each of these limits a line of the host says so:
 | When | What the host does |
 | --- | --- |
 | the results of 5 requests of a chat in a row could not be kept | it tries that chat only every 10 minutes from then on. Once the database is well, the message still gets its reply by itself, within 10 minutes |
-| 20 tries of one turn sent a request, and the database cut each | it tries no more: the chat waits for its next message |
+| 20 tries of one turn sent a request, and the database cut each | it tries no more, and sends no request for the chat, until it accepts a new message for it |
 | the host was killed, crashed or lost its lease 5 times while the turn ran | the next start does not load the chat: it waits for its next message |
 
 A new message that the host accepts makes the chat go on at once, at each of
-them. One that it refuses (`503`) changes nothing here, however often it is sent.
+them. One that it refuses (`503`) changes nothing here, however often it is sent,
+and neither does an old message that is sent again with its key.
 
 ## 6. The health, and a rolling deploy
 
