@@ -950,30 +950,191 @@ test("a message with a key that the chat has, during the long pause: `repeat`, n
   )
 })
 
-test("after the 20 tries, a message whose commit passed but was reported as failed: its send again gives `repeat`, and the turn and the message get their replies with no new message", async () => {
+// A chat at the end of its 20 tries: its turn of the message "hello" (the key
+// `key-0`) still runs, the write of each step fails, and nobody holds it.
+const atCeiling = (b: Built, w: World) =>
+  Effect.gen(function*() {
+    w.faults.step = 1_000
+    const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+    yield* b.host.say(TENANT_A, uuid, "hello", "key-0")
+    yield* toCeiling(b, w, uuid, 20)
+    return uuid
+  })
+// Loses requests until `sent` were sent in all, the last of 20 in a row.
+const toCeiling = (b: Built, w: World, uuid: string, sent: number) =>
+  Effect.gen(function*() {
+    yield* seconds(() => w.sent.length === sent - 15)
+    for (let k = 0; k < 17; k++) {
+      yield* TestClock.adjust(600_000)
+      yield* settle
+    }
+    expect({ sent: w.sent.length, holds: b.host.registry.find(TENANT_A, uuid) }).toEqual({ sent, holds: undefined })
+  })
+const quiet = (b: Built, w: World, uuid: string) =>
+  Effect.gen(function*() {
+    const sent = w.sent.length
+    for (let k = 0; k < 6; k++) {
+      yield* TestClock.adjust(601_000)
+      yield* settle
+    }
+    expect({ sent: w.sent.length, holds: b.host.registry.find(TENANT_A, uuid) }).toEqual({ sent, holds: undefined })
+  })
+const allDone = (file: string) => turnRows(file).every((row) => row.endsWith("done"))
+
+for (const key of ["key-1", null]) {
+  test(`after the 20 tries, a message ${key === null ? "with no key" : "with a key"} whose commit passed but was reported as failed, and that nobody sends again: the host asks the store, also while that is away at first, and the turn goes on, one reply for each message`, async () => {
+    await quietly((file) =>
+      Effect.gen(function*() {
+        const w = world()
+        const b = yield* build(w)
+        const uuid = yield* atCeiling(b, w)
+        w.faults.step = 0
+        w.unsaid = true
+        expect(yield* Effect.flip(b.host.say(TENANT_A, uuid, "again", key))).toBeInstanceOf(StoreError)
+        w.faults.open = 4
+        // 1 + 2 + 4 + 8 s of checks that fail, then 16 s.
+        expect(yield* seconds(() => allDone(file))).toBe(31)
+        expect({ sent: w.sent.length, said: saidIn(file) }).toEqual({ sent: 22, said: ["user hello", "user again", "asst A reply.", "asst A reply."] })
+        yield* b.close
+      })
+    )
+  })
+}
+
+test("after the 20 tries, a message whose commit passed but was reported as failed, sent again at once: `repeat`, and the turn and the message get their replies with no new message", async () => {
   await quietly((file) =>
     Effect.gen(function*() {
       const w = world()
-      w.faults.step = 1_000
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
-      yield* b.host.say(TENANT_A, uuid, "hello", "key-0")
-      yield* seconds(() => w.sent.length === 5)
-      yield* minutes(300)
-      expect(w.sent.length).toBe(20)
+      const uuid = yield* atCeiling(b, w)
       w.faults.step = 0
       w.unsaid = true
       expect(yield* Effect.flip(b.host.say(TENANT_A, uuid, "again", "key-1"))).toBeInstanceOf(StoreError)
       expect(saidIn(file)).toEqual(["user hello", "user again"])
-      yield* minutes(11)
-      expect(w.sent.length).toBe(20)
       expect((yield* b.host.say(TENANT_A, uuid, "again", "key-1")).repeat).toBe(true)
-      yield* seconds(() => turnRows(file).every((row) => row.endsWith("done")))
+      yield* until(() => allDone(file))
       expect({ sent: w.sent.length, said: saidIn(file) }).toEqual({ sent: 22, said: ["user hello", "user again", "asst A reply.", "asst A reply."] })
       yield* b.close
     })
   )
-}, 20_000)
+})
+
+test("in the pause of 10 minutes, a message with no key whose commit passed but was reported as failed: the count begins again and the turn goes on, in seconds", async () => {
+  await quietly((file) =>
+    Effect.gen(function*() {
+      const w = world()
+      w.faults.step = 5
+      const b = yield* build(w)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      yield* b.host.say(TENANT_A, uuid, "hello", null)
+      yield* seconds(() => w.sent.length === 5)
+      yield* settle
+      w.unsaid = true
+      expect(yield* Effect.flip(b.host.say(TENANT_A, uuid, "again", null))).toBeInstanceOf(StoreError)
+      expect(yield* seconds(() => allDone(file))).toBe(1)
+      expect({ sent: w.sent.length, said: saidIn(file).slice(0, 2) }).toEqual({ sent: 7, said: ["user hello", "user again"] })
+      yield* b.close
+    })
+  )
+})
+
+// Message A was accepted before B, so the count that B began has A in it: A
+// had its 20 tries too. Its key again is no news, and a new message is.
+test("a message A whose commit was reported as failed begins the 20 tries again, and so does B, accepted after it; when those are lost, neither A nor B sent again costs a request once the store is well, and a new message C brings every reply", async () => {
+  await quietly((file) =>
+    Effect.gen(function*() {
+      const w = world()
+      const b = yield* build(w)
+      const uuid = yield* atCeiling(b, w)
+      w.unsaid = true
+      expect(yield* Effect.flip(b.host.say(TENANT_A, uuid, "message A", "key-a"))).toBeInstanceOf(StoreError)
+      // The check, then a lost request of A's own tries.
+      yield* seconds(() => w.sent.length === 21)
+      yield* settle
+      expect((yield* b.host.say(TENANT_A, uuid, "message B", "key-b")).repeat).toBe(false)
+      yield* until(() => w.sent.length === 22)
+      yield* toCeiling(b, w, uuid, 41)
+      w.faults.step = 0
+      for (const [text, key] of [["message A", "key-a"], ["message B", "key-b"]] as const) {
+        expect((yield* b.host.say(TENANT_A, uuid, text, key)).repeat).toBe(true)
+        yield* until(() => b.host.registry.find(TENANT_A, uuid) === undefined)
+        yield* quiet(b, w, uuid)
+      }
+      yield* b.host.say(TENANT_A, uuid, "message C", "key-c")
+      yield* until(() => allDone(file))
+      expect(saidIn(file)).toEqual(["user hello", "user message A", "user message B", "user message C", "asst A reply.", "asst A reply."])
+      expect(w.sent.length).toBe(43)
+      yield* b.close
+    })
+  )
+})
+
+test("after the 20 tries, 60 messages with new keys, each refused: no request, one check at a time that ends, and the host keeps none of the keys", async () => {
+  await quietly((file) =>
+    Effect.gen(function*() {
+      const w = world()
+      const b = yield* build(w)
+      const uuid = yield* atCeiling(b, w)
+      const opens = w.opens
+      const mark = "refused" + crypto.randomUUID().replaceAll("-", "")
+      for (let k = 0; k < 60; k++) {
+        w.fail = true
+        expect(yield* Effect.flip(b.host.say(TENANT_A, uuid, "again", `${mark}-${k}`))).toBeInstanceOf(StoreError)
+        yield* settle
+        if (k % 2 === 1) yield* TestClock.adjust(2_000)
+      }
+      yield* quiet(b, w, uuid)
+      // A load for each message, and at most one check for each.
+      expect(w.opens - opens).toBeLessThanOrEqual(120)
+      expect({ sent: w.sent.length, said: saidIn(file) }).toEqual({ sent: 20, said: ["user hello"] })
+      // What the process still holds, by a snapshot of its heap: some of the
+      // last keys may be in a frame that ended.
+      Bun.gc(true)
+      const kept = new Set(Bun.generateHeapSnapshot("v8").match(new RegExp(`${mark}-[0-9]+`, "g")) ?? [])
+      expect(kept.size).toBeLessThan(10)
+      yield* b.close
+    })
+  )
+})
+
+test("a check that the store does not answer keeps no place of `loaded` and asks at most every 30 s; it ends with the chat's deletion, and with the host", async () => {
+  for (const end of ["deletion", "host"] as const) {
+    await quietly((file) =>
+      Effect.gen(function*() {
+        const w = world()
+        const b = yield* build(w, { limits: { loaded: 1 } })
+        const uuid = yield* atCeiling(b, w)
+        w.fail = true
+        expect(yield* Effect.flip(b.host.say(TENANT_A, uuid, "again", null))).toBeInstanceOf(StoreError)
+        w.refuses = (chat) => chat === uuid
+        const opens = w.opens
+        yield* minutes(10)
+        const asked = w.opens - opens
+        expect(asked).toBeGreaterThanOrEqual(15)
+        expect(asked).toBeLessThanOrEqual(25)
+        // The one place is free for another tenant's chat.
+        const other = yield* b.real.make(TENANT_B, crypto.randomUUID(), PICK)
+        w.faults.step = 0
+        yield* b.host.say(TENANT_B, other, "a message of B", null)
+        yield* loadedOf(b, TENANT_B, other).turns.idle
+        if (end === "deletion") {
+          w.refuses = () => false
+          const db = new Database(file)
+          db.run("pragma foreign_keys = on")
+          db.run("delete from everchat_tenant where id = ?", [Buffer.from(TENANT_A.replaceAll("-", ""), "hex")])
+          db.close()
+          yield* minutes(10)
+          expect(b.host.registry.find(TENANT_A, uuid)).toBeUndefined()
+        } else yield* b.close
+        const last = w.opens
+        yield* minutes(10)
+        expect(w.opens).toBe(last)
+        expect(w.sent.length).toBe(21)
+        yield* b.close
+      })
+    )
+  }
+})
 
 test("five lost requests, then a repeat of the key each 40 s, each with a read that fails before any request: the 10 minutes stay whole", async () => {
   await quietly((file) =>

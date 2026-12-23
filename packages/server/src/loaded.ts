@@ -90,8 +90,7 @@
 // - The write. `noted` is the store that the stack gets: a commit with the
 //   result (a turn's step, a compaction's node) takes the note back, and one
 //   with a turn's end begins the tally again. A commit that accepts a
-//   message ends the chat's count: all of it begins again. So does the
-//   repeat of a message whose commit was reported as failed, but passed.
+//   message ends the chat's count: all of it begins again.
 // - The end of a try. `release` ends every load, one that failed too, and
 //   puts its tally into the chat's count (`settle`), which gives the pause
 //   before the next try: `first` ms, twice as long after each try in a row
@@ -103,6 +102,19 @@
 //   when each wrote a step: one line of Effect's log, and the chat's next
 //   message loads it. A message that was refused, in a load that did
 //   nothing, changes no count.
+//
+// The store says what is accepted, not the answer to a write: a commit that
+// was reported as failed may have passed. So a count has the number of the
+// chat's newest message as it began (`mark`), and each load of a chat with a
+// count first asks the store for a person's message after it. One that is
+// there was accepted: the count ends, as above. After a message's write that
+// failed (`unsure`), such a load comes soon (a `check`), with the pauses of
+// `first` to `most` ms until the store answers, also in the long pause and at
+// the end of the tries. When it finds no such message, it ends there, before
+// the chat's stack is built: no request, no event, and its place is free. It
+// takes the chat as any load does, and its launch's row waits for the lock of
+// the chat's row, so it reads only after a write of the lost connection has
+// ended.
 //
 // Rule B, the host's start (`resume`). A turn that the end of the last
 // process cut (a deploy, a crash) still runs in the store. `resume` gives
@@ -250,15 +262,26 @@ const tally = (): Tally => ({ accepted: false, sent: false, lost: false, wrote: 
 // What is behind a chat over its loads: the tries in a row with nothing
 // written, the paid losses in a row, the tries that sent a request since a
 // turn's end or an accepted message, and the pause before the next try, with
-// the time of its end.
+// the time of its end; the number of the chat's newest message as the count
+// began (null: no load has read it yet), and whether a message's write failed
+// since, which the store has not answered for (the head comment).
 interface Count {
   readonly tries: number
   readonly lost: number
   readonly spent: number
   readonly pause: number
   readonly until: number
+  readonly mark: number | null
+  readonly unsure: boolean
 }
-const NONE: Count = { tries: 0, lost: 0, spent: 0, pause: 0, until: 0 }
+const NONE: Count = { tries: 0, lost: 0, spent: 0, pause: 0, until: 0, mark: null, unsure: false }
+
+// What a load is for: a message, another try, or only the store's answer to
+// a write that failed.
+type Purpose = "message" | "again" | "check"
+
+// A `check` found no message that was accepted.
+class NothingNew extends Schema.TaggedError<NothingNew>()("NothingNew", {}) {}
 
 type Read = (after: number, limit: number) => Effect.Effect<ReadonlyArray<Event>, StoreError>
 
@@ -327,6 +350,11 @@ interface Held {
   // A load under way: from its place to its publication or its release.
   underWay: boolean
   readonly tally: Tally
+  // The number of the chat's newest message, as this load found it, or the
+  // last one that it accepted; null until its memory is there.
+  mark: number | null
+  // Whether a message's write failed in it.
+  unsure: boolean
   // Done once this load wrote a message in.
   readonly accepted: Deferred.Deferred<void>
 }
@@ -354,13 +382,7 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
     // keeps its count when nobody holds its channel, until its next message.
     const counts = new Map<string, Count>()
     const nameOf = (channel: Channel<LoadedChat>) => JSON.stringify([channel.tenant, channel.uuid])
-    // The keys of a chat's messages whose commit was reported as failed: one
-    // of them may be in the log all the same.
-    const unsure = new Map<string, Set<string>>()
-    const forget = (channel: Channel<LoadedChat>) => {
-      counts.delete(nameOf(channel))
-      unsure.delete(nameOf(channel))
-    }
+    const forget = (channel: Channel<LoadedChat>) => counts.delete(nameOf(channel))
     // The end of a chat's tries: only an accepted message lets it go on.
     const atEnd = (channel: Channel<LoadedChat>) => (counts.get(nameOf(channel)) ?? NONE).spent >= again.spent
     // The start's chats that have one of its places, and those that wait for
@@ -430,7 +452,7 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
 
     // Rule A: every try of a chat, also a load that failed, ends here, and
     // its tally goes into the chat's count (the head comment).
-    const settle = (channel: Channel<LoadedChat>, did: Tally) =>
+    const settle = (channel: Channel<LoadedChat>, did: Tally, mark: number | null) =>
       Effect.gen(function*() {
         const past = counts.get(nameOf(channel)) ?? NONE
         const moved = did.wrote || did.ended
@@ -441,7 +463,7 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
         const until = (yield* Clock.currentTimeMillis) + pause
         // The rest of a long pause stays.
         const kept = lost >= again.losses && past.until > until ? { pause: past.pause, until: past.until } : { pause, until }
-        counts.set(nameOf(channel), { tries, lost, spent, ...kept })
+        counts.set(nameOf(channel), { tries, lost, spent, ...kept, mark: past.mark ?? mark, unsure: past.unsure })
         if (did.sent && spent === again.spent) {
           yield* Effect.logError(`a chat sent requests to the model in ${spent} tries that its store then cut: it is not loaded again before its next message`)
         } else if (did.lost && lost === again.losses) {
@@ -475,7 +497,7 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
     // Closes what a load made, as an unload does: the scope (the launch row
     // ends), the read, `channel.loaded`, the hold, the place. Not
     // interruptible: its caller runs it so. `why`: no fault (`done`), a fault,
-    // or a message that was refused.
+    // or a message that was refused (a `check` that did nothing is as that).
     const release = (held: Held, exit: Exit.Exit<unknown, unknown>, why: Why) =>
       Effect.gen(function*() {
         if (held.timer !== undefined) yield* Fiber.interrupt(held.timer)
@@ -484,7 +506,9 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
         if (held.chat !== undefined && held.channel.loaded === held.chat) held.channel.loaded = undefined
         const did = held.tally
         const idle = !did.accepted && !did.sent && !did.wrote && !did.ended
-        if (!ended && (why === "fault" || (why === "refused" && !idle))) yield* settle(held.channel, did)
+        if (!ended && (why === "fault" || (why === "refused" && !idle))) yield* settle(held.channel, did, held.mark)
+        const count = counts.get(nameOf(held.channel))
+        if (held.unsure && count !== undefined) counts.set(nameOf(held.channel), { ...count, unsure: true })
         yield* registry.letGo(held.channel)
         places -= 1
         if (held.underWay) {
@@ -588,16 +612,16 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
     // One try of a load again, under the channel's lock: whether it was the
     // last. Then the fiber is no more at work for the channel, and a chat
     // that is not loaded is left to its next message.
-    const tryAgain = (channel: Channel<LoadedChat>): Effect.Effect<boolean> =>
+    const tryAgain = (channel: Channel<LoadedChat>, purpose: "again" | "check"): Effect.Effect<boolean> =>
       Effect.gen(function*() {
         if (ended || channel.loaded !== undefined) return true
         // The end of its tries, which `settle` said.
-        if (atEnd(channel)) return true
-        const exit = yield* Effect.exit(Effect.timeoutOption(load(channel, false), limits.lock))
+        if (purpose === "again" && atEnd(channel)) return true
+        const exit = yield* Effect.exit(Effect.timeoutOption(load(channel, purpose), limits.lock))
         if (ended || channel.loaded !== undefined) return true
         const error = Exit.isSuccess(exit) ? null : Option.getOrNull(Cause.findErrorOption(exit.cause))
         // A full host refused the load before it began: no release counted it.
-        if (error !== null && error._tag === "LoadedFull") yield* settle(channel, tally())
+        if (error !== null && error._tag === "LoadedFull" && purpose === "again") yield* settle(channel, tally(), null)
         if (error === null || error._tag !== "NoChat") return false
         forget(channel)
         return true
@@ -614,11 +638,23 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
     const loadAgain = (channel: Channel<LoadedChat>, start: boolean): Effect.Effect<void> =>
       Effect.gen(function*() {
         let queues = start
+        let checks = 0
         while (true) {
           // With no count, a message was refused before any try: the first
           // pause; the start's first try comes at once.
           const count = counts.get(nameOf(channel)) ?? { ...NONE, until: (yield* Clock.currentTimeMillis) + (start ? 0 : again.first) }
-          if (count.spent < again.spent) {
+          const end = count.spent >= again.spent
+          if (count.unsure) {
+            // A check, if the next try does not come before it.
+            const wait = Math.min(again.first * 2 ** checks, again.most)
+            if (end || (yield* Clock.currentTimeMillis) + wait < count.until) {
+              checks += 1
+              yield* Effect.sleep(wait)
+              if (yield* Semaphore.withPermit(channel.lock, tryAgain(channel, "check"))) return
+              continue
+            }
+          }
+          if (!end) {
             if (starts.has(channel) && (count.pause >= again.long || (count.tries > 0 && count.tries % TURN === 0))) {
               leaveStart(channel)
               queues = true
@@ -627,7 +663,7 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
           }
           if (queues) yield* placeOfStart(channel)
           queues = false
-          const one = Semaphore.withPermit(channel.lock, tryAgain(channel))
+          const one = Semaphore.withPermit(channel.lock, tryAgain(channel, "again"))
           if (yield* starts.has(channel) ? Semaphore.withPermit(atOnce, one) : one) return
         }
       })
@@ -687,28 +723,22 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
     // change has no event), that a turn ended, or that a message is in the
     // log, which ends the count.
     const noted = (store: typeof Store.Service, held: Held): typeof Store.Service => {
-      const accept = () => {
+      const accept = (last: number) => {
+        held.mark = last
         held.tally.accepted = true
         forget(held.channel)
         Deferred.doneUnsafe(held.accepted, Exit.void)
       }
       return {
         ...store,
-        keyed: (key) =>
-          Effect.tap(store.keyed(key), (known) =>
-            Effect.sync(() => {
-              if (Option.isSome(known) && unsure.get(nameOf(held.channel))?.has(key) === true) accept()
-            })),
         commit: (change) =>
           Effect.tap(Effect.tapCause(store.commit(change), () =>
             Effect.sync(() => {
-              if (change.event === null || change.event._tag !== "accepted" || change.key === null) return
-              const keys = unsure.get(nameOf(held.channel)) ?? new Set<string>()
-              unsure.set(nameOf(held.channel), keys.add(change.key))
-            })), () =>
+              if (change.event !== null && change.event._tag === "accepted") held.unsure = true
+            })), (committed) =>
             Effect.sync(() => {
               const did = held.tally
-              if (change.event !== null && change.event._tag === "accepted") accept()
+              if (change.event !== null && change.event._tag === "accepted") accept(committed.messages.at(-1)!.i)
               const then = change.event !== null && change.event._tag === "logged" ? change.event.then : []
               const result = change.event === null ? change.nodes.length > 0 : then.some((one) => one._tag === "addTurnItem" && one.kind === "turn")
               if (did.lost && result) {
@@ -720,14 +750,30 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
       }
     }
 
-    // A load: for a message (`message`), or by the loader itself.
-    const load = (channel: Channel<LoadedChat>, message: boolean): Effect.Effect<LoadedChat, LoadError> =>
+    // The load's question to the store, for a chat with a count: a person's
+    // message after its mark was accepted, whatever its write's answer was,
+    // and ends the count. A `check` ends here when there is none.
+    const ask = (channel: Channel<LoadedChat>, store: typeof Store.Service, purpose: Purpose) =>
+      Effect.gen(function*() {
+        const count = counts.get(nameOf(channel))
+        if (count === undefined) return
+        const newer = count.mark === null ? [] : yield* store.messagesAfter(count.mark, ["user"])
+        if (newer.length > 0) {
+          forget(channel)
+          return
+        }
+        counts.set(nameOf(channel), { ...count, unsure: false })
+        if (purpose === "check") yield* new NothingNew()
+      })
+
+    // A load, for its `purpose`.
+    const load = (channel: Channel<LoadedChat>, purpose: Purpose): Effect.Effect<LoadedChat, LoadError | NothingNew> =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function*() {
           if (ended) return yield* Effect.die(endedError())
           const found = loads.get(channel)
           if (found !== undefined && found.chat !== undefined) {
-            if (message) yield* takeOver(channel)
+            if (purpose === "message") yield* takeOver(channel)
             return found.chat
           }
           // The bound: the check and the place in one step.
@@ -741,7 +787,7 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
             finished()
             return yield* Effect.die(new Error("the channel to load is not the registry's channel of its chat"))
           }
-          const held: Held = { channel, scope: yield* Scope.fork(own, "sequential"), store: undefined, chat: undefined, timer: undefined, underWay: true, tally: tally(), accepted: Deferred.makeUnsafe<void>() }
+          const held: Held = { channel, scope: yield* Scope.fork(own, "sequential"), store: undefined, chat: undefined, timer: undefined, underWay: true, tally: tally(), mark: null, unsure: false, accepted: Deferred.makeUnsafe<void>() }
           // Each request of the chat to a model passes here, just before the
           // wire: it waits until the load is published, and, with a paid loss
           // in the count, until the count's pause has passed or a message is
@@ -767,10 +813,14 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
             const runTag = crypto.randomUUID()
             held.store = yield* stoppable(restore, Scope.provide(held.scope)(chats.store(channel.tenant, channel.uuid, { ...options.launch, runTag })))
             const store = held.store
+            yield* stoppable(restore, ask(channel, store, purpose))
             const context = yield* stoppable(restore, Effect.provideService(Layer.buildWithScope(options.stack(noted(store, held)), held.scope), BeforeSend, beforeSend)).pipe(
               Effect.mapError((cause) => new StackFailed({ cause }))
             )
             const chat: LoadedChat = { runTag, store, turns: Context.get(context, Turns), memory: Context.get(context, Memory) }
+            held.mark = (yield* chat.memory.state).count - 1
+            const count = counts.get(nameOf(channel))
+            if (count !== undefined && count.mark === null) counts.set(nameOf(channel), { ...count, mark: held.mark })
             // The listener: subscribe first, then `seq`, then `last`.
             const events = yield* Scope.provide(held.scope)(chat.turns.subscribe)
             const seq = (yield* stoppable(restore, store.chat)).seq
@@ -793,10 +843,10 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
               finished()
               Deferred.doneUnsafe(published, Exit.void)
             })
-            if (message) yield* takeOver(channel)
+            if (purpose === "message") yield* takeOver(channel)
             return chat
           })
-          return yield* steps.pipe(Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : release(held, exit, message ? "refused" : "fault"))))
+          return yield* steps.pipe(Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : release(held, exit, purpose === "again" ? "fault" : "refused"))))
         })
       )
 
@@ -830,5 +880,5 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
     }))
     yield* Effect.addFinalizer(() => end)
 
-    return { load: (channel) => load(channel, true), unload, recover, resume, loaded: () => places, end }
+    return { load: (channel) => Effect.catchTag(load(channel, "message"), "NothingNew", Effect.die), unload, recover, resume, loaded: () => places, end }
   })

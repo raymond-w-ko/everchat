@@ -433,11 +433,22 @@ that ran.
     it again and again gets no more requests sent than the pauses allow. One whose key is in
     the log (`repeat`) is no new message: its turn goes on once the pause has passed, and
     at the end of the twenty tries not before a new message.
-  - One `repeat` counts as an accepted message: that of a message whose commit passed, but
-    was reported to the host as failed (the connection was lost before the answer). Its
-    client got an error first, and the `200` only now, so the reply must come. The host
-    keeps the keys of such commits in memory; after a restart, its start goes on with the
-    turn anyway.
+  - **The store says what is accepted, not the answer to a write** (ec-13.26). A message's
+    write that was reported as failed may have passed: the connection was lost before the
+    answer. So with a chat's count the host remembers one number, the chat's newest message
+    as the count began. Each load of a chat with a count first asks the store for a message
+    of the person after that number. One that is there was accepted: the count begins again
+    and the turn goes on, with a key or without one, sent again or not.
+  - After a message's write that failed, the host asks soon, by a load of its own: after
+    1 s, then twice as long each time, up to 30 s, until the store answers, also in the
+    pause of 10 minutes and after the end of the tries. With no newer message, that load
+    ends before the chat's turn is touched: no request goes out, and its place of `loaded`
+    is free. There is one such check at a time for a chat. It ends with the chat's deletion
+    and with the host, so at the loss of the lease too; the next host's start goes on with
+    the turn.
+  - A message that was accepted before the count began had its twenty tries in it. When its
+    key comes again after their end, the answer is `repeat` and nothing goes out: the next
+    new message brings the replies to all.
 - A message whose send met the stop gets `503 busy` when the fault is a passing one, else
   `500 internal`. Its send again with the same key passes once the store is well. A key
   that is in the log gives `repeat`. So each message is in the log once and gets its one
