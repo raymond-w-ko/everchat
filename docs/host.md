@@ -304,7 +304,7 @@ the channel's lock:
    loop restarts a cut turn and closes cut calls (`packages/core/src/turn.ts:1112-1130`),
    and the memory loads from the database (ec-f7m3i Q8). Of the stack's context the host
    takes only `Turns` and `Memory` (`packages/server/src/loaded.ts:97-103`, `LoadedChat`), and it
-   calls `Turns.say` from its own fibers (`packages/server/src/host.ts:259-268`, `work`). The turn
+   calls `Turns.say` from its own fibers (`packages/server/src/host.ts:263-272`, `work`). The turn
    loop forks a turn, and the memory a compaction, from the fiber that calls, so they log
    with that fiber's loggers. So the stack's `Turns` runs `say` and `stop` under the
    chat's own loggers (`packages/stack/src/stack.ts`, `hostedStack` and `ownLogs`), and
@@ -393,7 +393,7 @@ lock.
 
 **The host's stop** (lead, ec-yculc, 2; lead, ec-mhmpr, A; ec-fhxnm). It begins with the
 registry's stop: from it on, the registry refuses each new client (what a client gets at
-the stop: section 3). The loader's end comes last (`packages/server/src/host.ts:314-324`, the
+the stop: section 3). The loader's end comes last (`packages/server/src/host.ts:329-339`, the
 layer's end; `packages/server/src/loaded.ts:417-431`). It refuses new loads, asks each
 load under way to stop, as a deadline does (the load's steps that wait are interrupted,
 and the load closes what it made, under the lock that its caller holds), and waits until
@@ -430,7 +430,7 @@ ec-349x0, Q1; section 3, "Admission", 5).
   `next`, `packages/core/src/turn.ts:1047`). So no interruption leaves a turn's row running
   and its `start` published with no fiber to run it, which would make the next message
   begin a second turn; and a fork does not wait. The host's work calls `Turns.say(text,
-  key, told)` with no uninterruptible wrap (`packages/server/src/host.ts:259-268`, `work`): the
+  key, told)` with no uninterruptible wrap (`packages/server/src/host.ts:263-272`, `work`): the
   deadline cuts `say`'s waits for the turn loop's lock, for `order` and for the memory's
   lock, and its wait for a stopped turn's end, which does not occur in a host's chat
   (section 9, item 11; a cut wait writes nothing there too); `told` runs in the uncut
@@ -446,7 +446,9 @@ ec-349x0, Q1; section 3, "Admission", 5).
   so is rolled back, and nothing is published for it. After a write fails, the memory of
   that loaded chat refuses each later write (`packages/core/src/memory.ts:784-791`): so
   the host unloads the chat at once, under the same lock (Unload, steps 1 to 3), and the
-  next message loads it again. Where the timer cannot tell whether a commit happened (a
+  next message loads it again. When the write failed before the deadline, the host then
+  reads once, still under the lock, whether the chat is there (section 5, "A chat that an
+  administrator deleted"). Where the timer cannot tell whether a commit happened (a
   store on a network whose answer to the commit is lost), the message may be in the log
   with no answer: the key gives its numbers again on the retry (section 5).
 - **A load that is stopped** closes its scope as an unload does (Unload, steps 1 to 3).
@@ -458,7 +460,7 @@ ec-349x0, Q1; section 3, "Admission", 5).
   `packages/core/src/memory.ts:608-620, 968-980`; ec-mkd0t, ec-cdkdi), so the sum holds
   at every order of the scheduler: the case of a stopped load whose restart has 12
   compactions answered frees the lock at 49.984 s at six budgets of Effect's scheduler,
-  `packages/server/src/deadline.test.ts:493-511`); the flush of the
+  `packages/server/src/deadline.test.ts:514-532`); the flush of the
   diagnostics batch (`packages/core/src/diagnostics.ts:125-132`); the end of the launch
   row (`packages/sqlite/src/sql.ts:1056-1064`, registered at `:1092`); and the read of
   Unload step 2, one call for each 100 events that the load wrote (the restart's: a
@@ -488,7 +490,7 @@ The numbers (O4), each in the limits table:
 | What | Free at, the sum for the common case | At the defaults |
 | --- | --- | --- |
 | a channel's lock, for a log | `lock` + `store` after it was taken | 25 s |
-| a channel's lock, for a load that is stopped, or a log whose write failed | `lock` + 4 × `store` after it was taken (the write in flight, then the unload: the flush, the launch's end, one call of the read) | 40 s |
+| a channel's lock, for a load that is stopped, or a log whose write failed | `lock` + 4 × `store` after it was taken (the write in flight, then the unload: the flush, the launch's end, one call of the read; or, for a write that failed before the deadline, the unload, then the one read of whether the chat is still there) | 40 s |
 | a request's place and its holder, for a log | `request` + `store` after its head | 35 s |
 | a request's place and its holder, for a load that is stopped, or a log whose write failed | `request` + 4 × `store` after its head | 50 s |
 
@@ -498,7 +500,7 @@ says: `503 busy` with `retry-after: 1`, or the close; in the common case `store`
 or 4 × `store` (a load that is stopped, or a log whose write failed) after its deadline.
 Work under the lock that ended with success is answered with its success, also past the
 `lock` deadline; `503 busy` is for work that the deadline cut (lead, ec-y11ev, 2;
-ec-p9osd; `packages/server/src/host.ts:277-312`, `say`). The request's own deadline (`request`)
+ec-p9osd; `packages/server/src/host.ts:281-327`, `say`). The request's own deadline (`request`)
 is another clock: a log whose step had begun its commit when it passed ends that commit,
 and the answer is still `503 busy`. So a `503 busy` of R1 does not say that the message
 was not logged (lead, ec-jbry3, X7; section 3, R1, its errors).
@@ -511,7 +513,7 @@ fails safe or is recovered, and what would fix it. Section 8, "What is not prove
 names the first for the beads of the store and the server. A log that waits for the
 memory's own lock is no risk now: the deadline cuts that wait, and the lock is free at
 `lock` (20.000 s measured; the work ends `ChatBusy`, and nothing is logged; it was
-29.983 s), `packages/server/src/deadline.test.ts:514-542` (lead, ec-jbry3, X5).
+29.983 s), `packages/server/src/deadline.test.ts:535-563` (lead, ec-jbry3, X5).
 
 1. **The replay of a stopped load reads by fitted pages** (ec-du4ps, finding 1).
    - Conditions: a load is stopped at its deadline while it replays a restart with large
@@ -522,7 +524,7 @@ memory's own lock is no risk now: the deadline cuts that wait, and the lock is f
      was taken, 50 s at the defaults, not 40 s: the listener's read in flight at the
      deadline, the restarted turn's call (`messagesAfter`) in flight at the close, the
      flush, the launch's end, and the unload's read in 2 calls (49.984 s measured,
-     `packages/server/src/deadline.test.ts:478-487`). The risk stays (lead, ec-jbry3, X4).
+     `packages/server/src/deadline.test.ts:499-508`). The risk stays (lead, ec-jbry3, X4).
    - Rare: it needs a store that is slow on every call at the moment a large restarted
      program is replayed.
    - Fails safe: the lock and the place stay held, and nothing is detached. A message in
@@ -812,7 +814,7 @@ D). Each number is a limit of section 8.
    are at least 1. A window is new, its count 1 from now, when it has ended and when the
    clock is before its start (a clock that steps back). The windows are the host's, in a
    map by the tenant and the chat's UUID, not the channel's. The caller counts
-   (`Host.count`); the message in (`Host.say`) does not (`packages/server/src/host.ts:240-257`,
+   (`Host.count`); the message in (`Host.say`) does not (`packages/server/src/host.ts:244-261`,
    `count`).
 9. **Connections that the host cannot count** (lead, ec-7bi64, H2). Bun gives the host
    requests, not connections, and not the heads that it answers itself (item 3). A
@@ -1425,6 +1427,13 @@ to the diagnostics.
 - **While a turn runs** the message steers, as the turn loop does today: it is logged at
   once with its `accepted`, and the turn takes it in after its step's results; one that
   comes too late starts the next turn (ec-f7m3i Q3). The host adds no queue.
+- **A chat that an administrator deleted** (`packages/mariadb/AGENTS.md`, "The deletion of
+  a chat or a tenant") while the host has it loaded: the store refuses the write, the host
+  unloads the chat, looks for it by its tenant and UUID, finds none, and answers as for a
+  chat that was never there (`404 no_chat`; a `say` on an open socket, the error
+  `no_chat`), and not `500 internal`. A turn in flight ends with nothing written. A write
+  that fails after the deadline gives `503 busy` as before, and the next try `no_chat`. An event stream or a socket that was open stays open with no event more, until
+  its token's end at the latest. The other chats go on.
 
 ## 6. Tokens and the backend's functions
 
@@ -1494,8 +1503,8 @@ caller gives it to `Host.layer` as `Redacted`; the backend has the same. Locally
 `everchat serve` makes it new at each start and keeps it in memory only (lead, ec-mxcl,
 decision 5). No line, answer or row ever holds it. A secret under 32 bytes fails
 `Host.layer` at its start with `SecretTooShort`, whose error holds no byte of the secret
-and not its length (ec-6jsmq; `packages/server/src/host.ts:100-106`, `SecretTooShort`, and
-its check, `:197`).
+and not its length (ec-6jsmq; `packages/server/src/host.ts:104-110`, `SecretTooShort`, and
+its check, `:201`).
 
 ### The backend's functions
 

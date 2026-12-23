@@ -9,8 +9,9 @@
 //
 // - `texts()`: the text of each table's file, by the table's name, in the
 //   order of `TABLES`.
-// - `seed()`: the text of the administrator's statements that give
-//   `everchat_kind` its rows.
+// - `seed(stage)`: the text of the administrator's statements that give
+//   `everchat_kind` its rows and the lease its row, after the variable that
+//   names the stage (`STAGE` when not given).
 // - `make(server, name)`: makes the schema `name` on a server of `./server.ts`
 //   (as its root, by its `query`), runs each table's file in the order of
 //   `TABLES` with the server's check of references on
@@ -35,8 +36,11 @@ export const GRANTS = path.join(import.meta.dir, "../../../schema/mariadb-admin/
 export const texts = (): Readonly<Record<Table, string>> =>
   Object.fromEntries(TABLES.map((table) => [table, fs.readFileSync(path.join(SCHEMA_DIR, table + ".sql"), "utf8")])) as Record<Table, string>
 
-// The seed's text.
-export const seed = (): string => fs.readFileSync(SEED, "utf8")
+// The stage of a test's schema, when the test names none.
+export const STAGE = "acme_dev"
+
+// The seed's text, with the administrator's variable set before it.
+export const seed = (stage = STAGE): string => `set @everchat_stage = '${stage}';\n` + fs.readFileSync(SEED, "utf8")
 
 // The text of the grants to the store's user (`USER` of `./server.ts`).
 export const grants = (): string => fs.readFileSync(GRANTS, "utf8")

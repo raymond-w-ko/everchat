@@ -132,7 +132,7 @@ import {
 import { chatsLayer as sqliteChatsLayer } from "@everchat/sqlite/bun"
 import { change } from "@everchat/sqlite/contract/harness"
 import { SEEDS, seeded } from "@everchat/sqlite/contract/store2"
-import { make, texts } from "../tests/schema.ts"
+import { make, STAGE, texts } from "../tests/schema.ts"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
 import { chatsLayer as mariadbChatsLayer } from "./mariadb.ts"
 
@@ -1484,7 +1484,7 @@ for (const server of PATHS) {
       const sqlite = sqliteChatsLayer(file)
       return Effect.runPromise(Effect.scoped(Effect.gen(function*() {
         const lite = Context.get(yield* Layer.build(sqlite), Chats)
-        const maria = Context.get(yield* Layer.build(mariadbChatsLayer(options, texts())), Chats)
+        const maria = Context.get(yield* Layer.build(mariadbChatsLayer(options, texts(), STAGE)), Chats)
         return yield* body(lite, maria)
       })))
     }

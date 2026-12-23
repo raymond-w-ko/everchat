@@ -161,7 +161,8 @@ for (const server of PATHS) {
             "update everchat_view set chat = chat, name = name where false",
             "update everchat_approval set input = input where false",
             "update everchat_wake set text = text where false",
-            "update everchat_lease set id = id where false"
+            "update everchat_lease set id = id where false",
+            "update everchat_lease set stage = stage where false"
           ], (text) => Effect.map(run(text), (code) => [text, code]))
           const deletes = yield* Effect.forEach(TABLES.filter((table) => !DELETES.includes(table)), (table) =>
             Effect.map(run(`delete from ${table} where false`), (code) => [table, code]))

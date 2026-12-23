@@ -4,7 +4,7 @@ of the store and the interface of its credentials, the driver's client (a
 socket, or TCP with verified TLS), the store's client over it, the lease
 of the deployment with its fence of every write, the store on MariaDB (its
 dialect of the shared store and the layers of `Chats`, the product's with
-the start's check and the lease), the list of the schema's tables and the start's check
+the start's check, the check of the stage and the lease), the list of the schema's tables and the start's check
 of a schema against its files; the schema itself and the rights of its
 user are `schema/mariadb/` and `schema/mariadb-admin/` at the root ("The
 schema's files", "The rights"). The hosted entry that serves it is
@@ -20,6 +20,9 @@ the rules for every file.
   table's file, and of the server's binary log ("The start's check"), its error `WrongSchema` and the data
   of a difference (`Difference`), and `compare`, its comparison of two
   texts with no effect.
+- `packages/mariadb/src/stage.ts` (no entry): `checkStage(stage)`, the
+  comparison of the stage's name in the database with the config's ("The
+  stage"), and its error `WrongStage`.
 - `./client` (`packages/mariadb/src/client.ts`): `client(options)`, the
   layer of the driver's client (`@effect/sql-mysql2`'s `MysqlClient`, and
   so `effect`'s `SqlClient`), one pool, and its type `Options`: the server,
@@ -72,10 +75,11 @@ the rules for every file.
 - `./store` (`packages/mariadb/src/mariadb.ts`): the store on MariaDB ("The
   store on MariaDB"): `mariadbDialect(lease)`, MariaDB's `Dialect` of the
   shared store (`@everchat/sqlite/sql`) with the lease of the process;
-  `chatsLayer(options, texts, holding)`, the product's layer of the tags
+  `chatsLayer(options, texts, stage, holding)`, the product's layer of the tags
   `Chats` and `Lease` (a host ends at the lease's loss): the driver's
   client, the store's client, then at its build the start's check of the
-  schema against `texts` (`WrongSchema`), then the take of the lease on a
+  schema against `texts` (`WrongSchema`), then the check that the database
+  names the stage `stage` (`WrongStage`), then the take of the lease on a
   client of its own, one connection (`LeaseMissing` with no row), with the
   times and the line of the wait of `holding` (`Holding`);
   `chatsFromConfig(config, texts, waiting)`, the same from a `Config` (its
@@ -107,7 +111,8 @@ the rules for every file.
   of the schema, the one way in which a test gets one (the package's, and
   the hosted entry's end to end, `packages/host/tests/hosted.test.ts`):
   `texts()`,
-  each table's file by its name; `seed()`, the seed's text; and
+  each table's file by its name; `seed(stage)`, the seed's text after the
+  variable that names the stage (`STAGE`, `acme_dev`, by default); and
   `grants()`, the grants' text; and
   `make(server, name)`, which makes the schema `name` on a server of
   `tests/server.ts` (as its root), runs each table's file in the order of
@@ -147,8 +152,6 @@ Each of these is a later bead of the plan of the store on MariaDB
   driver's client (`./client`) sets nothing of the session; the store's
   client (`./session`) sets it, and holds no SQL of the store and no
   dialect.
-- No stage rule: one lease for each schema ("The lease"), so a stage of
-  its own is a schema of its own.
 - No implementation of `Credentials` that reads AWS Secrets Manager (a
   later task's): the hosted entry reads the environment in its place.
 
@@ -332,13 +335,16 @@ no store; it is data, with no import.
   rows or rights, beside `skeema`'s tree (whose `lint` warns of a file of
   rows): `grants.sql`, the rights of the store's user ("The rights"), and
   `seed.sql`, the 8 rows of `everchat_kind` (the ids and names
-  of `KINDS`). It names no schema (the administrator's client does), and it
+  of `KINDS`) and the lease's row, with the stage's name from the
+  administrator's variable `@everchat_stage`, which has no default ("The
+  stage"); and the two deletions, `deletechat.sql` and `deletetenant.sql`
+  ("The deletion of a chat or a tenant"). The seed names no schema (the administrator's client does), and it
   can run again: it adds each row that is not there, changes no row that
   is, and gives no error. It is no `insert ignore` (which cuts a text with
   no error), no `replace` and no upsert.
 
 An administrator applies them: `skeema push` in `schema/mariadb/`, then the
-seed, then the grants (once the user is there). The server build never changes the schema. No `.sql` file is under
+seed with the stage's name, then the grants (once the user is there). The server build never changes the schema. No `.sql` file is under
 `packages/`: Bun runs a `.sql` file as code when a file loads it in some
 ways, so `tools/graph.ts` has no rule for one, a `.sql` file under a
 package is a fault of `just check`, and no file of a package names one by
@@ -555,6 +561,9 @@ reads it, and it holds no secret. The form, each field required:
   `tls` an object with `ca` optional, the path of a PEM file of the
   certificate authorities (none: the system's list).
 - `schema`: the schema's name, 1 to 64 letters, digits or `_`.
+- `stage`: the name of the stage that the host serves, 1 to 64 letters,
+  digits, `_`, `.` or `-` ("The stage"). It may differ from the schema's
+  name.
 - `pool`: the most connections of the store, from 1 to `POOL_MAX` (256).
   The lease has one connection more, on a client of its own.
   So the user `everchat` needs room on the server (its
@@ -602,13 +611,111 @@ config: the credentials, the authorities' file (read by `FileSystem`;
 `CaUnreadable` names the field and the platform's reason), then
 `chatsLayer`.
 
+## The stage
+
+A stage is one copy of a product, with a schema of its own (`acme_dev`,
+`acme_qa`). The lease's row holds its name (`everchat_lease.stage`), and
+the host's config names the stage that the host serves (`stage`). At each
+start, after the start's check of the schema and before the take of the
+lease, `checkStage` (`src/stage.ts`) compares the two as they are written.
+Another name, or an empty one, fails the start with `WrongStage` (the
+hosted entry: code 1 and one line that gives both names); with no row it is
+`LeaseMissing`. So a host of `acme_qa` on a restored backup of `acme_dev`
+ends before it takes the lease or writes anything. The check is made once:
+a name that changes under a host that serves is seen at its next start.
+
+The name is the administrator's. The seed takes it from the variable
+`@everchat_stage`, with no default: with the variable not set or empty, the
+server refuses the row (error 1048).
+
+    mariadb --init-command="set @everchat_stage = 'acme_dev'" <schema> < schema/mariadb-admin/seed.sql
+
+The store's user reads the name and may not update it ("The rights"), and
+no statement of the store writes it: the column does not change, in the
+description's sense (`changes`).
+
+**A database copied from another stage.** The chats of the first stage are
+in the copy, and a host that serves it goes on with their cut turns when it
+loads them. An administrator who wants that clears the copy, in its schema,
+while no host runs on it:
+
+    update everchat_lease set stage = 'acme_qa' where id = 1;
+
+A copy whose chats must not be there is no case for this update: delete its
+tenants first ("The deletion of a chat or a tenant"), or make the schema
+new from its files.
+
+The cases: `src/mariadb.test.ts` (another name, another letter case, none,
+no row; the lease's row untouched), `src/tables.test.ts` (the seed with no
+variable), `src/grants.test.ts` (the update refused, 1143),
+`src/stage.test.ts` (the error's text), and the hosted entry's.
+
+## The deletion of a chat or a tenant
+
+The host deletes no chat, and its user has no right to. An administrator
+does it, with the server's own client `mariadb`, as a user with `SELECT` and
+`DELETE` on `everchat_chat` and `everchat_tenant` (the cascade needs no
+right on the tables under them), in the deployment's schema:
+
+    mariadb --init-command="set @everchat_chat = '<UUID>'" <schema> < schema/mariadb-admin/deletechat.sql
+    mariadb --init-command="set @everchat_tenant = '<UUID>'" <schema> < schema/mariadb-admin/deletetenant.sql
+
+Each prints one line: what it deleted, or `nothing changed`, with the UUID
+that no chat (or no tenant) has. It is for ever. A chat's deletion takes
+every row of the chat, in each table that has the column `chat`, by the
+references' cascade, in one transaction. A tenant's takes its chats one
+after another, each in a transaction of its own, then the tenant's row; one
+that failed in the middle is run again.
+
+**What stays:**
+
+- the backups of the schema, and the server's binary log, until they
+  expire: a restore brings the chat back;
+- the shared list of picks (`everchat_pick`), which holds names of models
+  and nothing of a chat or a tenant; and, after a chat's deletion, its
+  tenant's row;
+- what is outside the database: what the model's vendor kept of the
+  requests, and the copies that clients hold.
+
+A replica deletes the rows as the server does.
+
+**While the host serves.** It may run then, also with the chat loaded and a
+turn in flight. Each write of the store locks the chat's row first ("The
+store on MariaDB"), finds none and writes nothing, and a new launch of the
+chat is refused by its reference. The host answers for the chat as for one
+that was never there: `404` on each route, and `no_chat` to a `say` on a
+socket that was open (`docs/host.md`, section 5). An event stream or a
+socket that was open is not closed by the deletion: it gets no event more,
+and ends at its token's end at the latest. A request that the turn sent to
+the vendor before is not taken back. The backend must first stop to make
+tokens and chats for what goes: `Chats.make` makes the row of a tenant that
+is not there.
+
+**What waits for it.** Until its transaction commits, a write of the host
+into the deleted chat waits, and so does one into the chat whose rows are
+just before it (InnoDB's cascade locks the gap between them, at READ
+COMMITTED too); the other chats go on. A write that waits holds the fence's
+shared lock, so the lease's renew waits behind it: a host whose write waits
+as long as the lease's time (30 s by default) loses the lease and ends with
+code 1. A chat of 50,000 messages (about 260,000 rows) went in 2 s on this
+project's machine, in memory; a server on a disk is slower. So delete a far
+larger chat while no host runs, or when nobody writes.
+
+The cases: `src/tenant.test.ts` (every table empty of what goes; every
+other row of every table as before; a UUID that is not there, a text that
+is no UUID, no variable; a user with those rights only; which writes
+wait), and the hosted entry's (a chat
+and a tenant deleted while the host has the chat loaded, with a turn in
+flight and a socket open).
+
 ## The lease
 
 One process at a time writes a schema (`docs/design.md`, Q22): the
 process that holds the lease. The table `everchat_lease` has one row
 (`id` 1, the seed's): `owner`, a random UUID of each start; `epoch`, one
 more at each take; `until`, the end of the holding, in ms of the
-database's clock. `NOW` is `cast(unix_timestamp(sysdate(3)) * 1000 as
+database's clock. The row also holds the stage's name ("The stage"), which
+no statement of the lease reads or writes. `NOW` is `cast(unix_timestamp(sysdate(3)) * 1000 as
 signed)`: no clock of a machine decides. `sysdate`, not `now`: MariaDB
 fixes `now()` at the statement's start, so a take or a renew that waited
 for a write's lock would compare and set `until` with the time before its
@@ -775,7 +882,7 @@ proves what passes (the check, a read and an insert of each table, each
 column's update, the old diagnostics' delete) and what is refused, each
 with the server's number: an update of each table that refuses one (1142),
 of a column that does not change (1143), a delete of each table but the
-log of diagnostics (1142), a `replace`, an insert of a kind or of the lease's row, an update of the lease's `id`, a read and an
+log of diagnostics (1142), a `replace`, an insert of a kind or of the lease's row, an update of the lease's `id` or `stage`, a read and an
 update of a table of the product in the same schema (and `show tables`
 does not list it), and a table made, altered, dropped or truncated. With
 no server, it ties the file to the description (`@everchat/core/tables`):
@@ -831,6 +938,10 @@ server, as the store's user, with a fake vendor on this machine, over HTTP
   and the second takes the lease while the first is still stopped;
 - the lease lost (root gives it to another owner, and in the bind): the
   first host exits with code 1 and the line of `LeaseLost`;
+- another stage in the database, or none: code 1 and one line, with no
+  take of the lease;
+- a chat and a tenant deleted by the administrator while the host serves
+  them;
 - a port that is taken: code 1, and a line with no host.
 
 It runs in the MariaDB tier (`mariadb_more` of the `justfile`), on the
@@ -843,7 +954,8 @@ servers of the depth. `just land` runs it with that tier, and alone
 The server build never changes the schema: an administrator applies the
 files. What keeps a build from work on a schema that is not its own is
 `check(texts)` (`src/check.ts`), which the product's layer of the store
-(`chatsLayer`) runs at its build, before the lease: an effect that needs `effect`'s `SqlClient`, ends with nothing when
+(`chatsLayer`) runs at its build, before the check of the stage and the
+lease: an effect that needs `effect`'s `SqlClient`, ends with nothing when
 the schema that the client's connection uses is the files', and fails with
 `WrongSchema` when it is not. Another failure of a statement is the
 driver's `SqlError`, passed on.
@@ -985,11 +1097,10 @@ other.
   `version`). The names that `bun test` runs for each file on one version
   are the names of the suites on SQLite (the JUnit report of
   `packages/sqlite/src/store.test.ts` and `tenant.test.ts`, less the cases
-  that stay SQLite's), and in `src/tenant.test.ts` MariaDB's own two: the
+  that stay SQLite's), and in `src/tenant.test.ts` MariaDB's own: the
   shape (`information_schema` of a fresh schema gives the suite's `shape`)
-  and the cascade (the root's delete of tenant A, on the database of two
-  tenants, leaves no row of A's chats, keeps every row of B and the shared
-  lists).
+  and the administrator's deletions on the database of two tenants ("The
+  deletion of a chat or a tenant").
 - **The suites, for both databases.** A suite's SQL names a word that
   MariaDB reserves by a qualified name (`w.call`, with the table's alias:
   `call` is reserved), as the shared store's statements do. A failure that
@@ -1010,6 +1121,7 @@ packages/mariadb/src/client.test.ts packages/mariadb/src/compare.test.ts
 packages/mariadb/src/config.test.ts packages/mariadb/src/grants.test.ts
 packages/mariadb/src/lease.test.ts
 packages/mariadb/src/mariadb.test.ts packages/mariadb/src/session.test.ts
+packages/mariadb/src/stage.test.ts
 packages/mariadb/src/store.test.ts packages/mariadb/src/tables.test.ts
 packages/mariadb/src/tenant.test.ts packages/mariadb/tests/server.test.ts
 packages/host/tests/hosted.test.ts`,

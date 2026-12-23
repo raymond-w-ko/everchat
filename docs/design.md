@@ -156,10 +156,13 @@ Where the research recommends something else, this document holds:
   "Names in one schema".
 - **Keys: `tenant.id` is the tenant's UUIDv4 as `VARBINARY(16)`, checked as 16 bytes (ec-11); a chat has an integer id
   inside and a UUID outside; the other tables have keys `(chat, n)`. Deletes cascade from
-  tenant to chat to rows. No erasure in the first version.** [Q9, Q16] Reason: the
+  tenant to chat to rows. An administrator can delete a chat or a tenant; the host has no
+  right to.** [Q9, Q16; the deletion: operator, 2026-12-23, ec-13] Reason: the
   tenant's UUID comes from outside, and other systems refer to it; the integer costs 8
   bytes in each row and index against 16, and keeps the rows of one chat together in
-  InnoDB. Erasure waits until a law or a contract asks for it. Evidence:
+  InnoDB. A person or a company that leaves can ask for the deletion,
+  and a fault of the host must not be able to erase a log
+  (`packages/mariadb/AGENTS.md`, "The deletion of a chat or a tenant"). Evidence:
   `docs/research/mysql.md`, "B. Keys and the tenant" (B3).
 - **One database user, `everchat`, with a name from the config. No migration user (the
   schema: Q55). The user and the password come through one interface; the first
@@ -169,7 +172,9 @@ Where the research recommends something else, this document holds:
   a small pool, so it needs no proxy. Evidence: `docs/research/store.md`, "D. Database
   credentials on AWS"; `docs/research/mariadb.md`, "B. Rights".
 - **The product's backups of the schema include the chats. A copy into a different stage
-  is refused at the start until an administrator clears it.** [Q47] Reason: the backup of
+  is refused at the start until an administrator clears it: the lease's row holds the
+  stage's name, and the host's config names its stage.** [Q47; the place: operator,
+  2026-12-23, ec-13] Reason: the backup of
   the schema is EverChat's backup; a restore across stages copies the chats, and EverChat
   can refuse to act on the copy but not prevent it. Evidence: `docs/research/mariadb.md`,
   "D. The product's tools".
@@ -384,4 +389,4 @@ Out of scope:
 - Deno. [Q6]
 - Features of PostgreSQL only; MySQL in the checks. [Q7, Q37]
 - A router or a cluster; a listener for all chats; a webhook. [Q22, Q25, Q41]
-- Erasure of a tenant. [Q9]
+- A route of the host that deletes a chat or a tenant: an administrator does it. [Q9]

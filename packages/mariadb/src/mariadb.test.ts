@@ -53,7 +53,7 @@ import { change } from "@everchat/sqlite/contract/harness"
 import { putView } from "@everchat/sqlite/contract/writes"
 import { uuidBytes } from "@everchat/sqlite/sql"
 import { HELD, HOLD } from "../tests/harness.ts"
-import { make, texts } from "../tests/schema.ts"
+import { make, STAGE, texts } from "../tests/schema.ts"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
 import { Lease } from "./lease.ts"
 import { chatsLayer, chatsLayerNoDatabase, mariadbDialect } from "./mariadb.ts"
@@ -225,7 +225,7 @@ for (const server of PATHS) {
           events: yield* reads.eventsAfter(0, 100),
           launches: yield* reads.launches(10)
         }
-      }).pipe(Effect.provide(chatsLayer(options(name), texts())))))
+      }).pipe(Effect.provide(chatsLayer(options(name), texts(), STAGE)))))
       expect(ended(got).slice(0, 2)).toBe("ok")
       if (!Exit.isSuccess(got)) return
       const { chat, written, row, messages, nodes, view, turn, calls, events, launches } = got.value
@@ -245,6 +245,26 @@ for (const server of PATHS) {
       ])
       expect(launches.map(({ id, pid, host, why }) => ({ id, pid, host, why }))).toEqual([{ id: written.launch.id, pid: LAUNCH.pid, host: LAUNCH.host, why: "exit" }])
       expect(launches[0]?.ended).not.toBeNull()
+    }, SLOW)
+
+    test("the stage: the product's layer on a database of another stage, or of none, fails with WrongStage before the take (the lease's row as it was), and with the row's name changed by the administrator it takes the lease; with no row it is LeaseMissing", async () => {
+      const name = await schema(false)
+      const build = async (stage: string) => ended(await Effect.runPromise(Effect.exit(Effect.scoped(Effect.asVoid(Layer.build(chatsLayer(options(name), texts(), stage)))))))
+      const row = () => lines(name, "select owner, epoch, until, stage from everchat_lease")
+      const seeded = await row()
+      expect(seeded).toEqual(["\t0\t0\tacme_dev"])
+      expect(await build("acme_qa")).toBe("fail WrongStage")
+      // The name is compared as it is written, letter case too.
+      expect(await build("ACME_DEV")).toBe("fail WrongStage")
+      expect(await row()).toEqual(seeded)
+      await one().query(`use ${name}; update everchat_lease set stage = '' where id = 1`)
+      expect(await build("acme_qa")).toBe("fail WrongStage")
+      expect(await row()).toEqual(["\t0\t0\t"])
+      await one().query(`use ${name}; update everchat_lease set stage = 'acme_qa' where id = 1`)
+      expect(await build("acme_qa")).toBe("ok null")
+      expect(await lines(name, "select epoch, stage from everchat_lease")).toEqual(["1\tacme_qa"])
+      await one().query(`use ${name}; delete from everchat_lease`)
+      expect(await build("acme_qa")).toBe("fail LeaseMissing")
     }, SLOW)
 
     test("the numbers: two fibers of one chat, each with 100 commits of a message and its event over the pool, give each message's and event's number once and in order, and seq is the count", async () => {

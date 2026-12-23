@@ -19,7 +19,8 @@
 //   depth:
 //
 //     store     the config of the store on MariaDB (`@everchat/mariadb/config`:
-//               `server`, `schema`, `pool`, and `lease`, the lease's times)
+//               `server`, `schema`, `stage`, `pool`, and `lease`, the
+//               lease's times)
 //     listen    `{ host, port }`: where the HTTP server listens. `host` is
 //               a host's name (letters, digits, `-` and `.`, as DNS has
 //               them) or an IP address (IPv4, or IPv6 with no zone), and
@@ -46,13 +47,14 @@
 //
 // Its start, in this order: the config; the secret; the gateway; the
 // schema's files; the store's layer (`chatsFromConfig`: the client, the
-// start's check, then the lease of the deployment, `@everchat/mariadb/lease`:
+// start's check, the check that the database is of the config's stage, then
+// the lease of the deployment, `@everchat/mariadb/lease`:
 // while another process holds it, this one prints `WAITING` once on the
 // standard error and waits, and serves nothing, not even its port); the
 // HTTP server; the stack (`hostedStack`, with the terminal's compactor);
 // then `serve`. A failure of any step ends the process with code 1 and one
 // line on the standard error that says why (`HostRefused`, `WrongSchema`'s
-// differences, `LeaseMissing`), with no secret in it, and no value of the
+// differences, `WrongStage`, `LeaseMissing`), with no secret in it, and no value of the
 // config's `listen.host`.
 //
 // What it prints: on the standard output one line, the server's address

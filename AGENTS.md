@@ -78,8 +78,8 @@ ones: `server` is the host with no lease and no provider, and `mcp` has
 only the version of the protocol, with no client yet. And `wakeups` has
 only its first module, `./time`: the check of a zone and the parse of a
 wake-up's time. `mariadb` has the store on MariaDB (`./store`: `Chats`,
-whose product's layer runs the start's check of the schema, `./check`, then
-takes the lease of the deployment, `./lease`, whose fence is the first
+whose product's layer runs the start's check of the schema, `./check`, and
+the check of the stage's name, then takes the lease of the deployment, `./lease`, whose fence is the first
 statement of each write), its config and credentials' interface
 (`./config`), and the driver's client over a socket or TCP with verified
 TLS (`./client`), with no reading of AWS Secrets Manager; the store's user's rights are
@@ -107,8 +107,9 @@ The rest:
   block of `docs/schema.html`) from the one description of the tables,
   `@everchat/core/tables`; do not edit them by hand. `just check` fails
   when one differs from the description, as with a lock file. `schema/mariadb-admin/`: the administrator's statements of rows and
-  rights beside it (the seed of `everchat_kind`, the grants to the user
-  `everchat`). No `.sql` file is under
+  rights beside it (the seed of `everchat_kind` and of the lease's row with
+  the stage's name, the grants to the user `everchat`, and the deletion of a
+  chat or a tenant). No `.sql` file is under
   `packages/` (`packages/mariadb/AGENTS.md`, "The schema's files").
 - `docs/notes.md`: facts about the tools that cost time to find. Read it
   before you work on the store, the inspector, or their tests.

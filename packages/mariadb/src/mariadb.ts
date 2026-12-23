@@ -9,12 +9,14 @@
 //
 // The layers:
 //
-// - `chatsLayer(options, texts, holding)`, the product's: the driver's
+// - `chatsLayer(options, texts, stage, holding)`, the product's: the driver's
 //   client (`./client`), the store's client over it (`./session`), then,
 //   at its build and in this order, the start's check of the schema
 //   against `texts` (`./check`: the tables' files, the kinds, the binary
 //   log), which fails the build with `WrongSchema` and every difference,
-//   and the lease (`./lease`), taken on a client of one connection of its
+//   the check of the stage's name in the database against `stage`
+//   (`./stage`), which fails it with `WrongStage`, and the lease
+//   (`./lease`), taken on a client of one connection of its
 //   own: the build waits while another process holds it, and fails with
 //   `LeaseMissing` when its row is not there. Then `Chats`, and the
 //   `Lease` with it, so that a host can end at its loss (`Lease.lost`).
@@ -90,6 +92,7 @@ import { client, type Options, POOL } from "./client.ts"
 import { type Config, Credentials, type CredentialsFailed } from "./config.ts"
 import { idleOf, Lease, type LeaseMissing, statements, takeLease, type Timing, TIMING } from "./lease.ts"
 import { errnoOf, matched, session, sessionOver, Taken } from "./session.ts"
+import { checkStage, type WrongStage } from "./stage.ts"
 
 // The text after the select of the chat's row that locks it.
 const FOR_UPDATE = " for update"
@@ -180,21 +183,24 @@ export interface Holding {
 
 // The tag `Chats` over the server of `options`, the product's: the start's
 // check of the schema against `texts` (each table's file, by its name),
-// then the lease, taken on a connection of its own (a pool of one, so that
+// then the check that the database names the stage `stage`, then the lease,
+// taken on a connection of its own (a pool of one, so that
 // no write of the store holds a renew back): the build waits while another
 // process holds it. Then `Chats`, and the `Lease` with it, so that a host
 // can end at its loss (`Lease.lost`). Its build fails with the client's
-// `SqlError`, `WrongSchema` or `LeaseMissing`.
+// `SqlError`, `WrongSchema`, `WrongStage` or `LeaseMissing`.
 export const chatsLayer = (
   options: Options & { readonly schema: string },
   texts: Readonly<Record<string, string>>,
+  stage: string,
   holding: Holding = {}
-): Layer.Layer<Chats | Lease, SqlError.SqlError | WrongSchema | LeaseMissing> =>
+): Layer.Layer<Chats | Lease, SqlError.SqlError | WrongSchema | WrongStage | LeaseMissing> =>
   Layer.effectContext(
     Effect.gen(function*() {
       const sql = yield* SqlClient.SqlClient
       const taken = yield* Taken
       yield* check(texts)
+      yield* checkStage(stage)
       const own = Context.get(yield* Layer.build(session({ ...options, pool: 1 }, idleOf(timingOf(holding).time))), SqlClient.SqlClient)
       // The store's statements in flight, ended on the server from the
       // lease's own connection: each connection of the store's pool that
@@ -221,7 +227,7 @@ export class CaUnreadable extends Schema.TaggedError<CaUnreadable>()("CaUnreadab
 }
 
 // The tags `Chats` and `Lease` from a config (`./config`): `chatsLayer`
-// over its server, its schema, its pool and its lease's times, with the
+// over its server, its schema, its stage, its pool and its lease's times, with the
 // user and the password of `Credentials`, and with the text of its
 // certificate authorities' file, when it names one, read by `FileSystem`.
 // `waiting` runs once while another process holds the lease.
@@ -229,17 +235,17 @@ export const chatsFromConfig = (
   config: Config,
   texts: Readonly<Record<string, string>>,
   waiting: Effect.Effect<void> = Effect.void
-): Layer.Layer<Chats | Lease, SqlError.SqlError | WrongSchema | LeaseMissing | CredentialsFailed | CaUnreadable, Credentials | FileSystem.FileSystem> =>
+): Layer.Layer<Chats | Lease, SqlError.SqlError | WrongSchema | WrongStage | LeaseMissing | CredentialsFailed | CaUnreadable, Credentials | FileSystem.FileSystem> =>
   Layer.unwrap(Effect.gen(function*() {
     const login = yield* (yield* Credentials).get
     const { server } = config
     const common = { user: login.user, password: login.password, schema: config.schema, pool: config.pool }
     const holding: Holding = { timing: config.lease, waiting }
-    if ("socket" in server) return chatsLayer({ ...common, socket: server.socket }, texts, holding)
+    if ("socket" in server) return chatsLayer({ ...common, socket: server.socket }, texts, config.stage, holding)
     const path = server.tls.ca
     const fs = yield* FileSystem.FileSystem
     const ca = path === undefined
       ? undefined
       : yield* fs.readFileString(path).pipe(Effect.mapError((error) => new CaUnreadable({ reason: error.reason._tag })))
-    return chatsLayer({ ...common, host: server.host, port: server.port, tls: ca === undefined ? {} : { ca } }, texts, holding)
+    return chatsLayer({ ...common, host: server.host, port: server.port, tls: ca === undefined ? {} : { ca } }, texts, config.stage, holding)
   }))

@@ -1,7 +1,7 @@
 // Tests of the config of the store on MariaDB (config.ts), with no server:
 // the two forms of a server, the TLS settings and their refusals (no TLS
 // over TCP, TLS turned off or not verified, by any field), the schema's
-// name, the pool's size and the lease's times, the faults' texts (a path and what is wrong,
+// name, the stage's name, the pool's size and the lease's times, the faults' texts (a path and what is wrong,
 // never a value; a name that is not plain quoted, escaped and cut), and the
 // fixed credentials.
 
@@ -18,8 +18,8 @@ const decoded = (input: unknown): Config | ReadonlyArray<string> => {
   return reason.error.faults
 }
 
-const SOCKET = { server: { socket: "/run/mysqld/mysqld.sock" }, schema: "acme_dev", pool: 8 }
-const TCP = { server: { host: "db.acme.test", port: 3306, tls: {} }, schema: "acme_dev", pool: 8 }
+const SOCKET = { server: { socket: "/run/mysqld/mysqld.sock" }, schema: "acme_dev", stage: "acme_dev", pool: 8 }
+const TCP = { server: { host: "db.acme.test", port: 3306, tls: {} }, schema: "acme_dev", stage: "acme_dev", pool: 8 }
 
 test("a socket's form and a TCP form with TLS decode as they are written; tls.ca is the path of the authorities' file, else the system's list", () => {
   expect(decoded(SOCKET)).toEqual(SOCKET)
@@ -70,7 +70,7 @@ test("the schema's name, the pool's size, a field more and the whole: each fault
   }
   expect(decoded({ ...SOCKET, pool: 1.5 })).toEqual(["pool: Expected an integer"])
   expect(decoded({ ...SOCKET, password: "hunter2-secret" })).toEqual(["password: Unknown field"])
-  expect(decoded({ server: { socket: "/s" } })).toEqual(["schema: Missing key", "pool: Missing key"])
+  expect(decoded({ server: { socket: "/s" } })).toEqual(["schema: Missing key", "stage: Missing key", "pool: Missing key"])
   expect(decoded(null)).toEqual(["Expected object"])
   // A value is in no fault, and so in no message.
   const exit = Effect.runSyncExit(decodeConfig({ ...TCP, server: { ...TCP.server, host: "secret host", tls: { ca: "/secret/path", rejectUnauthorized: false } } }))
@@ -102,6 +102,15 @@ test("a field's name that is not plain is quoted, escaped and cut: a key with a 
   ])
   expect([fieldName(0), fieldName("pool"), fieldName("_x9"), fieldName(Symbol("s"))]).toEqual(["0", "pool", "_x9", "?"])
   expect(fieldPath(["store", "server", "x\ny"])).toBe('store.server."x\\u000ay"')
+})
+
+test("the stage's name: required, 1 to 64 letters, digits, _, . or -; it may differ from the schema's; a fault never holds the value", () => {
+  const { stage: _, ...none } = SOCKET
+  expect(decoded(none)).toEqual(["stage: Missing key"])
+  for (const stage of ["acme_qa", "acme-qa.2", "a".repeat(64)]) expect(decoded({ ...SOCKET, stage })).toEqual({ ...SOCKET, stage })
+  for (const stage of ["", " acme_qa", "acme_qa\n", "a".repeat(65), "é"]) {
+    expect(decoded({ ...SOCKET, stage })).toEqual(["stage: Expected 1 to 64 letters, digits, _, . or -"])
+  }
 })
 
 test("the fixed credentials give the user and the password that they were made with", async () => {

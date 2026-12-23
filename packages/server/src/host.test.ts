@@ -3,10 +3,11 @@
 // "Admission", 4, 5 and 8; section 5): the checks of the layer's start, a
 // message in (its load, its numbers, a key, its refusals, the tenant
 // boundary, the wait for the lock, the deadline of the work, a caller that
-// goes away, a failed write), the errors of the loader, the rate, and the
+// goes away, a failed write, a chat deleted while it is loaded), the errors of the loader, the rate, and the
 // layer's end. Each case runs on the SQLite store of a test file and Effect's
 // TestClock, with a stack of the core's hosted set over the tests' fake wire.
 
+import { Database } from "bun:sqlite"
 import { expect, test } from "bun:test"
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Redacted, Scheduler, Scope, Semaphore } from "effect"
 import { TestClock } from "effect/testing"
@@ -591,6 +592,40 @@ test("after a failed write the chat is unloaded under the same lock, with a log 
       expect(launches(file).map((row) => row.why)).toEqual(["exit", null])
       yield* loadedOf(b, TENANT_A, uuid).turns.idle
       yield* b.close
+    })
+  )
+})
+
+// An administrator deletes a chat with its tenant (SQLite lets a chat go
+// only so), by a connection of its own, while the host has the chat loaded.
+test("a chat deleted while it is loaded, its turn in flight: the next message gives NoChat, as for a chat that was never there, unloads it, and writes no row; another tenant's chat goes on", async () => {
+  await run((file) =>
+    Effect.gen(function*() {
+      const w = world()
+      const held = yield* Deferred.make<void>()
+      const b = yield* build({ ...w, run: () => Effect.as(Deferred.await(held), { output: "2", failed: false }), answer: (asked, n) => (n === 1 ? runs(asked, "call_1", "return 1 + 1") : says(asked, "A reply.")) })
+      const gone = yield* b.real.make(TENANT_A, PICK)
+      const kept = yield* b.real.make(TENANT_B, PICK)
+      yield* b.host.say(TENANT_A, gone, "start a program", null)
+      yield* until(() => rows<{ n: number }>(file, "select count(*) as n from everchat_call")[0]!.n === 1)
+      const channel = channelOf(b, TENANT_A, gone)
+      const db = new Database(file)
+      db.run("pragma foreign_keys = on")
+      db.run("delete from everchat_tenant where id = ?", [Buffer.from(TENANT_A.replaceAll("-", ""), "hex")])
+      db.close()
+      yield* Deferred.succeed(held, undefined)
+      const lines: Array<string> = []
+      expect(yield* logged(Effect.flip(b.host.say(TENANT_A, gone, "a private text", null)), lines)).toBeInstanceOf(NoChat)
+      expect(lines.filter((line) => line.includes("a message in"))).toEqual(["Warn: a message in failed in the store's append"])
+      expect(channel.loaded).toBeUndefined()
+      expect(free(channel)).toBe(1)
+      // The same answer from a chat that is not loaded.
+      expect(yield* Effect.flip(b.host.say(TENANT_A, gone, "again", null))).toBeInstanceOf(NoChat)
+      yield* b.host.say(TENANT_B, kept, "a message of B", null)
+      yield* loadedOf(b, TENANT_B, kept).turns.idle
+      yield* b.close
+      expect(launches(file).map((row) => row.why)).toEqual(["exit"])
+      expect(rows(file, "select text from everchat_msg order by i")).toEqual([{ text: "a message of B" }, { text: "A reply." }])
     })
   )
 })

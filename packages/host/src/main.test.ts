@@ -30,7 +30,7 @@ import {
   USER_VARIABLE
 } from "./main.ts"
 
-const STORE = { server: { socket: "/run/s.sock" }, schema: "acme_dev", pool: 4 }
+const STORE = { server: { socket: "/run/s.sock" }, schema: "acme_dev", stage: "acme_dev", pool: 4 }
 const HOSTED = { store: STORE, listen: { host: "127.0.0.1", port: 0 }, origins: ["https://app.acme.test"] }
 
 // The failure's message of an effect, or "ok".

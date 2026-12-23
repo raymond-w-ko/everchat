@@ -14,12 +14,18 @@
 //   a column `chat`, and each table's columns that refer to `everchat_pick`,
 //   as the suite's constants (`shape`), which SQLite's test file checks
 //   against its pragmas.
-// - The cascade (docs/schema.html, section 1, "Deletes cascade from tenant
-//   to chat to rows"): on a copy of the suite's database of two tenants,
-//   where each chat has rows in every table of a chat and a function's call
-//   with its program, the root's delete of tenant A leaves no row of A's
-//   chats, and none of A in `everchat_tenant` and `everchat_chat`, keeps
-//   every row of B as it was, and keeps the shared lists.
+// - The deletion (docs/schema.html, section 1, "Deletes cascade from tenant
+//   to chat to rows"; the administrator's files
+//   `schema/mariadb-admin/deletetenant.sql` and `deletechat.sql`, run by
+//   the server's own client as root): on a copy of the suite's database of
+//   two tenants, where each chat has rows in every table of a chat and a
+//   function's call with its program, a deletion leaves no row of what it
+//   names, and keeps every other row of every table as it was; a UUID that
+//   is not there, a text that is no UUID and no variable change nothing,
+//   and say so; a user that may only read and delete rows of `everchat_chat`
+//   and `everchat_tenant` can run both, with the documented command; while a
+//   deletion is not yet committed, only a write into
+//   the chat whose rows are just before the deleted one's waits for it.
 // - A place is made one time (the harness's head): eight calls of the
 //   harness at once on a fresh place, none of which writes a row of the
 //   store (the contract's `copy` is of a place that no store has open),
@@ -33,12 +39,18 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { Effect } from "effect"
+import { Context, Effect, Exit, Layer, Scope } from "effect"
+import { SqlClient } from "effect/sql"
 import { Chats } from "@everchat/core/store"
+import { change, options } from "@everchat/sqlite/contract/harness"
 import { both, chatId, shape, TENANT_A, TENANT_B, tenantCases } from "@everchat/sqlite/contract/tenant"
 import { mariadbHarness } from "../tests/harness.ts"
+import { session } from "./session.ts"
 import { TABLES } from "./tables.ts"
 import { type Server, serverPaths, start, VARIABLE, WAIT_MAX } from "../tests/server.ts"
+
+// The administrator's files.
+const ADMIN = path.join(import.meta.dir, "../../../schema/mariadb-admin")
 
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
@@ -114,39 +126,149 @@ for (const server of PATHS) {
       expect(refs.filter((ref) => !(ref.name in picks))).toEqual([])
     })
 
-    test("the cascade: on the database of two tenants, the root's delete of tenant A leaves no row of A's chats in any table of a chat, none of A in everchat_tenant and everchat_chat, every row of B as it was, and the shared lists", async () => {
-      const place = await harness.copy(both.file)
-      const ofA = [await chatId(place, both.a2), await chatId(place, both.a), await chatId(place, both.a3)]
-      const ofB = [await chatId(place, both.b), await chatId(place, both.b2)]
-      // Each chat has rows in every table of a chat, and each of A's a
-      // function's call, whose reference to its program cascades too.
-      for (const table of shape.ofChat) {
-        const counts = await harness.rows<{ chat: number; n: number }>(place, `select chat, count(*) as n from ${table} group by chat`)
-        expect([table, [...ofA, ...ofB].filter((chat) => !counts.some((row) => row.chat === chat && row.n > 0))]).toEqual([table, []])
-      }
-      const functions = await harness.rows<{ chat: number }>(place, "select distinct chat from everchat_call where parent is not null")
-      expect(ofA.filter((chat) => !functions.some((row) => row.chat === chat))).toEqual([])
-      const kept = async () => ({
-        ...Object.fromEntries(
-          await Promise.all(shape.ofChat.map(async (table) => [table, lines(await harness.rows(place, `select * from ${table} where chat in (${ofB.join(", ")})`))]))
-        ),
-        everchat_chat: lines(await harness.rows(place, `select * from everchat_chat where tenant = ${bytesOf(TENANT_B)}`)),
-        everchat_tenant: lines(await harness.rows(place, `select * from everchat_tenant where id = ${bytesOf(TENANT_B)}`)),
-        everchat_kind: lines(await harness.rows(place, "select * from everchat_kind")),
-        everchat_pick: lines(await harness.rows(place, "select * from everchat_pick"))
-      })
-      const before = await kept()
-      expect(before.everchat_chat.length).toBe(2)
-      await harness.write(place, `delete from everchat_tenant where id = ${bytesOf(TENANT_A)}`)
+    // Runs a file of the administrator's (`schema/mariadb-admin/`) in the
+    // place as root, with the server's own client, after `before`; what it
+    // prints.
+    const admin = async (place: string, file: string, before: string) =>
+      (await started!.query(`use ${place}; ${before}\n${fs.readFileSync(path.join(ADMIN, file), "utf8")}`)).trim()
+
+    // Each table's rows, but the rows of the chats `gone` (their rows of
+    // `everchat_chat` too), and each tenant but `tenant`.
+    const others = async (place: string, gone: ReadonlyArray<number>, tenant: string | null) => {
+      const ids = gone.length === 0 ? "-1" : gone.join(", ")
+      const where = (table: string) =>
+        shape.ofChat.includes(table) ? ` where chat not in (${ids})`
+          : table === "everchat_chat" ? ` where id not in (${ids})`
+          : table === "everchat_tenant" && tenant !== null ? ` where id <> ${bytesOf(tenant)}`
+          : ""
+      const all: Record<string, ReadonlyArray<string>> = {}
+      for (const table of TABLES) all[table] = lines(await harness.rows(place, `select * from ${table}${where(table)}`))
+      return all
+    }
+
+    // The count of the rows of the chats `ids` in each table of a chat.
+    const countOf = async (place: string, ids: ReadonlyArray<number>) => {
       const left: Array<[string, number]> = []
       for (const table of shape.ofChat) {
-        const [row] = await harness.rows<{ n: number }>(place, `select count(*) as n from ${table} where chat in (${ofA.join(", ")})`)
+        const [row] = await harness.rows<{ n: number }>(place, `select count(*) as n from ${table} where chat in (${ids.join(", ")})`)
         left.push([table, row!.n])
       }
-      expect(left).toEqual(shape.ofChat.map((table) => [table, 0]))
-      expect(await harness.rows(place, `select count(*) as n from everchat_chat where tenant = ${bytesOf(TENANT_A)} or id in (${ofA.join(", ")})`)).toEqual([{ n: 0 }])
-      expect(await harness.rows(place, `select count(*) as n from everchat_tenant where id = ${bytesOf(TENANT_A)}`)).toEqual([{ n: 0 }])
-      expect(await kept()).toEqual(before)
+      return left
+    }
+    const NONE = shape.ofChat.map((table): [string, number] => [table, 0])
+
+    test("deletetenant.sql: on the database of two tenants, it leaves no row of A's chats in any table of a chat, none of A in everchat_tenant and everchat_chat, and every other row as it was, B's and the shared lists; run again, it says that no tenant has the UUID", async () => {
+      const place = await harness.copy(both.file)
+      const ofA = [await chatId(place, both.a2), await chatId(place, both.a), await chatId(place, both.a3)]
+      // Each chat has rows in every table of a chat, and each of A's a
+      // function's call, whose reference to its program cascades too.
+      for (const id of ofA) expect((await countOf(place, [id])).filter(([, n]) => n === 0)).toEqual([])
+      const functions = await harness.rows<{ chat: number }>(place, "select distinct chat from everchat_call where parent is not null")
+      expect(ofA.filter((chat) => !functions.some((row) => row.chat === chat))).toEqual([])
+      const before = await others(place, ofA, TENANT_A)
+      expect([before.everchat_chat!.length, before.everchat_tenant!.length]).toEqual([2, 1])
+      // The session's check of references off: the file turns it on, or the
+      // rows of the chats would stay.
+      const set = `set foreign_key_checks = 0; set @everchat_tenant = '${TENANT_A}';`
+      expect(await admin(place, "deletetenant.sql", set)).toBe(`deleted the tenant ${TENANT_A} and all its chats`)
+      expect(await countOf(place, ofA)).toEqual(NONE)
+      expect(await others(place, [], null)).toEqual(before)
+      expect(await admin(place, "deletetenant.sql", set)).toBe(`nothing changed: no tenant has the UUID ${TENANT_A}`)
+      expect(await others(place, [], null)).toEqual(before)
+    })
+
+    test("deletechat.sql: it leaves no row of the chat in any table, and every other row as it was, those of the tenant's other chats and the tenant's own among them; run again, it says that no chat has the UUID", async () => {
+      const place = await harness.copy(both.file)
+      const id = await chatId(place, both.a)
+      expect((await countOf(place, [id])).filter(([, n]) => n === 0)).toEqual([])
+      const before = await others(place, [id], null)
+      expect([before.everchat_chat!.length, before.everchat_tenant!.length]).toEqual([4, 2])
+      const set = `set foreign_key_checks = 0; set @everchat_chat = '${both.a}';`
+      expect(await admin(place, "deletechat.sql", set)).toBe(`deleted the chat ${both.a}`)
+      expect(await countOf(place, [id])).toEqual(NONE)
+      expect(await others(place, [], null)).toEqual(before)
+      expect(await admin(place, "deletechat.sql", set)).toBe(`nothing changed: no chat has the UUID ${both.a}`)
+      expect(await others(place, [], null)).toEqual(before)
+    })
+
+    test("the two files with a UUID that is not there, another kind's UUID, a text that is no UUID, or no variable: each says so, and no row changes", async () => {
+      const place = await harness.copy(both.file)
+      const before = await others(place, [], null)
+      const unknown = "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f"
+      const said: Array<string> = []
+      for (const uuid of [unknown, both.a, TENANT_A.replaceAll("-", ""), TENANT_A.slice(0, -1), "%", ""]) {
+        said.push(await admin(place, "deletetenant.sql", `set @everchat_tenant = '${uuid}';`))
+        expect(said.at(-1)).toBe(`nothing changed: no tenant has the UUID ${uuid}`.trim())
+      }
+      for (const uuid of [unknown, TENANT_A, both.a.replaceAll("-", ""), both.a.slice(0, -1), "%", ""]) {
+        said.push(await admin(place, "deletechat.sql", `set @everchat_chat = '${uuid}';`))
+        expect(said.at(-1)).toBe(`nothing changed: no chat has the UUID ${uuid}`.trim())
+      }
+      expect(await admin(place, "deletetenant.sql", "")).toBe("nothing changed: no tenant has the UUID (@everchat_tenant is not set)")
+      expect(await admin(place, "deletechat.sql", "")).toBe("nothing changed: no chat has the UUID (@everchat_chat is not set)")
+      expect(await others(place, [], null)).toEqual(before)
+    })
+
+    test("the two files run by a user with the rights to read and delete rows of everchat_chat and everchat_tenant, and no other: the cascade needs none on the tables under them", async () => {
+      const place = await harness.copy(both.file)
+      const ids = [await chatId(place, both.a2), await chatId(place, both.a), await chatId(place, both.a3)]
+      await started!.query(`create user remover identified by 'remover'; ${["everchat_chat", "everchat_tenant"].map((table) => `grant select, delete on ${place}.${table} to remover;`).join(" ")}`)
+      const remover = async (file: string, before: string) => {
+        const child = Bun.spawn([
+          path.join(server, "bin", "mariadb"), "--no-defaults", "--user=remover", "--password=remover", `--socket=${started!.socket}`,
+          "--batch", "--skip-column-names", `--init-command=${before}`, place
+        ], { stdin: Bun.file(path.join(ADMIN, file)), stdout: "pipe", stderr: "pipe" })
+        const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+        return { out: out.trim(), err, code }
+      }
+      expect(await remover("deletechat.sql", `set @everchat_chat = '${both.a}'`)).toEqual({ out: `deleted the chat ${both.a}`, err: "", code: 0 })
+      expect(await countOf(place, [ids[1]!])).toEqual(NONE)
+      expect(await remover("deletetenant.sql", `set @everchat_tenant = '${TENANT_A}'`)).toEqual({ out: `deleted the tenant ${TENANT_A} and all its chats`, err: "", code: 0 })
+      expect(await countOf(place, ids)).toEqual(NONE)
+    })
+
+    test("deletechat.sql with its delete done and not yet committed: a write into the chat whose rows are just before the deleted one's waits, and passes after the commit; each other chat, the one just after too, takes a launch, a message, a turn and a diagnostic at once", async () => {
+      const place = await harness.copy(both.file)
+      const id = await chatId(place, both.a)
+      expect([await chatId(place, both.a2), await chatId(place, both.a3)]).toEqual([id - 1, id + 1])
+      const [start, end, ...more] = fs.readFileSync(path.join(ADMIN, "deletechat.sql"), "utf8").split("\ncommit;\n")
+      expect([typeof end, more]).toEqual(["string", []])
+      const write = (tenant: string, chat: string) =>
+        harness.withChats(place, Effect.gen(function*() {
+          const store = yield* (yield* Chats).store(tenant, chat, options().launch)
+          const { messages } = yield* store.commit(change({ messages: [{ kind: "user", text: "beside" }], event: { _tag: "accepted", turn: null } }))
+          yield* store.beginTurn({ head: "{\"beside\":true}" }, messages[0]!.i)
+          yield* store.addDiagnostics([{ level: "info", source: "test", text: "beside", created: 1 }])
+          return "written"
+        }))
+      const scope = await Effect.runPromise(Scope.make())
+      try {
+        const root = await Effect.runPromise(Effect.gen(function*() {
+          const sql = Context.get(yield* Layer.build(session({ socket: started!.socket, user: "root", schema: place, pool: 1 })), SqlClient.SqlClient)
+          const root = yield* sql.reserve
+          yield* root.executeUnprepared(`set @everchat_chat = '${both.a}'`, [], undefined)
+          yield* root.executeUnprepared(start!, [], undefined)
+          return root
+        }).pipe(Scope.provide(scope)))
+        let done = false
+        const waiting = write(TENANT_A, both.a2).finally(() => {
+          done = true
+        })
+        // The server's own word that the write waits for a lock.
+        for (const until = Date.now() + 10_000; Date.now() < until && !done;) {
+          if ((await started!.query("select count(*) from information_schema.innodb_trx where trx_state = 'LOCK WAIT'")).trim() === "1") break
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        for (const [tenant, chat] of [[TENANT_A, both.a3], [TENANT_B, both.b], [TENANT_B, both.b2]] as const) {
+          expect(await write(tenant, chat)).toBe("written")
+        }
+        expect(done).toBe(false)
+        await Effect.runPromise(root.executeUnprepared("commit", [], undefined))
+        expect(await waiting).toBe("written")
+      } finally {
+        await Effect.runPromise(Scope.close(scope, Exit.void))
+      }
+      expect(await countOf(place, [id])).toEqual(NONE)
     })
 
     test("a place is made one time: eight calls at once on a fresh place (rows, write, withChats and copy among them, none that writes a row of the store) each pass, and the server has one schema of that name, with the seed's rows one time, and the copy has the place's rows", async () => {

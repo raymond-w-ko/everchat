@@ -97,3 +97,13 @@ gives the fact, what to do, and the file or command that shows it.
    `packages/mariadb/src/lease.test.ts`, the case "a holder stopped inside
    a write", and `packages/host/tests/hosted.test.ts`, the case "a drain
    at SIGTERM".
+12. An InnoDB delete by a cascade (`on delete cascade`) locks the gap before
+   the rows that it takes in each child table, at READ COMMITTED as at
+   REPEATABLE READ (10.11 and 11.8). So while the deletion of a chat is not
+   committed, an insert into the chat with the next lower id waits too, and
+   the chat with the next higher id goes on. And a write of the store that
+   waits for a lock holds the fence's shared lock on the lease's row, so the
+   renew of its own host waits behind it: a wait as long as the lease's time
+   costs the host the lease (a probe with a lease of 3 s; the default is
+   30 s). To see the first: `packages/mariadb/src/tenant.test.ts`, the case
+   "deletechat.sql with its delete done and not yet committed".

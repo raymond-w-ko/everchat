@@ -40,7 +40,12 @@ every file, and says why the package is there ("Be modular").
   the first's message is not in the log); the lease lost
   (root gives it to another owner: the first says so and exits with code
   1, a send after that line is refused and writes nothing, a second
-  takes it); the lease lost in the bind (`tests/held.ts`); a port that is
+  takes it); the lease lost in the bind (`tests/held.ts`); another stage in
+  the database than the config's, or none (code 1 and one line, the lease
+  not taken; after the administrator's update the host serves); a chat, and
+  a tenant, deleted by the administrator while the host has the chat loaded,
+  with a turn in flight and a socket open (`no_chat` and `404`, no row comes
+  back, the other chats go on); a port that is
   taken (the lease released). The orders come from signals and from rows
   that root holds, not from timers; the fake vendor holds one answer
   until the case lets it go. A turn's end is awaited by R5's `wait`, with
@@ -64,7 +69,8 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
 ## The hosted entry
 
 - Its config file (JSON, `Schema`, no field more): `store` (the config of
-  `@everchat/mariadb/config`), `listen` (`host`, `port`) and `origins`.
+  `@everchat/mariadb/config`, with the required `stage`, the name that the
+  database must have: `packages/mariadb/AGENTS.md`, "The stage"), `listen` (`host`, `port`) and `origins`.
   `listen.host` is a host's name (labels of letters, digits and `-`, as
   DNS has them) or an IP address, IPv6 with no zone, and nothing else:
   no user, no password, no port, no scheme, no path. A fault names the

@@ -8,8 +8,9 @@ in [AGENTS.md](../AGENTS.md), and the exact words in
 ## In short
 
 EverChat is an AI agent with one chat that never ends. **The chat itself is
-the memory.** There is no "new chat" button, and nothing is ever deleted from
-the log.
+the memory.** There is no "new chat" button, and EverChat never deletes anything
+from the log. (In a hosted deployment, an administrator can delete a whole
+chat or tenant.)
 
 - A cheap model, the compactor, turns each long message into one line, and
   merges the lines in pairs into a tree.
@@ -117,7 +118,8 @@ flowchart LR
 
 One hosted process at a time may write. It holds a lease, one row in the
 database, and each write checks it first. In a rolling deploy, the next
-process waits for the lease and then takes over.
+process waits for the lease and then takes over. The same row names the
+stage of the database, and a host of another stage refuses to start on it.
 
 ## The packages
 

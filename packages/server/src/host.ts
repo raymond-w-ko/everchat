@@ -40,7 +40,11 @@
 //    `LaunchLive` (`409 chat_elsewhere`), `LoadedFull` (`503`,
 //    `retry-after: 5`), `StoreError` and `StackFailed` (`500 internal`,
 //    with one line of Effect's log that names the store's operation, and
-//    no text of a message).
+//    no text of a message). After a work that failed in the store before
+//    its deadline, and the unload, the host asks once more whether the chat
+//    is there: an administrator may have deleted it since the route's
+//    check, or while it was loaded. A chat that is gone gives `NoChat`, as
+//    one that was never there.
 //
 // A deadline asks; the work's end frees (O2, Q1). The lock and the hold go
 // back when the work under the lock has ended, never before: at the
@@ -289,6 +293,7 @@ const make = (options: HostOptions) =>
           if (Exit.isFailure(waited.exit)) return yield* new ChatBusy({ at: "lock" })
           // The work under the lock, with its deadline.
           let sent: Sent | undefined
+          let failed = false
           const done = yield* within(work(channel, text, key, (given) => {
             sent = given
           }), limits.lock)
@@ -299,7 +304,10 @@ const make = (options: HostOptions) =>
             // `append` with a plain error, as a write that failed may be, and
             // only its text tells them apart; no input reaches it here (the
             // key's check above, and the limit `key` at most 128).
-            if (error._tag === "Some" && error.value instanceof StoreError) yield* loader.unload(channel)
+            if (error._tag === "Some" && error.value instanceof StoreError) {
+              failed = true
+              yield* loader.unload(channel)
+            }
             if (error._tag === "Some") yield* logged(error.value)
           }
           if (done.stopped !== null) return yield* Effect.failCause(done.stopped)
@@ -307,6 +315,13 @@ const make = (options: HostOptions) =>
           // work's exit is the deadline's interruption.
           if (sent !== undefined) return sent
           if (done.late) return yield* new ChatBusy({ at: "work" })
+          // A failure of the store in a chat that is gone (`Chats.reads`
+          // finds none) is `NoChat`; when that read fails too, the first
+          // failure stays. It comes only for a work that ended before its
+          // deadline, so the lock's sum stays `lock` + 4 × `store`.
+          if (failed) {
+            yield* Effect.interruptible(chats.reads(tenant, uuid)).pipe(Effect.catchTag("StoreError", () => Effect.void))
+          }
           return yield* done.exit
         })))
       })

@@ -594,14 +594,17 @@ export const TABLES = [
   },
   {
     name: "everchat_lease",
-    purpose: "The lease of the deployment, one row: the one process that may write, its epoch, and until when (ms, the database's clock).",
+    purpose: "The lease of the deployment, one row: the one process that may write, its epoch, until when (ms, the database's clock), and the stage's name.",
     // The one row, `id` 1, is the administrator's seed
-    // (schema/mariadb-admin/seed.sql): the store's user has no insert.
+    // (schema/mariadb-admin/seed.sql): the store's user has no insert. The
+    // stage's name is the administrator's too: no statement of the store
+    // writes it, and the user has no update of it.
     columns: [
       column("id", INT8),
       column("owner", varchar(64, true), CHANGES),
       column("epoch", INT64, { check: { min: 0 }, changes: true }),
-      column("until", INT64, CHANGES)
+      column("until", INT64, CHANGES),
+      column("stage", varchar(64, true))
     ],
     primary: ["id"],
     unique: [],

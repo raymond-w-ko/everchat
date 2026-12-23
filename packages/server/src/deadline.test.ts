@@ -21,8 +21,9 @@
 // cannot be interrupted while it waits or runs, and fails with `StoreError`
 // when its wait would pass the limit `store` (it then fails at `store`). A
 // snapshot is one call: the calls inside it do not wait again (each write
-// of the store is one member, so one call: a log's is `commit`). Three calls that the store's service does not show are
-// modelled as calls too: the launch row's write (`Chats.store`, "launch"),
+// of the store is one member, so one call: a log's is `commit`). Four calls that the store's service does not show are
+// modelled as calls too: the read of whether the chat is there
+// (`Chats.reads`, "reads"), the launch row's write (`Chats.store`, "launch"),
 // the end of the launch row when the loaded chat's scope closes ("launch
 // end"), and the flush of the diagnostics batch at that close
 // ("addDiagnostics": the stack writes one row then, as the diagnostics
@@ -144,7 +145,7 @@ const slowStore = (m: Model, store: typeof Store.Service): typeof Store.Service 
 const slowChats = (m: Model, real: typeof Chats.Service) =>
   Chats.of({
     make: real.make,
-    reads: real.reads,
+    reads: (tenant, chat) => slow(m, "reads", real.reads(tenant, chat)),
     store: (tenant, chat, launch) =>
       Effect.gen(function*() {
         // Registered first, so it runs after the real end of the launch row.
@@ -423,6 +424,26 @@ test("the lock, for a log whose write fails: free at lock + 4 × store (40 s)", 
     }))
   near(got.freed, DEFAULTS.lock + 4 * STORE)
   expect(got.trace).toContain("commit 19.990-24.990!")
+})
+
+test("the lock, for a log whose write fails just before the deadline: the unload, then the one read of whether the chat is still there, and it is free at lock + 4 × store (40 s)", async () => {
+  const got = await measure((b, m, _w, t0) =>
+    Effect.gen(function*() {
+      yield* joined(b.channel, 0)
+      let failed = false
+      m.wait = (op, start, loaded) => {
+        if (!loaded && !failed) return fill(t0 + 14_995, start)
+        if (op === "commit" && !failed) {
+          failed = true
+          return STORE
+        }
+        return NEARLY
+      }
+      return []
+    }))
+  near(got.freed, DEFAULTS.lock + 4 * STORE)
+  expect(got.trace).toMatch(/commit 14\.995-19\.995!, .*reads\* [\d.]+-39\.99\d$/)
+  expect(got.exit).toMatchObject({ _tag: "Failure", cause: { reasons: [{ error: { _tag: "StoreError" } }] } })
 })
 
 test("a request's place and its holder, for a log: free at request + store after its head (35 s)", async () => {

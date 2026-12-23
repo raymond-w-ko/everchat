@@ -72,6 +72,16 @@
 // - SIGTERM in the bind: the start of the bound comes at the signal, while
 //   the bind is still held; the bind let go, the host ends with code 130,
 //   and its lease is released.
+// - The stage: a host whose config names another stage than the database,
+//   or a database that names none, exits with code 1 and one line, and does
+//   not take the lease; after the administrator's update of the name, the
+//   host serves.
+// - A chat, and a tenant, deleted by the administrator's files
+//   (`schema/mariadb-admin/`) while the host has the chat loaded, with a
+//   turn in flight and a socket open: a `say` on the socket gets `no_chat`,
+//   each route `404`; no row of the deleted chats comes back, after the
+//   held reply and the host's end too; the other chats go on, under the
+//   same lease.
 // - A port that is taken: the host exits with code 1 and one line that
 //   names the field `listen.host` and the platform's code, and no host;
 //   its lease is released.
@@ -94,11 +104,12 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { Chats, type Pick } from "@everchat/core/store"
+import { TABLES } from "@everchat/core/tables"
 import { Lease, NOW } from "@everchat/mariadb/lease"
 import { session } from "@everchat/mariadb/session"
 import { chatsLayerNoDatabase } from "@everchat/mariadb/store"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "@everchat/mariadb/testing"
-import { make } from "@everchat/mariadb/testing/schema"
+import { make, STAGE } from "@everchat/mariadb/testing/schema"
 import { makeToken } from "@everchat/server/backend"
 
 const GIVEN = process.env[VARIABLE]
@@ -108,6 +119,10 @@ const SLOW = 4 * WAIT_MAX
 // The entry, by its path, and the entry with its bind held.
 const ENTRY = path.join(import.meta.dir, "../src/main.ts")
 const HELD_ENTRY = path.join(import.meta.dir, "held.ts")
+
+// The administrator's files, and the tables whose rows are of a chat.
+const ADMIN = path.join(import.meta.dir, "../../../schema/mariadb-admin")
+const OF_CHAT = TABLES.filter((table) => table.columns.some((column) => column.name === "chat")).map((table) => table.name)
 
 const PICK: Pick = { vendor: "openai", model: "model-a", effort: "low", speed: "slow" }
 const ORIGIN = "http://app.test"
@@ -136,7 +151,7 @@ const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
 // The fake vendor: each request gets a reply of text, in OpenAI's frames:
 // the answer to the newest of the cases' messages (`MESSAGES`) in the
 // request, so that each reply's text is known before the case runs.
-const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message"]
+const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message"]
 const answerTo = (body: string): string => {
   const newest = MESSAGES.map((said) => ({ said, at: body.lastIndexOf(said) })).filter((one) => one.at >= 0).sort((x, y) => y.at - x.at)[0]
   return newest === undefined ? "no message of the cases" : `the answer to ${newest.said}`
@@ -156,33 +171,33 @@ const reply = (said: string) => [
     }
   }
 ]
-// The first request whose newest message is "the held message" is held:
-// `arrived` resolves when it comes, and its reply is sent at `release()`.
+// The first request whose newest message is one of `HELD` is held:
+// `held(said).arrived` resolves when it comes, and its reply is sent at
+// `held(said).release()`.
+const HELD = ["the held message", "the deleted chat's message", "the deleted tenant's message"]
 const vendor = () => {
-  let arrive: () => void = () => {}
-  let release: () => void = () => {}
-  const arrived = new Promise<void>((resolve) => {
-    arrive = resolve
-  })
-  const released = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  let held = false
+  const holds = new Map(HELD.map((said) => [`the answer to ${said}`, { arrived: Promise.withResolvers<void>(), released: Promise.withResolvers<void>(), came: false }]))
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     idleTimeout: 0,
     fetch: async (request) => {
       const said = answerTo(await request.text())
-      if (said === "the answer to the held message" && !held) {
-        held = true
-        arrive()
-        await released
+      const hold = holds.get(said)
+      if (hold !== undefined && !hold.came) {
+        hold.came = true
+        hold.arrived.resolve()
+        await hold.released.promise
       }
       return new Response(reply(said).map(frame).join(""), { status: 200, headers: { "content-type": "text/event-stream" } })
     }
   })
-  return { address: "http://127.0.0.1:" + server.port, stop: () => server.stop(true), arrived, release: () => release() }
+  const held = (said: string) => {
+    const hold = holds.get(`the answer to ${said}`)
+    if (hold === undefined) throw new Error(`${said} is not held`)
+    return { arrived: hold.arrived.promise, release: () => hold.released.resolve() }
+  }
+  return { address: "http://127.0.0.1:" + server.port, stop: () => server.stop(true), held }
 }
 
 const open: Array<() => unknown> = []
@@ -258,7 +273,7 @@ for (const server of PATHS) {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "hosted-"))
       const config = path.join(root, "config.json")
       fs.writeFileSync(config, JSON.stringify({
-        store: { server: { socket: one().socket }, schema: name, pool: 4, lease },
+        store: { server: { socket: one().socket }, schema: name, stage: STAGE, pool: 4, lease },
         listen: { host: "127.0.0.1", port: 0 },
         origins: [ORIGIN]
       }))
@@ -558,7 +573,7 @@ for (const server of PATHS) {
       expect(a.address !== undefined).toBe(true)
       // A's turn asks the vendor, which holds its reply.
       expect(await send(a, chat!, auth, "the held message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
-      expect(await within(fake!.arrived, 15_000)).toBe(undefined)
+      expect(await within(fake!.held("the held message").arrived, 15_000)).toBe(undefined)
       const b = begin(at)
       expect(await within(b.told(WAITING), 15_000)).toBe(WAITING)
 
@@ -575,7 +590,7 @@ for (const server of PATHS) {
 
       // The held reply goes, and A resumes: its turn's writes, its
       // unload's and its diagnostics' are refused.
-      fake!.release()
+      fake!.held("the held message").release()
       a.proc.kill("SIGCONT")
       expect(await within(a.exited, 15_000)).toBe(1)
       expect([lostLine(1, "no renew passed before its end"), lostLine(1, "a renew found it taken or ended"), lostLine(1, "a write found it taken or ended")]).toContain(await a.err)
@@ -854,13 +869,134 @@ for (const server of PATHS) {
       expect(await leaseOf(at)).toBe("1 ended")
     }, SLOW)
 
+    test("the stage: a host whose config names another stage than the database, or a database that names none, exits with code 1 and one line, with no address, before it takes the lease; once the administrator has changed the name it serves", async () => {
+      const at = await place()
+      const config = path.join(at.root, "qa.json")
+      const text = JSON.parse(fs.readFileSync(at.config, "utf8"))
+      fs.writeFileSync(config, JSON.stringify({ ...text, store: { ...text.store, stage: "acme_qa" } }))
+      const line = (has: string) => `everchat host: the database ${has}, and the config's stage is acme_qa: this host does not work on it until an administrator changes the name in everchat_lease.stage\n`
+      expect(await refused(await host(at, config))).toEqual({ code: 1, out: "", err: line("is of the stage acme_dev") })
+      await one().query(`use ${at.name}; update everchat_lease set stage = '' where id = 1`)
+      expect(await refused(await host(at, config))).toEqual({ code: 1, out: "", err: line("names no stage") })
+      expect(await leaseOf(at)).toBe("0 ended")
+      await one().query(`use ${at.name}; update everchat_lease set stage = 'acme_qa' where id = 1`)
+      const served = await host(at, config)
+      expect(served.address !== undefined).toBe(true)
+      expect(await leaseOf(at)).toBe("1 live")
+      expect(await stop(served, "SIGTERM")).toBe(130)
+    }, SLOW)
+
+    // The deletion by an administrator while the host serves: `file`, with
+    // `variable` set to the UUID of what goes. In both cases `gone` is
+    // loaded, with a turn in flight (the vendor holds its reply) and a
+    // socket open; `kept` are the chats that stay. `first`: what the host
+    // sees first after the deletion, a message into `gone` or the reply of
+    // its turn.
+    const deletion = async (o: { file: string; variable: string; said: string; whole: boolean; first: "a message" | "the reply"; prints: (uuid: string) => string }) => {
+      const at = await place()
+      const [tenant, other] = [crypto.randomUUID(), crypto.randomUUID()]
+      const [gone, sibling] = await chatsOf(at, tenant, 2)
+      const [far] = await chatsOf(at, other, 1)
+      const auth = await token(tenant, [gone!, sibling!])
+      const authFar = await token(other, [far!])
+      // The chats that stay: the tenant's other chat too, unless the whole
+      // tenant goes.
+      const kept: ReadonlyArray<readonly [string, string]> = o.whole ? [[far!, authFar]] : [[sibling!, auth], [far!, authFar]]
+      const removed = o.whole ? [gone!, sibling!] : [gone!]
+      const a = await host(at)
+      expect(a.address !== undefined).toBe(true)
+      for (const [chat, own] of [[sibling!, auth], [far!, authFar]] as const) {
+        expect((await send(a, chat, own, "the first message", "key-1")).status).toBe(200)
+        await ended(a, chat, own, 1)
+      }
+      expect((await send(a, gone!, auth, o.said, "key-1")).status).toBe(200)
+      expect(await within(fake!.held(o.said).arrived, 15_000)).toBe(undefined)
+      const ids = (await one().query(`use ${at.name}; select id from everchat_chat where uuid in (${removed.map((chat) => `x'${chat.replaceAll("-", "")}'`).join(", ")})`)).trim().split("\n")
+      expect(ids.length).toBe(removed.length)
+
+      // The socket, open before the deletion.
+      const ws = new WebSocket(a.api.replace("http:", "ws:") + gone + "/socket")
+      open.push(() => ws.close())
+      const frames: Array<Record<string, unknown>> = []
+      const wake: Array<() => void> = []
+      ws.onmessage = (event) => {
+        frames.push(JSON.parse(String(event.data)))
+        for (const one of wake.splice(0)) one()
+      }
+      const frame = async (type: string) => {
+        for (;;) {
+          const found = frames.find((one) => one["type"] === type)
+          if (found !== undefined) return found
+          await new Promise<void>((resolve) => wake.push(resolve))
+        }
+      }
+      await new Promise((resolve) => (ws.onopen = resolve))
+      ws.send(JSON.stringify({ type: "auth", token: auth, after: 0 }))
+      expect(await within(frame("ready"), 5_000)).toEqual({ type: "ready" })
+
+      const uuid = o.whole ? tenant : gone!
+      const printed = await one().query(`use ${at.name}; set ${o.variable} = '${uuid}';\n${fs.readFileSync(path.join(ADMIN, o.file), "utf8")}`)
+      expect(printed.trim()).toBe(o.prints(uuid))
+
+      // The deleted chat is answered as a chat that is not there: on the
+      // open socket, whose chat is loaded, and on every route.
+      const answers = async () => {
+        ws.send(JSON.stringify({ type: "say", id: "say-1", text: "the third message" }))
+        expect(await within(frame("error"), 15_000)).toEqual({ type: "error", id: "say-1", error: "no_chat", message: "This tenant has no chat with this UUID." })
+        const both = await token(tenant, removed)
+        for (const chat of removed) {
+          expect([(await send(a, chat, both, "the third message", "key-3")).status, await messages(a, chat, both), await events(a, chat, both)]).toEqual([404, 404, 404])
+        }
+      }
+      // The held reply comes, and the host goes on with the other chats.
+      const goesOn = async () => {
+        fake!.held(o.said).release()
+        for (const [chat, own] of kept) {
+          expect(await send(a, chat, own, "the second message", "key-2")).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
+          await ended(a, chat, own, 5)
+          expect(await messages(a, chat, own)).toEqual([
+            { i: 0, kind: "user", text: "the first message" },
+            { i: 1, kind: "asst", text: "the answer to the first message" },
+            { i: 2, kind: "user", text: "the second message" },
+            { i: 3, kind: "asst", text: "the answer to the second message" }
+          ])
+        }
+      }
+      if (o.first === "the reply") {
+        // The turn gets its reply while its chat is still loaded: its own
+        // write is the first to find the chat gone.
+        await goesOn()
+        await answers()
+      } else {
+        await answers()
+        await goesOn()
+      }
+      expect(await leaseOf(at)).toBe("1 live")
+      expect(await stop(a, "SIGTERM")).toBe(130)
+      // Of the deleted chats no row is left or came back, after the host's
+      // end too; each chat that stays ended its launch.
+      const counts = (await one().query(`use ${at.name}; ${OF_CHAT.map((table) => `select concat('${table} ', count(*)) from ${table} where chat in (${ids.join(", ")});`).join("\n")}`)).trim().split("\n")
+      expect(counts).toEqual(OF_CHAT.map((table) => `${table} 0`))
+      expect((await one().query(`use ${at.name}; select count(*) from everchat_chat`)).trim()).toBe(String(kept.length))
+      expect((await one().query(`use ${at.name}; select count(*) from everchat_tenant`)).trim()).toBe(o.whole ? "1" : "2")
+      expect(await launchesOf(at)).toEqual(kept.map(() => "1 exit"))
+    }
+
+    test("a chat deleted by the administrator while the host serves it, its turn in flight: the open socket and each route answer as for a chat that is not there, nothing of it is written again, and the host goes on with the other chats", async () => {
+      await deletion({ file: "deletechat.sql", variable: "@everchat_chat", said: "the deleted chat's message", whole: false, first: "a message", prints: (uuid) => `deleted the chat ${uuid}` })
+    }, SLOW)
+
+    test("a tenant deleted by the administrator while the host serves two of its chats, one with its turn in flight: the same, for both chats, and the host goes on with the other tenant's chat", async () => {
+      await deletion({ file: "deletetenant.sql", variable: "@everchat_tenant", said: "the deleted tenant's message", whole: true, first: "the reply", prints: (uuid) => `deleted the tenant ${uuid} and all its chats` })
+    }, SLOW)
+
     test("a port that is taken: the host exits with code 1 and one line that names listen.host and the platform's code, and not the host; its lease is released", async () => {
       const at = await place()
       const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("taken") })
       open.push(() => taken.stop(true))
       const config = path.join(at.root, "taken.json")
       fs.writeFileSync(config, JSON.stringify({
-        store: { server: { socket: one().socket }, schema: at.name, pool: 4 },
+        store: { server: { socket: one().socket }, schema: at.name, stage: STAGE, pool: 4 },
         listen: { host: "127.0.0.1", port: taken.port },
         origins: [ORIGIN]
       }))

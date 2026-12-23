@@ -24,7 +24,7 @@ import * as path from "node:path"
 import { KINDS } from "@everchat/core/store"
 import { type Table as Described, TABLES as DESCRIPTION, type Type } from "@everchat/core/tables"
 import { schema, TYPES as SQLITE_TYPES } from "@everchat/sqlite/schema"
-import { grants, make, SCHEMA_DIR, seed, texts } from "../tests/schema.ts"
+import { grants, make, SCHEMA_DIR, SEED, seed, texts } from "../tests/schema.ts"
 import { type Server, serverPaths, start, VARIABLE, WAIT_MAX } from "../tests/server.ts"
 import { client } from "./client.ts"
 import { errnoOf, session } from "./session.ts"
@@ -268,6 +268,26 @@ for (const server of PATHS) {
         await one.query("use acme_qa; update everchat_kind set name = 'tool_old' where id = 3")
         await one.query(`use acme_qa; ${seed()}`)
         expect(await kindRows()).toEqual(kinds.map(([id, name]) => [id!, id === "3" ? "tool_old" : name!]))
+      })
+    }, SLOW)
+
+    test("the seed's stage has no default: with the variable not set, or empty, the lease's row is refused (1048) and not there; with it, the row names the stage; run again with another name it changes nothing; the administrator's update changes the name", async () => {
+      await onServer(server, async (one) => {
+        await make(one, "acme_dev")
+        const lease = () => rows(one, "acme_dev", "select id, owner, epoch, until, stage from everchat_lease")
+        expect(await lease()).toEqual([["1", "", "0", "0", "acme_dev"]])
+        await one.query("use acme_dev; delete from everchat_lease")
+        // The file alone, as an administrator who forgot the variable runs it.
+        for (const text of [fs.readFileSync(SEED, "utf8"), seed("")]) {
+          await expect(one.query(`use acme_dev; ${text}`)).rejects.toThrow(/ERROR 1048 .*'stage' cannot be null/)
+          expect(await lease()).toEqual([])
+        }
+        await one.query(`use acme_dev; ${seed("acme_qa")}`)
+        await one.query(`use acme_dev; ${seed("acme_dev")}`)
+        await one.query(`use acme_dev; ${fs.readFileSync(SEED, "utf8")}`)
+        expect(await lease()).toEqual([["1", "", "0", "0", "acme_qa"]])
+        await one.query("use acme_dev; update everchat_lease set stage = 'acme_dev' where id = 1")
+        expect(await lease()).toEqual([["1", "", "0", "0", "acme_dev"]])
       })
     }, SLOW)
 

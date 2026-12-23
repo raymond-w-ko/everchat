@@ -18,6 +18,9 @@
 //                                  the certificate authorities (none: the
 //                                  system's list)
 //   schema   the schema's name: 1 to 64 letters, digits or `_`
+//   stage    the name of the stage that the host serves, 1 to 64 letters,
+//            digits, `_`, `.` or `-`: the one that the database names, or
+//            the start ends (`./stage`)
 //   pool     the most connections of the store, a whole number from 1 to
 //            `POOL_MAX`
 //   lease    optional: the lease's times in ms (`./lease`, `Timing`; none:
@@ -48,6 +51,9 @@ export const POOL_MAX = 256
 
 // A schema's name, as the config takes it: no quoting is needed.
 export const SCHEMA_NAME = /^[A-Za-z0-9_]{1,64}$/
+
+// A stage's name, as the config takes it.
+export const STAGE_NAME = /^[A-Za-z0-9_.-]{1,64}$/
 
 // A host's name: no space, no control character.
 const HOST = /^[^\s\x00-\x1f\x7f]{1,255}$/
@@ -93,6 +99,7 @@ const LeaseSchema = Schema.Struct({
 const ConfigSchema = Schema.Struct({
   server: ServerSchema,
   schema: Schema.String.check(Schema.makeFilter((name) => (SCHEMA_NAME.test(name) ? undefined : "Expected 1 to 64 letters, digits or _"))),
+  stage: Schema.String.check(Schema.makeFilter((name) => (STAGE_NAME.test(name) ? undefined : "Expected 1 to 64 letters, digits, _, . or -"))),
   pool: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: POOL_MAX }, { message: `Expected a whole number from 1 to ${POOL_MAX}` })),
   lease: Schema.optionalKey(LeaseSchema)
 })
@@ -105,6 +112,7 @@ export type ConfigServer =
 export interface Config {
   readonly server: ConfigServer
   readonly schema: string
+  readonly stage: string
   readonly pool: number
   readonly lease?: Timing | undefined
 }
@@ -155,11 +163,12 @@ const line = (path: ReadonlyArray<PropertyKey>, what: string) => (path.length ==
 export const decodeConfig = (input: unknown, at: ReadonlyArray<string> = []): Effect.Effect<Config, ConfigRefused> => {
   const decoded = Schema.decodeUnknownExit(ConfigSchema)(input, { errors: "all", onExcessProperty: "error" })
   if (decoded._tag === "Success") {
-    const { lease, pool, schema, server } = decoded.value
+    const { lease, pool, schema, server, stage } = decoded.value
     const made: ConfigServer = server.socket !== undefined
       ? { socket: server.socket }
       : { host: server.host!, port: server.port!, tls: server.tls!.ca === undefined ? {} : { ca: server.tls!.ca } }
-    return Effect.succeed(lease === undefined ? { server: made, schema, pool } : { server: made, schema, pool, lease: { time: lease.time, renew: lease.renew, wait: lease.wait } })
+    const common = { server: made, schema, stage, pool }
+    return Effect.succeed(lease === undefined ? common : { ...common, lease: { time: lease.time, renew: lease.renew, wait: lease.wait } })
   }
   const error = decoded.cause.reasons.find((reason) => reason._tag === "Fail")?.error
   const faults = error === undefined
