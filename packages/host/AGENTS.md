@@ -9,7 +9,8 @@ every file, and says why the package is there ("Be modular").
 - The package has no entry: no other package imports it.
 - `packages/host/src/main.ts`: the hosted entry, run by
   `just host <config>` from the source (`bun packages/host/src/main.ts
-  <config>`); not in the executable `everchat`. Its head comment says its
+  <config>`), and as process 1 of the container image; not in the
+  executable `everchat`. Its head comment says its
   config, its environment, its start, what it prints, and its end. Its
   tests: `src/main.test.ts` (no server), and `tests/hosted.test.ts`.
 - `packages/host/tests/held.ts`: the entry (its `run`) with its start held
@@ -21,11 +22,16 @@ every file, and says why the package is there ("Be modular").
 - `packages/host/tests/rotated.ts`: the entry (its `run`) with a login from
   a secret, over a client of the tests in the place of the SDK's of AWS
   (`Seams.credentials`): the secret is a file, and each read is counted.
+- `Dockerfile` and `.dockerignore`, at the root: the container image ("The
+  container image"). `docs/deploy.md`: the guide for the administrator of a
+  deployment; `src/main.test.ts` reads its example of the config and its
+  order of the tables.
 - `packages/host/tests/certs.ts`: a certificate authority and its server
   certificates for the cases over TLS, made in the process, so that no key
   is in the repository and no `openssl` is needed.
 - `packages/host/tests/hosted.test.ts`: the hosted entry end to end, as a
-  process, on a private MariaDB server: a keyed send, a restart and the
+  process, on a private MariaDB server that listens on its socket, and on a
+  port of 127.0.0.1 with TLS: a keyed send, a restart and the
   replay with two tenants, each event's text its own tenant's; two
   processes on one schema (the second waits for the lease, says so once,
   and gives no request to a route; after a SIGKILL of the first it takes the lease and
@@ -58,7 +64,11 @@ every file, and says why the package is there ("Be modular").
   of the store's user changed while the host serves, its connections ended
   and a turn in flight (`tests/rotated.ts`: 503 busy until the secret has
   the new one, then all goes on under the same lease, each message once,
-  and neither password in a line of the host or a row); each fault of
+  and neither password in a line of the host or a row); a turn over TCP
+  with TLS, the config from the variable and the user made with `require
+  ssl`; the server restarted under a host that serves, with two turns in
+  flight (503 busy while it is down, then the same sends pass with their
+  keys, under the same lease, each message and event once); each fault of
   a store that a host cannot use at its start, over TCP with TLS and by a
   socket, by its line; another stage in
   the database than the config's, or none (code 1 and one line, the lease
@@ -91,7 +101,11 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
 
 ## The hosted entry
 
-- Its config file (JSON, `Schema`, no field more): `store` (the config of
+- Its config comes from one of two places (`readConfig`): the file whose
+  path is its one argument, or, with no argument, the variable
+  `EVERCHAT_HOST_CONFIG`, deleted once read. Both, or neither, ends the
+  start with code 1 and one line.
+- Its config (JSON, `Schema`, no field more): `store` (the config of
   `@everchat/mariadb/config`, with the required `stage`, the name that the
   database must have: `packages/mariadb/AGENTS.md`, "The stage"), `listen`
   (`host`, `port`), `origins`, and two optional ones, `login` and
@@ -132,7 +146,8 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   comes to its end. The health does not ask the database: a host whose
   database is away for a moment answers its requests with `503 busy`
   (`docs/host.md`, "An error"), and no check should stop it for that.
-- Its environment, each variable deleted once read:
+- Its environment, each variable deleted once read: `EVERCHAT_HOST_CONFIG`
+  (above),
   `EVERCHAT_MARIADB_USER`, `EVERCHAT_MARIADB_PASSWORD` (the store's
   `Credentials`; with a `login` in the config they are not needed, and not
   used), `EVERCHAT_HOST_SECRET` (the
@@ -179,6 +194,33 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   watch of the loss starts when the lease is taken, and races the rest of
   the start (the stack, `serve`): a loss before the address is
   printed gives the same line, no address, the bound at once, and code 1.
+
+- A turn whose write fails because the database is away stops the turn loop
+  of its chat, and the host does not load the chat again by itself. The turn
+  stays open: a send with a key that the chat has gives `repeat` and changes
+  nothing; the chat's next new message gets one `503 busy`, which unloads the
+  chat, and its next try loads it, and the turn goes on. No message is lost.
+  An unload after 6 minutes, or a restart of the host, does the same as that
+  `503`.
+
+## The container image
+
+`just container-image [tag]` builds it from the root's `Dockerfile`, with
+`docker`, on this machine; no recipe pushes it, and no tier builds it.
+
+- `.dockerignore` refuses all, and then names what gets in: the manifests of
+  the workspace and `bun.lock` (the frozen install needs each manifest), the
+  sources of this package and of those that it depends on, less their
+  tests, the schema's files, and the licence. A new dependency of `host` on a
+  package of the workspace needs its line there. `tools/containerimage.test.ts`
+  compares the files that get in with the ones that the entry needs, so it
+  fails until then; it also holds the pins and the user of the `Dockerfile`.
+- The base is `oven/bun`, by its version and its digest, the version that the
+  tests run on. Change the two together.
+- `bun install --frozen-lockfile --production --filter @everchat/host`: the
+  packages of the entry alone.
+- The entry is process 1, as the user 1000, which owns no file there. It
+  writes no file, so it runs with a read-only file system.
 
 ## Its check
 

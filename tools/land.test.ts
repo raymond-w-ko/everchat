@@ -227,6 +227,12 @@ const TABLE: ReadonlyArray<Row> = [
     line: "land: check, test (tests that read docs/schema.html: mariadb sqlite)",
     steps: [["check"], ["test", "packages/mariadb/", "packages/sqlite/"]]
   },
+  {
+    name: "the guide of a deployment: the tests that read it, and neither the hosted entry's file nor a tier",
+    paths: ["docs/deploy.md"],
+    line: "land: check, test (tests that read docs/deploy.md: host)",
+    steps: [["check"], ["test", "packages/host/"]]
+  },
   // The tests of tools/.
   {
     name: "a test of tools/ that imports a package through a helper of tools/",

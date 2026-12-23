@@ -48,6 +48,14 @@ Where the research recommends something else, this document holds:
   need the owner's yes first (in the factory, an approval card).** [Q53] Reason: the
   owner's choice. Evidence: none.
 
+- **The repository builds the container image of the hosted entry, and gives the guide for
+  an administrator (`docs/deploy.md`). Bun and the base are pinned by a digest. The
+  config comes from a file, or from one variable with the same JSON. No recipe pushes the
+  image.** [operator, 2026-12-23, ec-13] Reason: the entry needs the repository's layout
+  (it reads the schema's files at its start), so an image from here is checked here; some
+  systems that run containers have no simple way to give a file. A deployment outside a
+  container runs the same entry. Evidence: none.
+
 ## Tenants and isolation
 
 - **A tenant is a separate company, possibly a competitor. A tenant has many chats. Use of

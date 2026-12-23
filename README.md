@@ -26,6 +26,8 @@ done yet: `just run` starts it from its source.
 - [GLOSSARY.md](GLOSSARY.md) is the dictionary of the project's names.
 - [docs/schema.html](docs/schema.html) is the design of the database.
 - [docs/memory.html](docs/memory.html) explains the memory.
+- [docs/deploy.md](docs/deploy.md) says how to deploy the hosted EverChat, for
+  many tenants on MariaDB.
 - `ref/` holds the old code. It works, and it is for reading only.
   [ref/README.md](ref/README.md) says how to run it: give its commands from
   inside `ref/`. The git tag `before-rewrite` marks the last commit before
@@ -39,6 +41,7 @@ You need [Bun](https://bun.sh) and [just](https://github.com/casey/just).
     just test                        # the tests of the new code
     cd ref && just test              # the tests of the old code
     just run serve                   # the host and its page, on this machine
+    just container-image             # the container image of the hosted host
 
 In the terminal (`just run`), `/help` lists the slash commands. Among them,
 `/approvals`, `/approve <n>` and `/deny <n>` show and answer the calls that

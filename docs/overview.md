@@ -168,12 +168,15 @@ breaks these borders.
 - **Works:** the memory, turns, code mode, the terminal, reminders, approval
   of a call in the terminal, the web page for development, and the hosted
   process on MariaDB with its lease, where a backend makes chats and reads
-  their token use over HTTP.
+  their token use over HTTP. The hosted process has a container image, a health
+  check, and a password that can change while it runs;
+  [deploy.md](deploy.md) is the guide to deploy it.
 - **Not built yet:**
   - in a hosted deployment: functions of the company's own, and approval of
     a call;
   - subagents, hooks, images, Anthropic's API, and the Cloudflare build.
-- **Not done yet:** a first real deployment.
+- **Not done yet:** a first real deployment. The image and the guide were tried
+  on a MariaDB in Docker only.
 
 ## Where to read next
 
@@ -182,7 +185,8 @@ breaks these borders.
 2. [GLOSSARY.md](../GLOSSARY.md): one name for each thing.
 3. [design.md](design.md): the decisions, with their reasons.
 4. [host.md](host.md): the hosted interface.
-5. [schema.html](schema.html): the database.
+5. [deploy.md](deploy.md): how an administrator deploys the hosted process.
+6. [schema.html](schema.html): the database.
 
 To check a change, run `just full` (about a minute). The tests send nothing to
 a real model. A run with a real model needs the owner's yes first.

@@ -103,7 +103,10 @@ File names are lowercase. Multi-word names are written as one word
 
 The rest:
 
-- `docs/`: the design documents.
+- `docs/`: the design documents, and `docs/deploy.md`, the guide for the
+  administrator of a hosted deployment.
+- `Dockerfile`, `.dockerignore`: the container image of the hosted entry
+  (`just container-image`; `packages/host/AGENTS.md`, "The container image").
 - `schema/mariadb/`: the schema of the store on MariaDB as `.sql` files, one
   for each table, in `skeema`'s layout, which an administrator applies; no
   code. The recipe `just schema` writes the tables' files (and the SQLite
@@ -122,6 +125,8 @@ The rest:
   `just check` (see "Be modular"), and `tools/graph.test.ts` its tests.
   `tools/schema.ts` is the recipe `just schema`, and with `--check` a step
   of `just check`; `tools/schema.test.ts` is its tests.
+  `tools/containerimage.test.ts` checks, with no Docker, what gets into the
+  container image.
   `tools/golden.ts` makes `packages/local/tests/golden.json` from the old
   code. `tools/probe.ts` sends real requests to a vendor (see "Model access
   through the author's inference gateway"). `tools/sample.ts` makes a chat
@@ -147,14 +152,16 @@ The rest:
 
 ## Checks
 
-- Full check: `just full`, about 55 s (ec-7, at a load of about 3:
-  55.5 s, at most 3.71 GB for the three tiers together). It is the
+- Full check: `just full`, about 75 s (ec-13, at a load of about 1: 74 s;
+  ec-7: 55.5 s at a load of about 3, at most 3.71 GB for the three tiers
+  together). It is the
   landing's depth, `full`: the MariaDB tier runs on 10.11 only, with the
   files whose cases differ by version on 11.8 too, and the seeded tests
   run 20 seeds. `just check` takes about 7 s; then the three tiers run
-  side by side: 2,398 tests in 43 s on 12 workers, the longest, 65 tests
-  on the executable in 17 s, and 512 tests on MariaDB in 49 s (467 on
-  10.11 in 41 s, then 45 on 11.8 in 7 s). Before ec-7, with both versions
+  side by side: 2,519 tests in 43 s on 12 workers, 65 tests on the
+  executable in 17 s, and 556 tests on MariaDB in 65 s, the longest (522 on
+  10.11 in 60 s, then 34 on 11.8 in 5 s; alone, the first take 50 s:
+  99 s of files, two at a time, 38 s of them the hosted entry's). Before ec-7, with both versions
   and 100 seeds, the run took about 120 s, and before ec-3, with each
   tier's files one after another, 483 s.
   `just workers=<n> full` sets the count of workers of the unit and build
@@ -208,9 +215,10 @@ The rest:
   `packages/host` is among them (a change of the hosted entry, its stack,
   the server, or another package that it imports), the hosted entry's file
   end to end alone (`just alone packages/host/tests/hosted.test.ts`). A change of
-  docs only runs `just check`; a change of what every tier depends on (the
+  docs only runs `just check` (and the tests that read the page, for
+  `docs/schema.html` and `docs/deploy.md`); a change of what every tier depends on (the
   root's manifests, `bun.lock`, `bunfig.toml`, `tsconfig*.json`, the
-  `justfile`, `tools/`) runs `just full`, and so does a symlink anywhere in
+  `justfile`, `tools/`, the `Dockerfile`) runs `just full`, and so does a symlink anywhere in
   the tree (a tracked one, or an untracked one in the change): the script
   does not follow links. Its first line says the scope and why. The rules
   are in the head of `tools/land.ts`. It does not replace
@@ -229,6 +237,8 @@ The rest:
 
 - a design change: `docs/design.md`, `docs/references/optchat.md`, `docs/history.md`.
 - a part that the factory touches: `docs/factory.md`.
+- the hosted entry's config, environment, health or start: `docs/deploy.md`,
+  which tells an administrator about each.
 - the store or the inspector: `docs/notes.md`.
 - the schema: `docs/schema.html`.
 - a fault of `tools/graph.ts`: its header, and `docs/boundaries.md` for its accepted risks.

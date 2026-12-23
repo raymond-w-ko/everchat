@@ -96,10 +96,21 @@
 //   gets 503 busy, and the same send passes after; the turn in flight ends;
 //   each message is in its log once; the lease stays at epoch 1; and no
 //   line of the host and no row of the schema holds either password.
+// - TCP: the store's user made with `require ssl`; a host over TCP on
+//   127.0.0.1, with TLS, whose config comes from `EVERCHAT_HOST_CONFIG`,
+//   serves a turn, and each of its connections is of TCP; by the socket,
+//   with no TLS, the server refuses the same user.
+// - The server restarts under a host that serves, over TCP, with two turns
+//   in flight: each send while it is down gets 503 busy, and passes with its
+//   key once it is up. One turn's reply comes after the restart, and the
+//   turn ends as if nothing was; the other's comes while the server is down,
+//   so the turn is cut and goes on at its chat's next load. Each message is
+//   in its log once, each chat's events have no hole and one `accepted` for
+//   each send, every turn ends, and the host keeps its lease (epoch 1).
 // - A store that a host cannot use at its start: seven faults, over TCP and
-//   TLS and by a socket, each with its own line and with no user, password
-//   or address in it; and the same place over TLS with nothing wrong, which
-//   serves. The certificates are made in the case (`tests/certs.ts`).
+//   TLS (an authority that did not sign, a name that the certificate has
+//   not, ...) and by a socket, each with its own line and with no user,
+//   password or address in it.
 // - The stage: a host whose config names another stage than the database,
 //   or a database that names none, exits with code 1 and one line, and does
 //   not take the lease; after the administrator's update of the name, the
@@ -113,6 +124,9 @@
 // - A port that is taken: the host exits with code 1 and one line that
 //   names the field `listen.host` and the platform's code, and no host;
 //   it never takes the lease.
+//
+// The file's server listens on its socket, and on a port of 127.0.0.1 with
+// TLS; its certificate names `localhost` (`tests/certs.ts`).
 //
 // No case sleeps a fixed time: a host's start is awaited on its standard
 // output (its first line, or the stream's end), its end on its process and
@@ -183,7 +197,7 @@ const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
 // The fake vendor: each request gets a reply of text, in OpenAI's frames:
 // the answer to the newest of the cases' messages (`MESSAGES`) in the
 // request, so that each reply's text is known before the case runs.
-const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message"]
+const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message"]
 const answerTo = (body: string): string => {
   const newest = MESSAGES.map((said) => ({ said, at: body.lastIndexOf(said) })).filter((one) => one.at >= 0).sort((x, y) => y.at - x.at)[0]
   return newest === undefined ? "no message of the cases" : `the answer to ${newest.said}`
@@ -206,7 +220,7 @@ const reply = (said: string) => [
 // The first request whose newest message is one of `HELD` is held:
 // `held(said).arrived` resolves when it comes, and its reply is sent at
 // `held(said).release()`.
-const HELD = ["the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message"]
+const HELD = ["the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message"]
 const vendor = () => {
   const holds = new Map(HELD.map((said) => [`the answer to ${said}`, { arrived: Promise.withResolvers<void>(), released: Promise.withResolvers<void>(), came: false }]))
   // Each request's chat (`X-Session-ID`) and body, in their order.
@@ -303,6 +317,21 @@ const freePort = async () => {
   return port
 }
 
+// A port of 127.0.0.1 for the file's server, which keeps it over a restart:
+// one below the range that the kernel gives to a connection or to a port 0
+// (Linux: from 32768), so nothing takes it while the server is down.
+const serverPort = async (): Promise<number> => {
+  for (;;) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000)
+    const server = net.createServer()
+    const free = await new Promise<boolean>((resolve) => {
+      server.once("error", () => resolve(false))
+      server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)))
+    })
+    if (free) return port
+  }
+}
+
 // What a host answers to `GET /health`, with no token.
 const healthOf = async (address: string) => {
   const got = await fetch(address + "/health")
@@ -346,10 +375,24 @@ if (GIVEN === undefined) {
 for (const server of PATHS) {
   describe(`the hosted entry on MariaDB ${versionOf(server)} (${server})`, () => {
     let started: Server | undefined
+    // The authority's file of the server's certificate, and its port.
+    let ca = ""
+    let port = 0
     let fake: ReturnType<typeof vendor> | undefined
     beforeAll(async () => {
-      // `--skip-ssl`: 11.8 makes a certificate of its own else.
-      started = await start(server, fs.mkdtempSync(path.join(os.tmpdir(), "db-")), ["--skip-ssl"])
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "db-"))
+      const own = authority("an authority")
+      const pair = own.server("localhost")
+      ca = path.join(dir, "ca.pem")
+      for (const [name, text] of [["ca.pem", own.ca], ["cert.pem", pair.cert], ["key.pem", pair.key]] as const) fs.writeFileSync(path.join(dir, name), text)
+      port = await serverPort()
+      started = await start(server, dir, [
+        `--ssl-cert=${path.join(dir, "cert.pem")}`,
+        `--ssl-key=${path.join(dir, "key.pem")}`,
+        "--skip-networking=0",
+        "--bind-address=127.0.0.1",
+        `--port=${port}`
+      ])
       fake = vendor()
     }, SLOW)
     afterAll(async () => {
@@ -360,6 +403,9 @@ for (const server of PATHS) {
       if (started === undefined) throw new Error("the file's server did not start")
       return started
     }
+
+    // The file's server over TCP, as a config names it.
+    const tcp = (change: Record<string, unknown> = {}) => ({ host: "localhost", port, tls: { ca }, ...change })
 
     // A schema of its own, its config file (the lease's times `lease`),
     // and a home with no gateway file.
@@ -397,13 +443,13 @@ for (const server of PATHS) {
     const token = (tenant: string, chats: ReadonlyArray<string>) =>
       Effect.runPromise(Effect.orDie(makeToken(Redacted.make(SECRET), { tenant, chats: [...chats], exp: Math.floor(Date.now() / 1000) + 600 })))
 
-    // The entry `entry` as a process on the place, with `config`: its
-    // standard output and its standard error as they come (`reading`).
-    const launch = (at: Place, config: string, entry: string) => {
+    // The entry `entry` as a process on the place, with `config`, a file's
+    // path or the text of its variable: its standard output and its standard error as they come (`reading`).
+    const launch = (at: Place, config: string | { readonly json: string }, entry: string) => {
       // The kernel kills the host when this process dies, by SIGKILL too,
       // as `@everchat/mariadb/testing` does for a server (`setpriv`): no
       // host outlives its test.
-      const proc = Bun.spawn(["setpriv", "--pdeathsig", "KILL", "--", process.execPath, entry, config], {
+      const proc = Bun.spawn(["setpriv", "--pdeathsig", "KILL", "--", process.execPath, entry, ...(typeof config === "string" ? [config] : [])], {
         cwd: at.root,
         stdin: "pipe",
         stdout: "pipe",
@@ -416,7 +462,8 @@ for (const server of PATHS) {
           EVERCHAT_GATEWAY_KEY: "test-key",
           EVERCHAT_MARIADB_USER: USER,
           EVERCHAT_MARIADB_PASSWORD: PASSWORD,
-          EVERCHAT_HOST_SECRET: SECRET_HEX
+          EVERCHAT_HOST_SECRET: SECRET_HEX,
+          ...(typeof config === "string" ? {} : { EVERCHAT_HOST_CONFIG: config.json })
         }
       })
       open.push(async () => {
@@ -432,7 +479,7 @@ for (const server of PATHS) {
     // none; `told(line)`, its standard error once it holds `line`. In the
     // host, `err` is all of its standard error, at the stream's end, and
     // `exited` its code.
-    const begin = (at: Place, config = at.config, entry = ENTRY) => {
+    const begin = (at: Place, config: string | { readonly json: string } = at.config, entry = ENTRY) => {
       const { proc, out, err } = launch(at, config, entry)
       // The first line of the standard output, or all of it at its end:
       // the entry prints one line there, or none.
@@ -442,7 +489,7 @@ for (const server of PATHS) {
       })
       return { proc, told: err.seen, ready }
     }
-    const host = (at: Place, config = at.config, entry = ENTRY) => begin(at, config, entry).ready
+    const host = (at: Place, config: string | { readonly json: string } = at.config, entry = ENTRY) => begin(at, config, entry).ready
     type Host = Awaited<ReturnType<typeof host>>
 
     // The end of a host that did not start: its code and what it printed.
@@ -1242,26 +1289,107 @@ for (const server of PATHS) {
       expect(fs.readFileSync(secret + ".reads", "utf8").trim().split("\n").length).toBeLessThanOrEqual(5)
     }, SLOW)
 
+    test("over TCP with verified TLS, the config from the environment and the store's user made with `require ssl`: a turn passes, each connection is of TCP; by the socket, with no TLS, the server refuses that user", async () => {
+      const at = await place()
+      const tenant = crypto.randomUUID()
+      const [chat] = await chatsOf(at, tenant, 1)
+      const auth = await token(tenant, [chat!])
+      open.push(() => one().query(`alter user '${USER}'@'%' require none`))
+      await one().query(`alter user '${USER}'@'%' require ssl`)
+      expect((await refused(await host(at))).err).toBe("everchat host: the store on MariaDB: the server refused the user or the password (ER_ACCESS_DENIED_ERROR)\n")
+
+      const json = fs.readFileSync(changed(at, "tcp", (config) => {
+        config.store.server = tcp()
+      }), "utf8")
+      const h = await host(at, { json })
+      expect((await send(h, chat!, auth, "hello from A", "key-1")).status).toBe(200)
+      await ended(h, chat!, auth, 1)
+      const from = (await one().query(`select host from information_schema.processlist where user = '${USER}'`)).trim().split("\n")
+      expect(from.length).toBeGreaterThan(1)
+      for (const place of from) expect(place).toMatch(/:\d+$/)
+      expect(await stop(h, "SIGTERM")).toBe(130)
+      expect(await h.err).toBe("")
+    }, SLOW)
+
+    test("the server restarts under a host that serves, two turns in flight: each send gets 503 busy while the server is down, and passes with the same key after; all goes on under the same lease, with each message and each event once, whether a turn's reply comes after the restart or while the server is down", async () => {
+      // A long lease: this one outlives the restart.
+      const at = await place({ time: 60_000, renew: 500, wait: 100 })
+      const tenant = crypto.randomUUID()
+      const [chat, busy, cut] = await chatsOf(at, tenant, 3)
+      const auth = await token(tenant, [chat!, busy!, cut!])
+      const h = await host(at, changed(at, "tcp", (config) => {
+        config.store.server = tcp()
+      }))
+      expect((await send(h, chat!, auth, "the first message", "key-1")).status).toBe(200)
+      await ended(h, chat!, auth, 1)
+      for (const [one, text] of [[busy!, "the restart's message"], [cut!, "the outage's message"]] as const) {
+        expect((await send(h, one, auth, text, "key-1")).status).toBe(200)
+        expect(await within(fake!.held(text).arrived, 15_000)).toBe(undefined)
+      }
+
+      await one().down()
+      fake!.held("the outage's message").release()
+      for (const [one, text, key] of [[chat!, "the second message", "key-2"], [busy!, "the restart's message", "key-1"]] as const) {
+        expect(await send(h, one, auth, text, key)).toMatchObject({ status: 503, body: { error: "busy" } })
+      }
+      expect(await healthOf(h.address!)).toEqual([200, { status: "serving" }])
+      await one().up()
+
+      // The same sends, each until it passes.
+      const passes = async (chat: string, text: string, key: string) => {
+        let got = await send(h, chat, auth, text, key)
+        await until("a send after the restart", async () => {
+          if (got.status === 503) got = await send(h, chat, auth, text, key)
+          return got.status !== 503
+        })
+        return got
+      }
+      expect(await passes(chat!, "the second message", "key-2")).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
+      expect(await passes(busy!, "the restart's message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: true } })
+      fake!.held("the restart's message").release()
+      expect((await ended(h, chat!, auth, 5)).map(said)).toEqual([
+        [1, "accepted", "the first message"],
+        [2, "start", 1],
+        [3, "message", "the answer to the first message"],
+        [4, "end", "done"],
+        [5, "accepted", "the second message"],
+        [6, "start", 2],
+        [7, "message", "the answer to the second message"],
+        [8, "end", "done"]
+      ])
+      expect((await ended(h, busy!, auth, 1)).map(said)).toEqual([[1, "accepted", "the restart's message"], [2, "start", 1], [3, "message", "the answer to the restart's message"], [4, "end", "done"]])
+
+      // The turn whose reply came while the server was down could not write
+      // it: it is a cut turn, which goes on at the chat's next load, and the
+      // chat's next message makes that load. (Or its write came after the
+      // server's start: then it had ended.) Either way:
+      expect(await passes(cut!, "the third message", "key-2")).toMatchObject({ status: 200, body: { repeat: false } })
+      const textsOf = async () => ((await messages(h, cut!, auth)) as Array<{ text: string }>).map((one) => one.text)
+      await until("the answer to the last message", async () => (await textsOf()).at(-1) === "the answer to the third message")
+      await until("the end of every turn", async () => (await one().query(`use ${at.name}; select count(*) from everchat_turn where status <> 'done'`)).trim() === "0")
+      const texts = await textsOf()
+      expect(texts.length).toBe(new Set(texts).size)
+      expect(texts.filter((text) => !text.startsWith("the answer to"))).toEqual(["the outage's message", "the third message"])
+      const all = (await events(h, cut!, auth)) as Array<Told>
+      expect(all.map((event) => event.n)).toEqual(all.map((_, i) => i + 1))
+      expect(all.filter((event) => event.type === "accepted").map((event) => said(event)[2])).toEqual(["the outage's message", "the third message"])
+
+      expect(await leaseOf(at)).toBe("1 live")
+      expect(await stop(h, "SIGTERM")).toBe(130)
+      expect(await leaseOf(at)).toBe("1 ended")
+    }, SLOW)
+
     test("a store that a host cannot use at its start: each fault has its own line, by the error's code, and none names the user, the password or the address", async () => {
       const at = await place()
-      const [right, other] = [authority("an authority"), authority("another authority")]
-      const file = (name: string, text: string) => {
-        const where = path.join(at.root, name)
-        fs.writeFileSync(where, text)
-        return where
-      }
-      const pair = right.server("localhost")
-      // A server with TLS and with the place's schema's user, reached at a
-      // port of the bridge; the file's own server offers no TLS.
-      const secured = await start(server, fs.mkdtempSync(path.join(os.tmpdir(), "tls-")), [`--ssl-cert=${file("cert.pem", pair.cert)}`, `--ssl-key=${file("key.pem", pair.key)}`])
-      open.push(() => secured.stop())
-      await make(secured, at.name)
-      const withTls = (await bridge(secured.socket, { host: "127.0.0.1", port: 0 })).port
-      const noTls = (await bridge(one().socket, { host: "127.0.0.1", port: 0 })).port
+      const other = path.join(at.root, "other.pem")
+      fs.writeFileSync(other, authority("another authority").ca)
+      // A server with no TLS (`--skip-ssl`: 11.8 makes a certificate of its
+      // own else), at a port of the bridge.
+      const plain = await start(server, fs.mkdtempSync(path.join(os.tmpdir(), "plain-")), ["--skip-ssl"])
+      open.push(() => plain.stop())
+      const noTls = (await bridge(plain.socket, { host: "127.0.0.1", port: 0 })).port
       const gone = await bridge(one().socket, { host: "127.0.0.1", port: 0 })
       await gone.cut()
-      const ca = file("ca.pem", right.ca)
-      const tcp = (change: Record<string, unknown> = {}) => ({ host: "localhost", port: withTls, tls: { ca }, ...change })
 
       // The user and the password are of the environment, so a wrong one
       // is made on the server.
@@ -1270,12 +1398,12 @@ for (const server of PATHS) {
           config.store.server = server
           config.store.schema = schema
         })))
-        for (const hidden of [USER + "'", PASSWORD, "localhost", "127.0.0.1", String(withTls), at.root]) expect(got.err).not.toContain(hidden)
+        for (const hidden of [USER + "'", PASSWORD, "localhost", "127.0.0.1", String(port), at.root]) expect(got.err).not.toContain(hidden)
         expect({ code: got.code, out: got.out }).toEqual({ code: 1, out: "" })
         return got.err
       }
       const told = (what: string) => `everchat host: the store on MariaDB: ${what}\n`
-      expect(await line("ca", tcp({ tls: { ca: file("other.pem", other.ca) } }))).toBe(
+      expect(await line("ca", tcp({ tls: { ca: other } }))).toBe(
         told("the server's certificate could not be verified: no authority of server.tls.ca (or of the system's list) signed it, or its time is over (HANDSHAKE_SSL_ERROR)")
       )
       expect(await line("name", tcp({ host: "127.0.0.1" }))).toBe(told("the server's certificate does not name server.host (HANDSHAKE_SSL_ERROR)"))
@@ -1283,13 +1411,8 @@ for (const server of PATHS) {
       expect(await line("closed", tcp({ port: gone.port }))).toBe(told("nothing listens at the server's address (ECONNREFUSED)"))
       expect(await line("socket", { socket: path.join(at.root, "none") })).toBe(told("the file of server.socket is not there (ENOENT)"))
       expect(await line("schema", tcp(), "acme_none")).toBe(told("the user has no right on the schema that the config names, or the schema is not there (ER_DBACCESS_DENIED_ERROR)"))
-      // With each right, the same place serves over TLS.
-      const serves = await host(at, changed(at, "serves", (config) => {
-        config.store.server = tcp()
-      }))
-      expect(serves.address !== undefined).toBe(true)
-      expect(await stop(serves, "SIGTERM")).toBe(130)
-      await secured.query(`set password for '${USER}'@'%' = password('another-password')`)
+      open.push(() => one().query(`set password for '${USER}'@'%' = password('${PASSWORD}')`))
+      await one().query(`set password for '${USER}'@'%' = password('another-password')`)
       expect(await line("password", tcp())).toBe(told("the server refused the user or the password (ER_ACCESS_DENIED_ERROR)"))
     }, SLOW)
 

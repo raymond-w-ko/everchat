@@ -235,15 +235,17 @@ test, from a server's Nix output path (`start(server, under)`):
   temporary directory), with its data, its logs and its temporary files
   inside it;
 - on a socket file in that directory, with no TCP port
-  (`--skip-networking`), and with no option file of the machine
-  (`--no-defaults`);
+  (`--skip-networking`; a case that needs one gives the options for it:
+  `packages/host/tests/hosted.test.ts`), and with no option file of the
+  machine (`--no-defaults`);
 - as a server whose root has no password and reaches only the socket;
 - with the store's user, `everchat` (`'everchat'@'%'`, the tests'
   password `PASSWORD`), made once the server answers, with no right until a
   schema's grants (`tests/schema.ts`).
 
 It gives the socket's path, the version, `query`, which runs SQL as root
-with the server's own client, and `stop`, which also removes the server's
+with the server's own client, `down` and `up`, which end the server and
+start it again on its data, and `stop`, which also removes the server's
 data directory (its log and `tmp` stay). `serverPaths` reads the servers'
 paths from `EVERCHAT_MARIADB`, separated by spaces.
 
@@ -256,7 +258,8 @@ not synced; the log is 4 MiB; InnoDB syncs no file
 (`flush_method=nosync`). That one has `loose-`, since 11.8 calls it
 deprecated: a later version that drops it starts with a warning. A crash
 of a test's server can lose its last second of commits, or tear a page:
-no test restarts a server on its data, and the stop removes it.
+no test starts a server again after a crash, only after a clean end
+(`down`), which loses nothing.
 `innodb_file_per_table` keeps its default (on): off, it changes an answer
 (InnoDB refuses a `ROW_FORMAT=COMPRESSED` table, 1005 with errno 140), and
 the whole tier took 107 s with it off and 111 s with it on (at a load of
@@ -367,7 +370,8 @@ no store; it is data, with no import.
   no error), no `replace` and no upsert.
 
 An administrator applies them: `skeema push` in `schema/mariadb/`, then the
-seed with the stage's name, then the grants (once the user is there). The server build never changes the schema. No `.sql` file is under
+seed with the stage's name, then the grants (once the user is there);
+`docs/deploy.md` has each command, and the way with no `skeema`. The server build never changes the schema. No `.sql` file is under
 `packages/`: Bun runs a `.sql` file as code when a file loads it in some
 ways, so `tools/graph.ts` has no rule for one, a `.sql` file under a
 package is a fault of `just check`, and no file of a package names one by
@@ -1031,6 +1035,9 @@ server, as the store's user, with a fake vendor on this machine, over HTTP
 - the database away while the host serves: `503 busy`, then it goes on;
 - each fault of a store that a host cannot use at its start, over TCP with
   TLS and by a socket: its own line (`connectFault`);
+- over TCP with verified TLS, on the server's own port: a turn, as a user
+  made with `require ssl`;
+- the server restarted under a host that serves, with turns in flight;
 - a port that is taken: code 1, and a line with no host.
 
 It runs in the MariaDB tier (`mariadb_more` of the `justfile`), on the

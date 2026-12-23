@@ -118,3 +118,8 @@ gives the fact, what to do, and the file or command that shows it.
    makes a login for each caller unless something holds them back. To see
    it: `packages/mariadb/src/client.ts` (`opened`) and
    `packages/mariadb/src/logins.test.ts`.
+14. The client `mariadb` of 11.8 checks the server's certificate also over a
+   socket: with a server whose certificate no known authority signed, it
+   fails with 2026 ("unable to get local issuer certificate"), where 10.11's
+   passes. The tests' helper gives it `--skip-ssl`, over its socket
+   (`packages/mariadb/tests/server.ts`).

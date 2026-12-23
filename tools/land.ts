@@ -34,6 +34,9 @@
 // - `docs/schema.html`: the tests of `packages/sqlite` and of
 //   `packages/mariadb` read it, so it runs the test files of those two
 //   packages (not of their importers).
+// - `docs/deploy.md`: the tests of `packages/host` read it (its example of
+//   the config, its order of the tables), so it runs that package's test
+//   files, in the same way.
 // - docs: any other path in `docs/`, a `.md` file outside `packages/`,
 //   `LICENSE`, and a package's own `AGENTS.md` (`packages/<name>/AGENTS.md`).
 //   No test reads them. A change of docs only runs `just check` alone.
@@ -141,8 +144,11 @@ const MARIADB_TIER = new Set(["mariadb", "sqlite"])
 // The hosted entry's package, and its file of the MariaDB tier.
 const HOST = "host"
 export const HOSTED_FILE = "packages/host/tests/hosted.test.ts"
-const SCHEMA_PAGE = "docs/schema.html"
-const PAGE_READERS = ["sqlite", "mariadb"]
+// The pages that tests read, and the packages of those tests.
+const PAGES: ReadonlyMap<string, ReadonlyArray<string>> = new Map([
+  ["docs/schema.html", ["sqlite", "mariadb"]],
+  ["docs/deploy.md", ["host"]]
+])
 const CORE = "core"
 // The kinds of file that a module imports as text, not as code.
 const NOT_CODE = [".html", ".txt", ".md", ".json"]
@@ -205,7 +211,8 @@ const classify = (file: string, tree: Tree, store: ReadonlyArray<string>): Verdi
   }
   if (top === "tools") return file.endsWith(".md") ? { kind: "docs" } : { kind: "full", reason: file + " changed (tools/)" }
   if (top === "schema") return { kind: "package", dir: "mariadb", tier: true }
-  if (file === SCHEMA_PAGE) return { kind: "read", dirs: PAGE_READERS }
+  const readers = PAGES.get(file)
+  if (readers !== undefined) return { kind: "read", dirs: readers }
   if (top === "docs") return { kind: "docs" }
   if (top === "packages") {
     const dir = parts[1]!
@@ -228,12 +235,16 @@ export const scope = (paths: ReadonlyArray<string>, tree: Tree): Scope => {
 
   const changed = new Set<string>()
   const read = new Set<string>()
+  const pages: Array<string> = []
   const tier: Array<string> = []
   for (const { file, verdict } of verdicts) {
     if (verdict.kind === "package") {
       changed.add(verdict.dir)
       if (verdict.tier) tier.push(file)
-    } else if (verdict.kind === "read") for (const dir of verdict.dirs) read.add(dir)
+    } else if (verdict.kind === "read") {
+      pages.push(file)
+      for (const dir of verdict.dirs) read.add(dir)
+    }
   }
   if (changed.size === 0 && read.size === 0) {
     return { line: "land: check only: " + (paths.length === 0 ? "no change" : "docs only"), steps: [["check"]] }
@@ -285,7 +296,7 @@ export const scope = (paths: ReadonlyArray<string>, tree: Tree): Scope => {
   const importers = sorted([...reached].filter((dir) => !changed.has(dir)))
   const why = [
     ...(changed.size > 0 ? ["changed " + sorted(changed).join(" ")] : []),
-    ...(read.size > 0 ? ["tests that read " + SCHEMA_PAGE + ": " + sorted(read).join(" ")] : []),
+    ...(read.size > 0 ? ["tests that read " + sorted(pages).join(" and ") + ": " + sorted(read).join(" ")] : []),
     ...(importers.length > 0 ? ["importers " + importers.join(" ")] : []),
     ...(toolTests.length > 0 ? ["tools " + toolTests.join(" ")] : [])
   ]

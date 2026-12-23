@@ -1,0 +1,399 @@
+# Deploy the hosted EverChat
+
+This page is for the administrator who runs EverChat for many tenants: one
+process, the host (`packages/host/src/main.ts`), on a MariaDB database, behind
+a load balancer, next to a backend of your own. It holds the steps in their
+order, and then what to do later: a new release, a new password, a copy of the
+database, a deletion.
+
+The examples have two stages, `acme_dev` and `acme_qa`. Each stage has a schema,
+a user, a secret and a host of its own.
+
+1. [What you need](#1-what-you-need)
+2. [The schema](#2-the-schema)
+3. [The seed, the user and its rights](#3-the-seed-the-user-and-its-rights)
+4. [The config and the environment](#4-the-config-and-the-environment)
+5. [Run the host](#5-run-the-host)
+6. [The health, and a rolling deploy](#6-the-health-and-a-rolling-deploy)
+7. [On Amazon ECS](#7-on-amazon-ecs)
+8. [What the backend does](#8-what-the-backend-does)
+9. [Later](#9-later)
+
+## 1. What you need
+
+- **MariaDB 10.11 or 11.8**, reached over TCP with TLS, or by a socket on the
+  same machine.
+  - Its certificate names the host by which you reach it. The host checks the
+    name and the authority, and no setting turns that off.
+  - With the binary log on, `binlog_format` is `ROW` or `MIXED`. The host
+    refuses `STATEMENT` at its start.
+  - The server does not run with `--sysdate-is-now`: the lease needs the time
+    of now, and the host cannot see this option.
+  - The host connects to the server that takes the writes, not to a replica.
+- **An address for the models.** The host sends each request to a model in the
+  form of OpenAI's Responses API: `POST <address>/v1/responses`, answered as a
+  stream, with a key as the bearer token. The address must serve each model that
+  your backend names for a chat, and `gpt-6-luna`, which writes the summaries.
+- **A backend**: your service that knows the persons. It makes the chats, and
+  gives each browser an access token ([section 8](#8-what-the-backend-does)).
+- **A client**: the host serves no web page. [host.md](host.md), section 3, is
+  the interface for one.
+- A clone of this repository, for the schema's files and the container image.
+
+One host at a time serves a schema. It holds the lease, a row of the database.
+A second host on the same schema waits, and takes over when the first one
+ends. So a second host is for a deploy or a standby, and never for more load.
+
+## 2. The schema
+
+The host never makes or changes a table. You apply the files of
+`schema/mariadb/everchat/`, one for each table. At each start the host compares
+the tables with its own files, and ends with the differences if there are any.
+
+The tables all start with `everchat_`. They can be in a schema of their own, or
+in one that holds other tables.
+
+**With [skeema](https://www.skeema.io/)**, which also changes them at a later
+release:
+
+```sh
+export EVERCHAT_DB_HOST=db.acme.test EVERCHAT_DB_PORT=3306 EVERCHAT_DB_USER=admin
+export EVERCHAT_DB_SCHEMA=acme_dev EVERCHAT_SKEEMA_TMP=_skeema_tmp
+cd schema/mariadb
+skeema diff --password --ssl-mode=required   # shows what a push would do
+skeema push --password --ssl-mode=required   # makes the schema, if it is not there, and the tables
+```
+
+**By hand**, for a new schema only. The order matters: each table is there
+before one that refers to it.
+
+```sh
+mariadb -e "create database acme_dev default character set utf8mb4 collate utf8mb4_nopad_bin"
+for table in tenant pick kind chat launch head turn turn_item call msg image \
+  msg_image node view usage log event approval wake lease; do
+  cat "schema/mariadb/everchat/everchat_$table.sql"
+done | mariadb acme_dev
+```
+
+Here and below, `mariadb` is the server's own client, as an administrator; give
+it your `--host`, `--user` and `--password`.
+
+## 3. The seed, the user and its rights
+
+Run these once, after the tables and in this order. The seed and the grants can
+run again: they change nothing that is there.
+
+**The seed** writes the kinds of message and the one row of the lease. The name
+of the stage is in a variable, with no default:
+
+```sh
+mariadb --init-command="set @everchat_stage = 'acme_dev'" acme_dev < schema/mariadb-admin/seed.sql
+```
+
+**The user.** The host has one, and its connections are made with TLS:
+
+```sh
+mariadb -e "create user 'everchat'@'%' identified by '<password>' require ssl"
+```
+
+Leave `require ssl` out when the host connects by a socket.
+
+**The rights**, on each table by its name. The host can add to the log of a
+chat, and it cannot change or delete it:
+
+```sh
+mariadb acme_dev < schema/mariadb-admin/grants.sql
+```
+
+`grants.sql` names the user `everchat` (`'everchat'@'%'`). For another name or
+another host part, run a copy with yours in its place. Two stages on one server
+need two users.
+
+**Room for connections.** The user needs room for 3 × (`pool` + 1) connections:
+in a rolling deploy two hosts are up, each with its pool and one connection for
+the lease, and a host that ends needs as many again to stop its statements. With
+`pool` 8 that is 27. Check the server's `max_connections`,
+`max_user_connections`, and the user's own `max_user_connections`.
+
+## 4. The config and the environment
+
+The config is JSON. You write it, and the host only reads it. It holds no secret:
+
+```json
+{
+  "store": {
+    "server": {
+      "host": "db.acme.test",
+      "port": 3306,
+      "tls": { "ca": "/etc/everchat/ca.pem" }
+    },
+    "schema": "acme_dev",
+    "stage": "acme_dev",
+    "pool": 8
+  },
+  "listen": { "host": "0.0.0.0", "port": 8080 },
+  "origins": ["https://app.acme.test"],
+  "instructions": "You help the people who use the Acme app. Answer in their language."
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `store.server` | `host`, `port` and `tls`, or `{ "socket": "/path" }`. `tls.ca` is the path of a PEM file with the authorities that may sign the server's certificate. With `"tls": {}`, the public authorities that Bun knows |
+| `store.schema` | the schema's name |
+| `store.stage` | the stage that this host serves. The database must name the same one |
+| `store.pool` | the most connections of the store, 1 to 256. In our tests, 100 chats at work were as fast with 4 as with 16 |
+| `store.lease` | optional, the lease's times in ms: `{ "time": 30000, "renew": 5000, "wait": 1000 }`, the values with none |
+| `listen` | where the host listens. In a container, `0.0.0.0` |
+| `origins` | the origins of the web pages that may use the host, at most 64 |
+| `login` | optional: `{ "aws": { "secret": "<name or ARN>", "region": "<region>" } }` takes the user and the password from AWS Secrets Manager |
+| `instructions` | optional: your own instructions for every chat, at most 32,768 bytes |
+
+A field that is not in this list is refused. `packages/host/AGENTS.md` and
+`packages/mariadb/AGENTS.md` hold each rule.
+
+Give the config in **one** of two ways: a file, whose path is the host's one
+argument, or its text in the variable `EVERCHAT_HOST_CONFIG`. Both at once is a
+fault.
+
+The rest of the environment. The host reads each variable once at its start and
+deletes it from its environment:
+
+| Variable | Value |
+| --- | --- |
+| `EVERCHAT_MARIADB_USER`, `EVERCHAT_MARIADB_PASSWORD` | the store's user. Not needed with `login` |
+| `EVERCHAT_HOST_SECRET` | the secret that signs the tokens, in hexadecimal digits, 32 bytes at least (`openssl rand -hex 32`). The backend has the same one |
+| `EVERCHAT_GATEWAY_URL`, `EVERCHAT_GATEWAY_KEY` | the address for the models, and its key |
+
+With `login`, the secret is JSON with `username` and `password`, the form that
+RDS writes. The process finds its credentials for AWS as every program with
+AWS's SDK does; on ECS that is the task's role, not the execution role. It needs
+`secretsmanager:GetSecretValue` on the secret, and `kms:Decrypt` if the secret
+has a key of your own.
+
+## 5. Run the host
+
+Build the container image, then push it to a registry of yours:
+
+```sh
+just container-image acme/everchat-host:1
+```
+
+The image holds Bun, the host's sources, their packages and the schema's files,
+and no config. The host is process 1 in it and runs as the user 1000. It writes
+no file, so the file system may be read-only. A file for `tls.ca` comes from a
+volume, or from an image of your own on top:
+
+```dockerfile
+FROM acme/everchat-host:1
+COPY ca.pem /etc/everchat/ca.pem
+```
+
+To try it:
+
+```sh
+docker run --rm --read-only --publish 8080:8080 \
+  --env EVERCHAT_HOST_CONFIG="$(cat config.json)" --env-file secrets.env \
+  acme/everchat-host:1
+```
+
+With no container, the same host runs from a clone, after
+`bun install --frozen-lockfile`: `just host config.json`.
+
+**What it prints.** On the standard output, its address, once it serves. On the
+standard error, one line with the reason when it cannot start, and its
+diagnostics as `key=value` lines. No line holds a password, a token or a text of
+a chat. What a chat's own work has to say is in the table `everchat_log`.
+
+**Something must start it again.** The host ends itself, with code 1, when it can
+no longer be sure that it is the only writer: it lost its lease, for example
+because the database was away for longer than `lease.time`. It also ends with
+code 1, and does not wait, when it cannot use the database at its start. So run
+it under something that starts it again after every end, with a pause of some
+seconds: an ECS service, a Deployment of Kubernetes, `docker run --restart
+always`, or systemd with `Restart=always` and `RestartSec=5`. An end by `SIGTERM`
+gives code 130, or 1 when it had to be cut short.
+
+**When the database is away for a moment**, shorter than the lease's time, the
+host stays up. Each request gets `503` with `retry-after`, and clients try
+again. A turn whose reply came in that moment stays open: it goes on when the
+chat gets its next message.
+
+## 6. The health, and a rolling deploy
+
+`GET /health` needs no token:
+
+| Answer | When |
+| --- | --- |
+| no connection | the host is starting, or its config, schema or stage is wrong: it never listens |
+| `200` `{"status":"waiting"}` | another host holds the lease, and this one waits for it. Every other request gets `503` with `retry-after` |
+| `200` `{"status":"serving"}` | it serves |
+| `503` `{"status":"ending"}` | it got `SIGTERM`, or lost its lease |
+
+A host that waits is healthy on purpose. A deploy that starts the new host first
+can then see that it is good, and stop the old one, which gives the lease back.
+The new one takes it within about a second. The health does not say whether the
+database answers.
+
+So in each system:
+
+- run **one** host; in a deploy, let a second one start before the first stops.
+  Each host has an address or a port of its own;
+- give the host **more time to stop than its bound**: the lease's time and 2 s,
+  so 32 s by default. 60 s is a good value. A host that is killed before keeps
+  its lease until its time runs out, and the next one waits for that;
+- let the load balancer send no request to the old host soon after the deploy
+  took it out. From then on, new requests reach the host that waits, and get
+  `503` until the old one has stopped.
+
+On Kubernetes: a Deployment with `replicas: 1`, `maxSurge: 1`,
+`maxUnavailable: 0`, a readiness probe on `/health`, and
+`terminationGracePeriodSeconds: 60`.
+
+## 7. On Amazon ECS
+
+These settings are for a service on Fargate behind an Application Load Balancer.
+
+| Where | Setting | Value |
+| --- | --- | --- |
+| service | desired count | 1 |
+| service | `minimumHealthyPercent`, `maximumPercent` | 100 and 200, the defaults: ECS starts the new task, waits for its health, and then stops the old one |
+| service | deployment circuit breaker | on, with rollback: a release with a wrong config or schema never gets healthy, and the old host goes on |
+| container | `stopTimeout` | 60. The default, 30 s, is below the host's bound |
+| container | `readonlyRootFilesystem` | true |
+| target group | target type, port | `ip`, 8080 |
+| target group | health check | path `/health`, success code 200 |
+| target group | `deregistration_delay.timeout_seconds` | 10. The default is 300 |
+| load balancer | idle timeout | 60 s, the default, or more: the host sends something on each open stream every 15 s |
+
+**The deregistration delay.** ECS takes the old task out of the target group,
+waits for the delay, and only then sends `SIGTERM`. During the delay the new
+requests go to the new task, which still waits for the lease and answers `503`.
+So this delay is most of the time in which a new request is turned away. AWS
+advises against a very short one for services with long streams, because it cuts
+them. Here that does no harm: a client connects again and goes on after its last
+event ([host.md](host.md), "The order and the numbers").
+
+The container, in the task definition:
+
+```json
+{
+  "name": "everchat",
+  "image": "<registry>/everchat-host:1",
+  "portMappings": [{ "containerPort": 8080 }],
+  "readonlyRootFilesystem": true,
+  "stopTimeout": 60,
+  "environment": [
+    { "name": "EVERCHAT_HOST_CONFIG", "value": "<the config, as one text>" },
+    { "name": "EVERCHAT_GATEWAY_URL", "value": "https://models.acme.test" }
+  ],
+  "secrets": [
+    { "name": "EVERCHAT_HOST_SECRET", "valueFrom": "<ARN>" },
+    { "name": "EVERCHAT_GATEWAY_KEY", "valueFrom": "<ARN>" }
+  ],
+  "logConfiguration": { "logDriver": "awslogs", "options": { "...": "..." } }
+}
+```
+
+`jq -c . config.json | jq -R .` gives the config as the JSON text for `value`.
+ECS puts a value of `secrets` into the container once, at its start. Take the
+database's password by `login` instead: then it can change while the host runs.
+
+For RDS, `tls.ca` is Amazon's bundle of certificates for RDS, a file that you put
+into an image of your own ([section 5](#5-run-the-host)), and `server.host` is
+the instance's own endpoint for writes. No RDS Proxy is needed: one host holds
+few connections.
+
+AWS's pages for these:
+[the deployment's settings](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_DeploymentConfiguration.html),
+[a task's life](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-lifecycle-explanation.html),
+[the deregistration delay](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/load-balancer-connection-draining.html),
+[`stopTimeout`](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_ContainerDefinition.html).
+
+## 8. What the backend does
+
+The backend and the host share `EVERCHAT_HOST_SECRET`. Both tokens are JWTs,
+signed with HS256. The key is the secret's **bytes**, so decode the hexadecimal
+digits first. A backend in TypeScript can use `@everchat/server/backend`.
+
+| | The backend's token | An access token |
+| --- | --- | --- |
+| For | the backend alone | a browser, or another client |
+| Claims | `use: "backend"`, `tenant`, `exp` | `tenant`, `chats` (1 to 64 UUIDs), `exp` |
+| Life | at most 10 minutes | at most 1 hour |
+| Opens | the two routes below | the messages and events of its chats |
+
+`tenant` and each chat are UUIDs that the backend chooses, in lower case. `exp`
+is in whole seconds.
+
+1. **A tenant** needs no step: choose a new UUIDv4 for it and keep it. It is made
+   with its first chat.
+2. **A chat**: `POST /v1/chats` with the backend's token, and a new UUIDv4 that
+   the backend keeps:
+
+   ```sh
+   curl --fail-with-body https://chat.acme.test/v1/chats \
+     --header "authorization: Bearer $BACKEND_TOKEN" --header "content-type: application/json" \
+     --data '{"chat": "<UUID>", "pick": {"vendor": "openai", "model": "<model>", "effort": "medium", "speed": "slow"}}'
+   ```
+
+   With no answer, a `500` or a `503`, send the same request again: it makes no second
+   chat. The host does not check the model's name.
+3. **An access token** for the person's browser, for the chats that the person may
+   use. To shut a person out, give no new one: so keep them short.
+4. **The token use**: `GET /v1/chats/<UUID>/usage?after=<n>` gives one entry for each
+   request to a model. Keep the last `n` that you counted.
+
+The host refuses the two routes to a web page. The whole interface is in
+[host.md](host.md): sections 3 and 4 for a client, "The backend's routes", and
+section 6 for the tokens.
+
+## 9. Later
+
+**A new release.** When it changes the schema (`skeema diff` shows it), apply the
+files first, then deploy the new host. A host checks the tables only at its
+start: the old one goes on during the change, but it would not start again. So do
+the two steps close together.
+
+**A new password for the user.**
+
+- With `login`: change it on the server and in the secret, one right after the
+  other. The host reads the secret again when the server refuses a login, and goes
+  on. Between the two changes, a request that needs a new connection gets `503`.
+- From the environment: the host needs a restart with the new one. Until then its
+  open connections go on, and each new one is refused.
+
+A rotation that changes between two users works too: both need the rights of
+`grants.sql`.
+
+**A new `EVERCHAT_HOST_SECRET`** goes to the backend and to the host at the same
+time, with a restart of the host. The tokens of the old one then get `401`, and a
+browser asks the backend for a new one.
+
+**A copy of the database into another stage.** The copy names the first stage, so
+the host of the other one refuses to start on it. That protects you: a host on a
+copy goes on with the chats' open turns. To allow it, while no host runs on the
+copy:
+
+```sh
+mariadb acme_qa -e "update everchat_lease set stage = 'acme_qa' where id = 1"
+```
+
+The user's rights are not in a copy of one schema: run `grants.sql` there too.
+
+**Delete a chat or a tenant**, for ever. Only an administrator can, with `SELECT`
+and `DELETE` on `everchat_chat` and `everchat_tenant`:
+
+```sh
+mariadb --init-command="set @everchat_chat = '<UUID>'" acme_dev < schema/mariadb-admin/deletechat.sql
+mariadb --init-command="set @everchat_tenant = '<UUID>'" acme_dev < schema/mariadb-admin/deletetenant.sql
+```
+
+Each prints what it deleted, or `nothing changed`. First let the backend stop to
+make tokens and chats for it, and read its token use, which goes too. The host may
+run. Backups and the binary log keep their copies until they expire.
+`packages/mariadb/AGENTS.md`, "The deletion of a chat or a tenant", says what waits
+in the meantime.
+
+**Backups.** The schema is the whole state: a backup of it is a backup of
+EverChat. Keep the config and the secrets on their own.

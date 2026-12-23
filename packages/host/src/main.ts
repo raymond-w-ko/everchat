@@ -2,8 +2,10 @@
 // ================
 // The host (`@everchat/server`) on the store on MariaDB
 // (`@everchat/mariadb`), for a deployment. `just host <config>` runs it from
-// the source: `bun packages/host/src/main.ts <config>`. It is not part of
+// the source: `bun packages/host/src/main.ts <config>`; the container image
+// (`Dockerfile`) runs the same line as its process 1. It is not part of
 // the executable `everchat`: no module of the local build imports it.
+// `docs/deploy.md` is the guide for the person who deploys it.
 //
 // It lives in its own package, `@everchat/host`, and not in the server's:
 // the server's package imports no store, no wire, no engine and no module
@@ -13,10 +15,12 @@
 //
 // What it reads
 //
-// - Its one argument: the path of the config file, JSON, which the person
-//   writes and the program only reads, decoded with `Schema`
-//   (`decodeHosted`); a field that is not in this list is refused, at any
-//   depth:
+// - Its config, JSON, which the person writes and the program only reads:
+//   the file whose path is its one argument, or, with no argument, the text
+//   of the variable `EVERCHAT_HOST_CONFIG` (for a container, which has no
+//   simple way to get a file). Both at once, or neither, is refused
+//   (`readConfig`). It is decoded with `Schema` (`decodeHosted`); a field
+//   that is not in this list is refused, at any depth:
 //
 //     store     the config of the store on MariaDB (`@everchat/mariadb/config`:
 //               `server`, `schema`, `stage`, `pool`, and `lease`, the
@@ -48,7 +52,8 @@
 //
 // - The environment, read once at the start, each variable then deleted
 //   from it (so that no child of the process, the sandbox's worker too,
-//   gets it): `EVERCHAT_MARIADB_USER` and `EVERCHAT_MARIADB_PASSWORD`, the
+//   gets it): `EVERCHAT_HOST_CONFIG`, the config (above), which holds no
+//   secret; `EVERCHAT_MARIADB_USER` and `EVERCHAT_MARIADB_PASSWORD`, the
 //   store's user and password, needed when the config has no `login`, and
 //   not used when it has one; `EVERCHAT_HOST_SECRET`, the host's secret of
 //   tokens, as hexadecimal digits, 32 bytes at least, which the backend
@@ -170,6 +175,7 @@ export const END_MAX = 10_000
 export const WAITING = "everchat host: another process holds the lease: this one waits for it, and answers only GET /health before"
 
 // The variables of the environment that it reads, and deletes.
+export const CONFIG_VARIABLE = "EVERCHAT_HOST_CONFIG"
 export const USER_VARIABLE = "EVERCHAT_MARIADB_USER"
 export const PASSWORD_VARIABLE = "EVERCHAT_MARIADB_PASSWORD"
 export const SECRET_VARIABLE = "EVERCHAT_HOST_SECRET"
@@ -278,6 +284,27 @@ const take = (env: Record<string, string | undefined>, name: string): string | u
   return value === undefined || value === "" ? undefined : value
 }
 
+// The config as it is written, a value of JSON: of the file at `file`, or of
+// the environment's variable, which is read and deleted either way. An empty
+// variable is none.
+export const readConfig = (file: string | undefined, env: Record<string, string | undefined> = process.env): Effect.Effect<unknown, HostRefused, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const given = take(env, CONFIG_VARIABLE)
+    if (file !== undefined && given !== undefined) {
+      return yield* new HostRefused({ reason: `the config is given twice, by its file and by ${CONFIG_VARIABLE}: give one` })
+    }
+    if (file === undefined && given === undefined) {
+      return yield* new HostRefused({ reason: `give the config: the path of its file as the one argument, or its JSON in ${CONFIG_VARIABLE}` })
+    }
+    const text = file === undefined ? given! : yield* Effect.flatMap(FileSystem.FileSystem, (fs) => fs.readFileString(file)).pipe(
+      Effect.mapError((error) => new HostRefused({ reason: `the config file could not be read (${error.reason._tag})` }))
+    )
+    return yield* Effect.try({
+      try: (): unknown => JSON.parse(text),
+      catch: () => new HostRefused({ reason: `${file === undefined ? CONFIG_VARIABLE : "the config file"} is no JSON` })
+    })
+  })
+
 // The credentials of the environment's two variables, read and deleted at
 // the layer's build.
 export const credentialsFromEnv = (env: Record<string, string | undefined> = process.env): Layer.Layer<Credentials, CredentialsFailed> =>
@@ -374,14 +401,11 @@ export const SEAMS: Seams = {
   }
 }
 
-// The hosted host, from the config file at `file`, until an interruption
-// or the lease's loss ends it.
-export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never, unknown, FileSystem.FileSystem | Path.Path> =>
+// The hosted host, from the config file at `file` (with none, from the
+// environment's config), until an interruption or the lease's loss ends it.
+export const hosting = (file: string | undefined, seams: Seams = SEAMS): Effect.Effect<never, unknown, FileSystem.FileSystem | Path.Path> =>
   Effect.scoped(Effect.gen(function*() {
-    const fs = yield* FileSystem.FileSystem
-    const text = yield* fs.readFileString(file).pipe(Effect.mapError((error) => new HostRefused({ reason: `the config file could not be read (${error.reason._tag})` })))
-    const json = yield* Effect.try({ try: (): unknown => JSON.parse(text), catch: () => new HostRefused({ reason: "the config file is no JSON" }) })
-    const config = yield* decodeHosted(json)
+    const config = yield* Effect.flatMap(readConfig(file), decodeHosted)
     // The bound's last step: once the lease is held, its `abandon` (this
     // process's statements ended on the server, so that none keeps its
     // locks, the fence's among them, after the process's end; then the
@@ -474,15 +498,14 @@ const reason = (cause: Cause.Cause<unknown>): string => {
   return error instanceof Error ? error.message : String(error)
 }
 
-// The process, with `argv`'s one argument, the config file's path, and
+// The process, with `argv`'s argument, the config file's path, or none, and
 // `seams` (a test's program gives its own); its code by
 // `BunRuntime.runMain`: 1 at a failed start or at the lease's loss, 130 at
 // SIGINT or SIGTERM.
 export const run = (argv: ReadonlyArray<string>, seams: Seams = SEAMS): void => {
-  const file = argv[2]
-  const program = file === undefined || argv.length !== 3
-    ? Console.error("everchat host: give one argument, the path of the config file").pipe(Effect.andThen(Effect.fail("usage")))
-    : hosting(file, seams).pipe(
+  const program = argv.length > 3
+    ? Console.error("everchat host: give one argument at most, the path of the config file").pipe(Effect.andThen(Effect.fail("usage")))
+    : hosting(argv[2], seams).pipe(
       // The loss of the lease was told at once (`hosting`).
       Effect.tapCause((cause) => (Cause.hasInterruptsOnly(cause) || Cause.squash(cause) instanceof LeaseLost ? Effect.void : Console.error("everchat host: " + reason(cause))))
     )

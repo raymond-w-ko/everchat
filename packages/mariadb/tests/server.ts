@@ -61,7 +61,10 @@
 // server's root with the server's own client (`<path>/bin/mariadb`), and
 // `stop`: SIGTERM, then a wait until the process is gone, then the removal
 // of the data directory (its socket, logs and `tmp` stay, under the
-// caller's directory); a second stop is no error. The root has no password
+// caller's directory); a second stop is no error. `down` is a stop that
+// keeps the data, and `up` starts the server again on it, at the same places
+// and with the same options: a restart, with a time of the caller's between.
+// A clean end loses no commit, whatever `STORAGE` says of a crash. The root has no password
 // and reaches only the socket. Each run of the client, the answers that
 // `start` waits for and each `query`, has the server's line (`guarded`): no
 // client outlives its caller either.
@@ -140,12 +143,17 @@ export interface Server {
   // The directory that holds its data, its socket and its logs.
   readonly dir: string
   readonly socket: string
+  // The server's pid; another one after `up`.
   readonly pid: number
   // What `select version()` gives, such as `10.11.18-MariaDB`.
   readonly version: string
   // Runs `sql` as root, and gives what the client prints: tab-separated
   // rows with no column names. It fails with the client's error.
   readonly query: (sql: string) => Promise<string>
+  // SIGTERM, then the wait until the process is gone; the data stays.
+  readonly down: () => Promise<void>
+  // The server again, on its data, after `down`: it returns once it answers.
+  readonly up: () => Promise<void>
   // SIGTERM, then the wait until the process is gone, then the removal of
   // `dir`'s `data`. Again: nothing.
   readonly stop: () => Promise<void>
@@ -342,58 +350,85 @@ export const start = async (server: string, under: string, extra: ReadonlyArray<
     await installData(server, data, dir, tmp)
   }
   const log = path.join(dir, "error.log")
-  const child = Bun.spawn(guarded([
+  const launch = () => Bun.spawn(guarded([
     bin("mariadbd"), "--no-defaults", `--basedir=${server}`, `--datadir=${data}`, `--socket=${socket}`,
     "--skip-networking", `--pid-file=${path.join(dir, "mariadbd.pid")}`, `--log-error=${log}`, `--tmpdir=${tmp}`, ...STORAGE, ...extra
   ]), { stdin: "ignore", stdout: "ignore", stderr: "ignore" })
-  const client = (sql: string) => run([bin("mariadb"), "--no-defaults", "--user=root", `--socket=${socket}`, "--batch", "--skip-column-names", `--execute=${sql}`])
+  let child = launch()
+  // `--skip-ssl`: over the socket, 11.8's client else refuses a server whose
+  // certificate (a case's `--ssl-cert`) no authority that it knows signed.
+  const client = (sql: string) => run([bin("mariadb"), "--no-defaults", "--skip-ssl", "--user=root", `--socket=${socket}`, "--batch", "--skip-column-names", `--execute=${sql}`])
+  // SIGTERM, then the end of the process; whether it came in time, with no
+  // SIGKILL.
+  const end = async (): Promise<boolean> => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM")
+    }
+    const ended = await Promise.race([child.exited.then(() => true), sleep(WAIT_MAX).then(() => false)])
+    if (!ended) {
+      child.kill("SIGKILL")
+      await child.exited
+    }
+    return ended
+  }
+  const late = () => new Error(`The server ${child.pid} of ${server} did not end in ${WAIT_MAX} ms after SIGTERM: it was killed.`)
   let stopped: Promise<void> | null = null
   const stop = () => {
     stopped ??= (async () => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGTERM")
-      }
-      const ended = await Promise.race([child.exited.then(() => true), sleep(WAIT_MAX).then(() => false)])
-      if (!ended) {
-        child.kill("SIGKILL")
-        await child.exited
-      }
+      const ended = await end()
       // The data goes with its server: a file of many servers (on a memory
       // file system, under the cap of the run's memory) holds one at a time.
       fs.rmSync(data, { recursive: true, force: true })
-      if (!ended) {
-        throw new Error(`The server ${child.pid} of ${server} did not end in ${WAIT_MAX} ms after SIGTERM: it was killed.`)
-      }
+      if (!ended) throw late()
     })()
     return stopped
   }
-  // The first answer, while the server runs.
-  const since = Date.now()
-  for (;;) {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`The server of ${server} ended at its start (${child.exitCode ?? child.signalCode}):\n${tail(log)}`)
-    }
-    const first = await client("select version()")
-    if (first.code === 0) {
-      const query = async (sql: string) => {
-        const done = await client(sql)
-        if (done.code !== 0) {
-          throw new Error(`The statement failed on ${server}: ${done.err.trimEnd()}`)
-        }
-        return done.out
+  // The first answer, its version, while the server runs.
+  const answered = async (): Promise<string> => {
+    const since = Date.now()
+    for (;;) {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`The server of ${server} ended at its start (${child.exitCode ?? child.signalCode}):\n${tail(log)}`)
       }
-      try {
-        await query(`create user ${USER} identified by '${PASSWORD}'`)
-      } catch (cause) {
+      const first = await client("select version()")
+      if (first.code === 0) return first.out.trim()
+      if (Date.now() - since > WAIT_MAX) {
         await stop().catch(() => undefined)
-        throw cause
+        throw new Error(`The server of ${server} gave no answer in ${WAIT_MAX} ms:\n${first.err.trimEnd()}\n${tail(log)}`)
       }
-      return { path: server, dir, socket, pid: child.pid, version: first.out.trim(), query, stop }
+      await sleep(50)
     }
-    if (Date.now() - since > WAIT_MAX) {
-      await stop().catch(() => undefined)
-      throw new Error(`The server of ${server} gave no answer in ${WAIT_MAX} ms:\n${first.err.trimEnd()}\n${tail(log)}`)
+  }
+  const version = await answered()
+  const query = async (sql: string) => {
+    const done = await client(sql)
+    if (done.code !== 0) {
+      throw new Error(`The statement failed on ${server}: ${done.err.trimEnd()}`)
     }
-    await sleep(50)
+    return done.out
+  }
+  try {
+    await query(`create user ${USER} identified by '${PASSWORD}'`)
+  } catch (cause) {
+    await stop().catch(() => undefined)
+    throw cause
+  }
+  return {
+    path: server,
+    dir,
+    socket,
+    get pid() {
+      return child.pid
+    },
+    version,
+    query,
+    down: async () => {
+      if (!(await end())) throw late()
+    },
+    up: async () => {
+      child = launch()
+      await answered()
+    },
+    stop
   }
 }

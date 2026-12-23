@@ -3,28 +3,33 @@
 // host's name or an IP address, and nothing else), the address that it
 // prints (IPv6 in brackets), where the login comes from (`login`), the
 // secret, the credentials and the gateway of the environment (each read
-// once, then deleted), and the process's refusals at its start (no
-// argument, a config that is no JSON, a store that is not there, a port
-// that is taken), each with code 1 and one line on the standard error that
+// once, then deleted), where the config comes from (a file, or the
+// variable), and the process's refusals at its start (no config, two, one
+// that is no JSON, a store that is not there), each with code 1 and one line on the standard error that
 // holds no secret and no value of `listen.host`. The host on a MariaDB server, end to end:
 // packages/host/tests/hosted.test.ts.
 
 import { expect, test } from "bun:test"
+import * as BunServices from "@effect/platform-bun/BunServices"
 import { Effect, Exit, Layer, Redacted } from "effect"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { Credentials, NAME_MAX } from "@everchat/mariadb/config"
+import { TABLES } from "@everchat/mariadb/tables"
 import {
   addressOf,
+  CONFIG_VARIABLE,
   credentialsFromEnv,
   credentialsOf,
   decodeHosted,
   gatewayFromEnv,
+  type Hosted,
   isListenHost,
   KEY_VARIABLE,
   listenFault,
   PASSWORD_VARIABLE,
+  readConfig,
   SECRET_VARIABLE,
   secretFromEnv,
   URL_VARIABLE,
@@ -209,6 +214,25 @@ test("the credentials: the user and the password of the environment, read at the
   }
 })
 
+test("the config of the variable: read once and deleted from the environment, also when a file is given too", async () => {
+  const read = (file: string | undefined, env: Record<string, string | undefined>) =>
+    Effect.runPromise(Effect.exit(readConfig(file, env)).pipe(Effect.provide(BunServices.layer)))
+  const env: Record<string, string | undefined> = { [CONFIG_VARIABLE]: JSON.stringify(HOSTED), OTHER: "kept" }
+  expect(await read(undefined, env)).toEqual(Exit.succeed(HOSTED))
+  expect(env).toEqual({ OTHER: "kept" })
+  const both: Record<string, string | undefined> = { [CONFIG_VARIABLE]: JSON.stringify(HOSTED) }
+  expect(Exit.isFailure(await read("config.json", both))).toBe(true)
+  expect(both).toEqual({})
+})
+
+test("the guide of a deployment (docs/deploy.md): its example of the config decodes, and its loop makes the tables in the order of the references", () => {
+  const guide = fs.readFileSync(path.join(import.meta.dir, "../../../docs/deploy.md"), "utf8")
+  const example: unknown = JSON.parse(/```json\n([\s\S]*?)```/.exec(guide)![1]!)
+  expect(Effect.runSync(decodeHosted(example))).toEqual(example as Hosted)
+  const order = /\nfor table in ([\s\S]*?); do\n/.exec(guide)![1]!.split(/[\s\\]+/)
+  expect(order.map((table) => "everchat_" + table)).toEqual([...TABLES])
+})
+
 // The entry as a process, with `args`: its code and what it printed.
 const run = async (args: ReadonlyArray<string>, env: Record<string, string> = {}) => {
   const proc = Bun.spawn([process.execPath, path.join(import.meta.dir, "main.ts"), ...args], {
@@ -221,9 +245,13 @@ const run = async (args: ReadonlyArray<string>, env: Record<string, string> = {}
   return { code, out, err }
 }
 
-test("the process refuses to start, with code 1 and one line on the standard error that holds no secret: no argument, a config that is no JSON, and a store that is not there", async () => {
+test("the process refuses to start, with code 1 and one line on the standard error that holds no secret: no config, two, more than one argument, a config that is no JSON, and a store that is not there", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hosting-"))
-  expect(await run([])).toEqual({ code: 1, out: "", err: "everchat host: give one argument, the path of the config file\n" })
+  const no = `everchat host: give the config: the path of its file as the one argument, or its JSON in ${CONFIG_VARIABLE}\n`
+  expect(await run([])).toEqual({ code: 1, out: "", err: no })
+  expect(await run([], { [CONFIG_VARIABLE]: "" })).toEqual({ code: 1, out: "", err: no })
+  expect(await run(["a.json", "b.json"])).toEqual({ code: 1, out: "", err: "everchat host: give one argument at most, the path of the config file\n" })
+  expect(await run([], { [CONFIG_VARIABLE]: "{ no json" })).toEqual({ code: 1, out: "", err: `everchat host: ${CONFIG_VARIABLE} is no JSON\n` })
   const bad = path.join(dir, "bad.json")
   fs.writeFileSync(bad, "{ no json")
   expect(await run([bad])).toEqual({ code: 1, out: "", err: "everchat host: the config file is no JSON\n" })
@@ -236,6 +264,15 @@ test("the process refuses to start, with code 1 and one line on the standard err
   const got = await run([config], env)
   expect(got).toEqual({ code: 1, out: "", err: "everchat host: the store on MariaDB: the file of server.socket is not there (ENOENT)\n" })
   for (const value of [password, secret, gatewayKey]) expect(got.err).not.toContain(value)
+  // The same config in the variable, with no file: the same line. With
+  // both, neither is taken.
+  const text = fs.readFileSync(config, "utf8")
+  expect(await run([], { ...env, [CONFIG_VARIABLE]: text })).toEqual(got)
+  expect(await run([config], { ...env, [CONFIG_VARIABLE]: text })).toEqual({
+    code: 1,
+    out: "",
+    err: `everchat host: the config is given twice, by its file and by ${CONFIG_VARIABLE}: give one\n`
+  })
   // With no gateway: refused before the store, with no value.
   const none = await run([config], { [USER_VARIABLE]: "everchat", [PASSWORD_VARIABLE]: password, [SECRET_VARIABLE]: secret })
   expect(none).toEqual({ code: 1, out: "", err: `everchat host: set ${URL_VARIABLE} and ${KEY_VARIABLE}, the address and the key of the inference gateway\n` })

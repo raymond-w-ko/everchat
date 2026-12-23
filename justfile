@@ -113,7 +113,8 @@ hooks:
     git config core.hooksPath tools/hooks
 
 # The hosted entry, packages/host/src/main.ts, which says the config's
-# form. Its environment gives the store's user and password
+# form. With no file, the config is the JSON of EVERCHAT_HOST_CONFIG. Its
+# environment gives the store's user and password
 # (EVERCHAT_MARIADB_USER, EVERCHAT_MARIADB_PASSWORD) when the config names no
 # secret of AWS Secrets Manager for them, the host's secret
 # of tokens (EVERCHAT_HOST_SECRET), and the inference gateway's address and
@@ -121,8 +122,16 @@ hooks:
 # address it sends real requests: a real run needs the owner's yes first
 # (AGENTS.md); the tests give a fake vendor's.
 # Run the host on the store on MariaDB from its source, with a config file.
-host config:
-    bun packages/host/src/main.ts {{quote(config)}}
+host config="":
+    bun packages/host/src/main.ts {{ if config == "" { "" } else { quote(config) } }}
+
+# The container image of the hosted entry, from `Dockerfile` and what
+# `.dockerignore` lets in, on this machine only: no recipe pushes it. It
+# needs `docker`, and fetches the base image and the packages of `bun.lock`.
+# docs/deploy.md says how to run it.
+# Build the hosted entry's container image, with this tag.
+container-image tag="everchat-host":
+    docker build --tag {{quote(tag)}} .
 
 # Run EverChat from its source, in this terminal.
 run *args:
@@ -232,9 +241,8 @@ mariadb-servers:
 
 # The full check: the types, then the three tiers side by side: the tests
 # from source, the tests of the whole program on the executable, and the
-# tests on MariaDB (ec-7: about 55 s side by side at the depth `full`, the
-# unit tier the longest; about 135 s at `deep`, the MariaDB tier the
-# longest). The output is that of
+# tests on MariaDB (ec-13: about 75 s with the check at the depth `full`;
+# ec-7: about 135 s at `deep`; the MariaDB tier is the longest). The output is that of
 # one tier after another, in this order: the first tier's lines come as it
 # runs, and each other tier's when the tiers before it have ended. All
 # three tiers run to their end; the code is the first tier's code that is

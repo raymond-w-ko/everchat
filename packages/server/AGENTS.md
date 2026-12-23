@@ -126,7 +126,7 @@ for its script's hash.
 
 The host serves the store on MariaDB with no change of its own: the
 hosted entry, `packages/host/src/main.ts` (`@everchat/host`, `just host
-<config>`), gives `serve` the `Chats` of `@everchat/mariadb`
+<config>`; `docs/deploy.md` for its administrator), gives `serve` the `Chats` of `@everchat/mariadb`
 (`checkedFromConfig`: the start's check of the schema and the check of the
 stage's name; then the take of the lease of the deployment, whose fence is
 the first statement of each write), the stack of `@everchat/stack`, Bun's

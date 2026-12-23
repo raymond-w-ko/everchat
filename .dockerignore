@@ -1,0 +1,32 @@
+# What the container image of the hosted entry (Dockerfile) may hold: nothing
+# but what is named here. So no `.env`, `.git`, `ref/`, `tasks/`, test or
+# document gets into it, nor a new directory that nobody thought of. The last
+# line that matches a path decides. tools/containerimage.test.ts checks that
+# each file that the entry loads is let in, and nothing else of the tree.
+**
+
+# The manifests of the whole workspace, which the lock file names.
+!package.json
+!bun.lock
+!packages/*/package.json
+
+# The sources of the entry's package and of each one that it depends on.
+!packages/aws/src
+!packages/codemode/src
+!packages/core/src
+!packages/host/src
+!packages/mariadb/src
+!packages/openai/src
+!packages/server/src
+!packages/sqlite/src
+!packages/stack/src
+packages/*/src/**/*.test.ts
+
+# The schema's files, which the entry reads at its start.
+!schema/mariadb/everchat/*.sql
+
+!LICENSE
+
+# Never, wherever it is.
+**/.env*
+**/node_modules
