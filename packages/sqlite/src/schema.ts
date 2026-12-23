@@ -45,7 +45,7 @@ import { appendOnly, type Check, type Column, type Table, TABLES, type Type } fr
 
 // The mark of this schema, the file's `pragma user_version`. A file that
 // Effect's migrator made has none (0).
-export const VERSION = 10
+export const VERSION = 11
 
 // Each type of the description as SQLite's strict table takes it.
 export const TYPES: Readonly<Record<Type["type"], "integer" | "text" | "blob">> = {

@@ -725,6 +725,49 @@ for (const server of PATHS) {
       expect(got.value).toEqual({ expired: 0, plan: [{ table: "a", type: "range", key: "everchat_approval_pending", key_len: "82" }] })
     }, SLOW)
 
+    // The plan of the host's start (`Chats.running`): the store's own
+    // select, as it ran, on a database with 2,000 turns that ended and 2
+    // that run. The server reads the running turns by the index (status,
+    // chat), a few rows, and never the whole of the table.
+    test("Chats.running: the select reads the turns by the index everchat_turn_running, and of 2,002 turns only a few", async () => {
+      const name = await schema()
+      const tenant = crypto.randomUUID()
+      const ran: Array<string> = []
+      const heard: Statement.Transformer = (statement) =>
+        Effect.sync(() => {
+          ran.push(statement.compile()[0])
+          return statement
+        })
+      const got = await run(name, Effect.gen(function*() {
+        const chats = yield* Chats
+        const sql = yield* SqlClient.SqlClient
+        const made: Array<string> = []
+        for (const _ of [1, 2]) {
+          const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
+          const store = yield* chats.store(tenant, chat, LAUNCH)
+          const { turn } = yield* store.beginTurn({ head: "{}" }, 0)
+          made.push(chat)
+          const id = yield* idOf(sql, chat)
+          const pick = (yield* sql<{ pick: number }>`select pick from everchat_turn where chat = ${id}`)[0]!.pick
+          yield* sql.unsafe(
+            `insert into everchat_turn (chat, n, agent, launch, pick, head, first_msg, status, created, ended) values ` +
+              Array.from({ length: 1_000 }, (_, k) => `(${id}, ${turn.id + 1 + k}, null, ${store.launch.id}, ${pick}, 1, 0, 'done', 1000, 1000)`).join(", ")
+          )
+        }
+        yield* sql.unsafe("analyze table everchat_turn")
+        const running = yield* chats.running().pipe(Effect.provideService(Statement.CurrentTransformer, heard))
+        const plan = yield* sql.unsafe<Record<string, unknown>>("explain " + ran[0]!)
+        return {
+          running: running.map((one) => made.indexOf(one.chat)),
+          plan: plan.filter((step) => step["table"] === "everchat_turn").map((step) => ({ key: step["key"], few: Number(step["rows"]) < 10 }))
+        }
+      }))
+      expect(ended(got).slice(0, 2)).toBe("ok")
+      if (!Exit.isSuccess(got)) return
+      expect(ran.length).toBe(1)
+      expect(got.value).toEqual({ running: [0, 1], plan: [{ key: "everchat_turn_running", few: true }] })
+    }, SLOW)
+
     test("pendCall, a commit that tells an approval and a commit that fires a wake-up: 20 calls of each at once on one chat give the answers of the same calls one after the other, with no SqlError", async () => {
       const name = await schema()
       const tenant = crypto.randomUUID()

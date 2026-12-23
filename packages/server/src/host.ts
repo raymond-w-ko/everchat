@@ -66,6 +66,10 @@
 // past it, `TooMany` (`429 too_many`). The windows are the host's, not the
 // channel's. The caller counts; `say` does not.
 //
+// At its start, in the background, the layer loads each chat whose turn the
+// last process left running (loaded.ts, `resume`), so that a turn that a
+// deploy or a crash cut goes on with no new message.
+//
 // The layer's end, in this order: the registry's `stop`, so that no request
 // becomes a client after it (one in its checks, a socket whose `auth` comes
 // late, an R5 that joins to wait: `ClientRefused`, as for a full host);
@@ -262,7 +266,7 @@ const make = (options: HostOptions) =>
             // key's check above, and the limit `key` at most 128).
             if (error._tag === "Some" && error.value instanceof StoreError) {
               failed = true
-              yield* loader.recover(channel)
+              yield* loader.recover(channel, error.value)
             }
             if (error._tag === "Some") yield* logged(error.value)
           }
@@ -293,6 +297,10 @@ const make = (options: HostOptions) =>
         yield* loader.end
       })
     )
+
+    // The turns that the last process left go on, beside the serving
+    // (loaded.ts, "The host's start"). Its fiber ends before the end above.
+    yield* Effect.forkScoped(loader.resume)
 
     return Host.of({
       limits,

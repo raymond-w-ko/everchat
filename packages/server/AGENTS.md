@@ -26,7 +26,8 @@ The root `AGENTS.md` holds the rules for every file.
     own first read with its join.
   - `packages/server/src/loaded.ts`: the loader of a chat: its load, its
     listener, its timer and its unload, the load again after a turn loop
-    that stopped, and the bound of loaded chats.
+    that stopped, the loads of the host's start (the turns that the last
+    process left), and the bound of loaded chats.
   - `packages/server/src/host.ts`: `Host` and its layer, the rate of
     messages in, and a message in under the channel's lock.
   - `packages/server/src/http.ts`: the gate of the routes: the place, the
@@ -141,8 +142,8 @@ needs a store, a wire, an engine and Bun, which this package does not
 import ("Its imports"; the root `AGENTS.md`, "Be modular", says why the
 package is there). The tests that need it run the entry as a process:
 `packages/host/tests/hosted.test.ts` (a keyed send, a restart and the
-replay, two tenants, two processes and the lease between them, the lease
-lost, the health, the database away, a port that is taken),
+replay, two tenants, two processes and the lease between them, a turn in
+flight at a deploy and at a crash, the lease lost, the health, the database away, a port that is taken),
 which imports `./backend` for its tokens. This package's smoke test
 (`src/smoke.test.ts`) takes the host's stack, a development package.
 

@@ -13,7 +13,7 @@ CREATE TABLE `everchat_turn` (
   `steps` int(11) DEFAULT NULL,
   `tokens` bigint(20) DEFAULT NULL,
   PRIMARY KEY (`chat`,`n`),
-  KEY `everchat_turn_running` (`chat`,`status`),
+  KEY `everchat_turn_running` (`status`,`chat`),
   KEY `everchat_turn_pick_fk` (`pick`),
   KEY `everchat_turn_head_fk` (`chat`,`head`),
   KEY `everchat_turn_launch_fk` (`chat`,`launch`),

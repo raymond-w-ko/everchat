@@ -139,6 +139,7 @@ const harness = (over: Partial<Limits> = {}, routeLimits: Partial<PollLimits> = 
     const counting: typeof Chats.Service = {
       make: chats.make,
       store: chats.store,
+      running: chats.running,
       reads: (tenant, chat) =>
         Effect.map(chats.reads(tenant, chat), (reading) => ({
           ...reading,

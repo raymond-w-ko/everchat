@@ -11,7 +11,7 @@ The root `AGENTS.md` holds the rules for every file.
   of another version), `./schema` (`packages/sqlite/src/schema.ts`, the
   schema whole: the tables in one list of statements, made at run time
   from the one description of the tables, `@everchat/core/tables`, and its
-  mark, 10; no changes of the tables), `./testing` (`packages/sqlite/tests/help.ts`,
+  mark, 11; no changes of the tables), `./testing` (`packages/sqlite/tests/help.ts`,
   what the tests that need a real store share, and `harness`, SQLite's
   harness of the contract's suites), `./contract/harness`
   (`packages/sqlite/tests/contract/harness.ts`, the type `Harness`, `PICK`,

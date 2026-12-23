@@ -541,15 +541,16 @@ export class StoreError extends Schema.TaggedError<StoreError>()("StoreError", {
 
 // Whether `error` says that the database was not reached, or was busy: a
 // `StoreError`, or an error that holds one as its cause (a stack that did
-// not build), whose own cause is the driver's `ConnectionError`, or its
+// not build), whose own cause is the driver's `ConnectionError`, its
 // `LockTimeoutError` (a wait for a lock that another transaction held past
-// the bound). Such a failure says nothing of the data or of the request,
+// the bound), or its `DeadlockError`. Such a failure says nothing of the data or of the request,
 // and a later try may pass. Every other failure (a refused statement, a row
 // not understood, a lost lease) is not one.
+const PASSING: ReadonlySet<string> = new Set(["ConnectionError", "LockTimeoutError", "DeadlockError"])
 export const unreached = (error: unknown): boolean => {
   let at = error
   while (typeof at === "object" && at !== null) {
-    if (isSqlError(at)) return at.reason._tag === "ConnectionError" || at.reason._tag === "LockTimeoutError"
+    if (isSqlError(at)) return PASSING.has(at.reason._tag)
     at = "cause" in at ? at.cause : undefined
   }
   return false
@@ -645,11 +646,15 @@ export type OfferWrite =
 // A write of a logged event after its pages and their `message` events
 // (`Logged`): the end of a turn with its `end` event (`endTurn`: the rule
 // `endTurn` of rules.ts closes a turn that runs; a turn that has ended
-// stays as it is, and the event is written), the end of a program's call
+// stays as it is, and the event is written), and, with `next`, the next
+// turn when a message waits: when the chat has a message of the kind `user`
+// or `work` after its `taken`, a new turn (`TurnStart`) whose first message
+// is the first of them, with its `start` event, so that no message is left
+// between two turns (`next` goes with the last of `then`), the end of a program's call
 // (`endCall`), a turn's item (`addTurnItem`), the usage of a request
 // (`addUsage`), or a note's own write (`NoteWrite`).
 export type Then =
-  | { readonly _tag: "endTurn"; readonly turn: number; readonly status: "done" | "stopped" | "failed"; readonly why: string | null }
+  | { readonly _tag: "endTurn"; readonly turn: number; readonly status: "done" | "stopped" | "failed"; readonly why: string | null; readonly next?: TurnStart | undefined }
   | { readonly _tag: "endCall"; readonly call: number; readonly end: CallEnd }
   | { readonly _tag: "addTurnItem"; readonly turn: number; readonly kind: "user" | "turn" | "back"; readonly body: string }
   | { readonly _tag: "addUsage"; readonly usage: NewUsage }
@@ -701,7 +706,7 @@ export interface Change {
 
 // What a `commit` wrote: the pages as written, the numbers of the events
 // that it wrote, in their order (`logged`: each page's `message`, then a
-// turn's `end`; `accepted`: the `accepted`, then the turn's `start`;
+// turn's `end`, then the `start` of its `next`; `accepted`: the `accepted`, then the turn's `start`;
 // `offered`: each page's `message`, then the turn's `start`), and the turn
 // that it started, if any.
 export interface Committed {
@@ -985,7 +990,11 @@ export class Store extends Context.Service<Store, Reading & {
 
 // The chats of a deployment, in one database. A tenant and a chat are their
 // UUIDs, as text (8-4-4-4-12); a chat is found only by its tenant and its
-// UUID. `make` makes the chat `chat` of `tenant`, with its first pick, and
+// UUID. `running` gives the chats that a new process has to go on with:
+// each with a turn of its own that still runs (`running`), with the count
+// of the launches that a crash ended since that turn began, one that is
+// still open counted too (`Running`). It reads the running turns by their
+// index, and no other turn. `make` makes the chat `chat` of `tenant`, with its first pick, and
 // gives the chat's UUID as the store writes it (lower case); it makes the
 // tenant's row when it is not there. The caller chooses the UUID, so it can
 // ask again when an answer was lost: the same tenant, UUID and pick give the
@@ -1001,7 +1010,15 @@ export class Chats extends Context.Service<Chats, {
   make(tenant: string, chat: string, pick: Pick): Effect.Effect<string, ChatTaken | StoreError>
   store(tenant: string, chat: string, launch: LaunchInput): Effect.Effect<typeof Store.Service, NoChat | LaunchLive | StoreError, Scope.Scope>
   reads(tenant: string, chat: string): Effect.Effect<Reading, NoChat | StoreError>
+  running(): Effect.Effect<Array<Running>, StoreError>
 }>()("everchat/store/Chats") {}
+
+// A chat with a turn that still runs (`Chats.running`).
+export interface Running {
+  readonly tenant: string
+  readonly chat: string
+  readonly crashes: number
+}
 
 export interface Options {
   readonly launch: LaunchInput

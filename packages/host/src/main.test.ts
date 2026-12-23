@@ -254,6 +254,33 @@ test("the guide of a deployment: no example gives a secret in a command's argume
   expect(idle).toBeLessThan(188)
 })
 
+// The guide's own text of the step, run by a shell with an `openssl` and a
+// `mariadb` of the test: the client's only writes down what it gets.
+test("the guide of a deployment: its step for the user's password stops at the first step that fails, with no file and no run of the client; a file user.sql that is there is not written and not run; a run that passes gives the client the statement, from a file that only its owner can read", () => {
+  const guide = fs.readFileSync(path.join(import.meta.dir, "../../../docs/deploy.md"), "utf8")
+  const steps = [...guide.matchAll(/```sh\n([\s\S]*?)```/g)].map((block) => block[1]!).filter((block) => block.includes("create user"))
+  expect(steps.length).toBe(1)
+  const password = "0123456789abcdef".repeat(3)
+  const step = (openssl: string, given: string | null = null) => {
+    const at = fs.mkdtempSync(path.join(os.tmpdir(), "step-"))
+    const program = (name: string, text: string) => fs.writeFileSync(path.join(at, name), `#!/bin/sh\n${text}\n`, { mode: 0o755 })
+    program("openssl", openssl)
+    program("mariadb", "cat > ran")
+    const file = path.join(at, "user.sql")
+    if (given !== null) fs.writeFileSync(file, given, { mode: 0o644 })
+    const ran = Bun.spawnSync(["bash", "-c", steps[0]!], { cwd: at, env: { PATH: `${at}:${process.env.PATH}` } })
+    const read = (name: string) => (fs.existsSync(path.join(at, name)) ? fs.readFileSync(path.join(at, name), "utf8") : null)
+    return { passed: ran.exitCode === 0, file: read("user.sql"), ran: read("ran"), mode: fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : null }
+  }
+  const nothing = { passed: false, file: null, ran: null, mode: null }
+  expect(step("exit 1")).toEqual(nothing)
+  expect(step(`echo ${password}; exit 1`)).toEqual(nothing)
+  expect(step("exit 0")).toEqual(nothing)
+  expect(step(`echo ${password}`, "an old file")).toEqual({ passed: false, file: "an old file", ran: null, mode: 0o644 })
+  const statement = `create user 'everchat'@'%' identified by '${password}' require ssl;\n`
+  expect(step(`[ "$*" = "rand -hex 24" ] && echo ${password}`)).toEqual({ passed: true, file: statement, ran: statement, mode: 0o600 })
+})
+
 // The entry as a process, with `args`: its code and what it printed.
 const run = async (args: ReadonlyArray<string>, env: Record<string, string> = {}) => {
   const proc = Bun.spawn([process.execPath, path.join(import.meta.dir, "main.ts"), ...args], {

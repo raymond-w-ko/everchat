@@ -433,6 +433,90 @@ export const storeCases2 = (harness: Harness) => {
     expect((await eventRows(file)).map((row) => row.n)).toEqual([1])
   })
 
+  // A turn's end with the next turn (`endTurn`, `next`), and what a new
+  // process goes on with (`Chats.running`)
+  // --------------------------------------------------------------------
+
+  const ends = (turn: number, next: { readonly head: string; readonly steps?: number; readonly tokens?: number }) =>
+    change({ event: { _tag: "logged", then: [{ _tag: "endTurn", turn, status: "done", why: null, next }] } })
+
+  test("commit of a turn's end with its next turn: the first message of the kinds user and work after the chat's taken starts it, with its head, ceiling and start event, after the end's; with none of them after it, only the turn ends", async () => {
+    const file = h.newFile()
+    const got = await h.withStore(file, Effect.gen(function*() {
+      const store = yield* Store
+      // Page 0 is taken in; 1 to 3 are of the kinds that start no turn.
+      yield* append(store, [{ kind: "user", text: "one" }, { kind: "asst", text: "two" }, { kind: "note", text: "three" }, { kind: "wake", text: "four" }])
+      const first = yield* startTurn(store, { head: "{}", firstMsg: 0 })
+      yield* store.takeIn(first.id, "{}", 0)
+      const none = yield* store.commit(ends(first.id, { head: "{\"next\":0}" }))
+      // Then a report of an agent, and a message of the person after it.
+      const second = yield* startTurn(store, { head: "{}", firstMsg: 3 })
+      yield* append(store, [{ kind: "work", text: "five" }, { kind: "user", text: "six" }])
+      const work = yield* store.commit(ends(second.id, { head: "{\"next\":1}", steps: 20, tokens: 100 }))
+      // The report is taken in, and the person's message is not.
+      yield* store.takeIn(work.turn!.id, "{}", 4)
+      const user = yield* store.commit(ends(work.turn!.id, { head: "{}" }))
+      const turns = (yield* store.turns(null, 10)).map((turn) => [turn.id, turn.status, turn.firstMsg, turn.steps, turn.tokens])
+      return { none: [none.turn, none.events], work: [work.turn?.id, work.turn?.head, work.events], user: [user.turn?.id, user.events], turns }
+    }))
+    expect(got).toEqual({
+      none: [null, [2]],
+      work: [3, "{\"next\":1}", [4, 5]],
+      user: [4, [6, 7]],
+      turns: [[4, "running", 5, null, null], [3, "done", 4, 20, 100], [2, "done", 3, null, null], [1, "done", 0, null, null]]
+    })
+    expect((await eventRows(file)).map((row) => [row["type"], row["turn"]])).toEqual([["start", 1], ["end", 1], ["start", 2], ["end", 2], ["start", 3], ["end", 3], ["start", 4]])
+  })
+
+  test("commit of a turn's end with a next turn whose ceiling is refused: StoreError, and the turn runs as before", async () => {
+    const file = h.newFile()
+    const got = await h.withStore(file, Effect.gen(function*() {
+      const store = yield* Store
+      yield* append(store, [{ kind: "user", text: "one" }])
+      const { id } = yield* startTurn(store, { head: "{}", firstMsg: 0 })
+      const refused = yield* Effect.flip(store.commit(ends(id, { head: "{}", steps: 20 })))
+      return { refused: [refused instanceof StoreError, refused.op], turns: (yield* store.turns(null, 10)).map((turn) => [turn.id, turn.status]), seq: (yield* store.chat).seq }
+    }))
+    expect(got).toEqual({ refused: [true, "startTurn"], turns: [[1, "running"]], seq: 1 })
+  })
+
+  test("Chats.running: the chats of every tenant with a turn that runs, in the order of their making, each with its launches since that turn began that a crash ended or that are still open; no chat whose turns ended, and none with no turn", async () => {
+    const file = h.newFile()
+    const names = await h.withChats(file, Effect.gen(function*() {
+      const chats = yield* Chats
+      const made: Array<string> = []
+      for (const tenant of [TENANT_A, TENANT_A, TENANT_B, TENANT_B]) made.push(yield* chats.make(tenant, crypto.randomUUID(), PICK))
+      expect(yield* chats.running()).toEqual([])
+      const [a, over, b] = made as [string, string, string]
+      // One launch of a chat, from its start to its end.
+      const launched = (tenant: string, chat: string, effect: (store: typeof Store.Service) => Effect.Effect<unknown, StoreError>) =>
+        Effect.scoped(Effect.flatMap(chats.store(tenant, chat, LAUNCH), effect))
+      const begins = (store: typeof Store.Service) => startTurn(store, { head: "{}", firstMsg: 0 })
+      // A's first chat: a launch before its turn's, the turn's, and three
+      // after it.
+      yield* launched(TENANT_A, a, () => Effect.void)
+      yield* launched(TENANT_A, a, begins)
+      for (const _ of [1, 2, 3]) yield* launched(TENANT_A, a, () => Effect.void)
+      yield* launched(TENANT_A, over, (store) => Effect.flatMap(begins(store), (turn) => endTurn(store, turn.id, "done")))
+      yield* launched(TENANT_B, b, begins)
+      return { a, b }
+    }))
+    const running = () => h.withChats(file, Effect.flatMap(Chats, (chats) => chats.running()))
+    const of = (a: number, b: number) => [{ tenant: TENANT_A, chat: names.a, crashes: a }, { tenant: TENANT_B, chat: names.b, crashes: b }]
+    // Each launch ended as it should.
+    expect(await running()).toEqual(of(0, 0))
+    const crashed = (chat: string, n: number, how: string) => h.write(file, `update everchat_launch set ${how} where n = ? and chat = (select id from everchat_chat where hex(uuid) = ?)`, [n, chat.replaceAll("-", "").toUpperCase()])
+    // The launch before the turn's does not count; the turn's own does, and
+    // one that is still open: its process may have died.
+    await crashed(names.a, 1, "why = 'crash'")
+    expect(await running()).toEqual(of(0, 0))
+    await crashed(names.a, 2, "why = 'crash'")
+    await crashed(names.a, 5, "why = null, ended = null")
+    expect(await running()).toEqual(of(2, 0))
+    await crashed(names.b, 1, "why = 'crash'")
+    expect(await running()).toEqual(of(2, 1))
+  })
+
   // The events, read again
   // ----------------------
 

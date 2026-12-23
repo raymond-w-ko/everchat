@@ -121,30 +121,34 @@ test("a turn that failed leaves its note in the output, and the exit code is 1",
   expect(launches(at.file).map((one) => [one.ended !== null, one.why])).toEqual([[true, "exit"]])
 })
 
-// Three starts of the program: alone 2,479 to 5,974 ms (median 3,652, 10 runs, load near 35 on 30 cores).
-test("the turn loop stops for a fault of the store: the program ends with the reason and exit code 1, reads no line more, and the next launch goes on with the turn", async () => {
-  const at = place()
-  let broken = true
-  const server = fake((n) => {
-    if (broken) {
-      broken = false
-      const db = new Database(at.file)
-      db.run("alter table everchat_usage rename to away")
-      db.close()
-    }
-    return text("Answer " + n + ".")
+// Two lines, whose second one is not read, and one line alone, where the
+// input ends while the turn runs.
+for (const [lines, given] of [["two lines", "first\nsecond\n"], ["one line", "first\n"]] as const) {
+  test(`the turn loop stops for a fault of the store, ${lines} given: the program ends with the reason and exit code 1, reads no line more, and the next launch goes on with the turn`, async () => {
+    const at = place()
+    let broken = true
+    const server = fake((n) => {
+      if (broken) {
+        broken = false
+        const db = new Database(at.file)
+        db.run("alter table everchat_usage rename to away")
+        db.close()
+      }
+      return text("Answer " + n + ".")
+    })
+    const ran = await run(at, server.address, given)
+    expect({ out: ran.out, code: ran.code, lines: ran.err.trim().split("\n").length }).toEqual({ out: "› first\n", code: 1, lines: 1 })
+    expect(ran.err).toStartWith("everchat: the database failed (")
+    expect(server.bodies.length).toBe(1)
+    const db = new Database(at.file)
+    db.run("alter table away rename to everchat_usage")
+    db.close()
+    expect(await run(at, server.address, "")).toEqual({ out: "Answer 2.\n", err: "", code: 0 })
+    expect(messages(at.file)).toEqual([{ kind: "user", text: "first" }, { kind: "asst", text: "Answer 2." }])
   })
-  const ran = await run(at, server.address, "first\nsecond\n")
-  expect({ out: ran.out, code: ran.code, lines: ran.err.trim().split("\n").length }).toEqual({ out: "› first\n", code: 1, lines: 1 })
-  expect(ran.err).toStartWith("everchat: the database failed (")
-  expect(server.bodies.length).toBe(1)
-  const db = new Database(at.file)
-  db.run("alter table away rename to everchat_usage")
-  db.close()
-  expect(await run(at, server.address, "")).toEqual({ out: "Answer 2.\n", err: "", code: 0 })
-  expect(messages(at.file)).toEqual([{ kind: "user", text: "first" }, { kind: "asst", text: "Answer 2." }])
-})
+}
 
+// Three starts of the program: alone 2,479 to 5,974 ms (median 3,652, 10 runs, load near 35 on 30 cores).
 test("an empty standard input sends nothing, and a launch writes nothing of the log from before it", async () => {
   const at = place()
   const server = fake(() => text("Hello."))

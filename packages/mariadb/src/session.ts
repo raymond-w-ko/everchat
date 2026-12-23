@@ -102,15 +102,18 @@ export const SESSION = `set session sql_mode = '${SQL_MODE}', sql_quote_show_cre
 
 // The bounds of a session, in whole seconds: on a transaction that waits
 // with no statement (`idle`), and on a statement's wait for a lock (`lock`;
-// none: the server's own, 50 s by default).
+// none: the server's own, 50 s for a row and a day for a table by default).
 export interface Bounds {
   readonly idle: number
   readonly lock?: number | undefined
 }
 
 // The text that sets a connection's session with `bounds`: `SESSION`, then
-// `idle_transaction_timeout`, then `innodb_lock_wait_timeout`. A statement
-// that waits past `lock` fails with 1205, and its write is rolled back.
+// `idle_transaction_timeout`, then `innodb_lock_wait_timeout`, for a row's
+// lock, and `lock_wait_timeout`, for a table's (`lock tables`, an `alter
+// table` of an administrator that copies the table or waits its turn). A
+// statement that waits past `lock` for either fails with 1205, and its write
+// is rolled back.
 // `idle`: the server ends the connection (and so rolls its transaction
 // back) when a transaction waits that long with no statement: a process
 // that stopped inside a write (a pause, a frozen machine) then holds the
@@ -121,7 +124,7 @@ export interface Bounds {
 export const sessionText = (bounds: Bounds | undefined): string =>
   bounds === undefined
     ? SESSION
-    : `${SESSION}; set session idle_transaction_timeout = ${bounds.idle}` + (bounds.lock === undefined ? "" : `, innodb_lock_wait_timeout = ${bounds.lock}`)
+    : `${SESSION}; set session idle_transaction_timeout = ${bounds.idle}` + (bounds.lock === undefined ? "" : `, innodb_lock_wait_timeout = ${bounds.lock}, lock_wait_timeout = ${bounds.lock}`)
 
 // The server's errors whose reason is a `ConstraintError`.
 export const CONSTRAINTS: ReadonlySet<number> = new Set([1451, 1452, 4025])

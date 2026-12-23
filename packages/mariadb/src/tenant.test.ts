@@ -30,6 +30,11 @@
 //   the chat fails as busy after the session's bound on a wait for a lock
 //   (`lockOf` of `./lease.ts`), so the renew passes, the lease is kept past
 //   its time, and another tenant's writes go on.
+// - A table that another session holds (`lock tables`, as a change of the
+//   schema does) for longer than the lease's time: the same, for a write
+//   into it, by the same bound (`lock_wait_timeout`); the lease is kept, and
+//   the write passes once the table is free, and after an `alter table`
+//   that the store's connections did not know of.
 // - A place is made one time (the harness's head): eight calls of the
 //   harness at once on a fresh place, none of which writes a row of the
 //   store (the contract's `copy` is of a place that no store has open),
@@ -322,6 +327,44 @@ for (const server of PATHS) {
       expect(got.writes).toBeGreaterThan(5)
       expect(got.after).toContain("the chat is not there")
       expect(got.lost).toBe(false)
+    }, SLOW)
+
+    test("a table that another session holds with `lock tables` for longer than the lease's time: each write into it fails as busy after the session's bound, so does one into a table that refers to it, the lease is kept, and the write passes once the table is free, and after a change of the table", async () => {
+      const place = await harness.copy(both.file)
+      const timing = { time: 3_000, renew: 300, wait: 100 }
+      await started!.query(`use ${place}; update everchat_lease set until = 0, stage = '${STAGE}' where id = 1`)
+      const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+        const options = { socket: started!.socket, user: USER, password: Redacted.make(PASSWORD), schema: place }
+        const context = yield* (yield* checkedStore(options, texts(), STAGE, timing)).take()
+        const lease = Context.get(context, Lease)
+        const store = yield* Context.get(context, Chats).store(TENANT_A, both.a, launchOf("one"))
+        const sql = Context.get(yield* Layer.build(session({ socket: started!.socket, user: "root", schema: place, pool: 1 })), SqlClient.SqlClient)
+        const root = yield* sql.reserve
+        yield* root.executeUnprepared("lock tables everchat_chat write", [], undefined)
+        const from = Date.now()
+        const waits: Array<string> = []
+        const took: Array<number> = []
+        while (Date.now() - from < timing.time + 1_500) {
+          const at = Date.now()
+          const exit = yield* Effect.exit(Effect.timeout(store.setDraft("into the held table"), timing.time))
+          took.push(Date.now() - at)
+          waits.push(Exit.isSuccess(exit) ? "written" : unreached(Cause.squash(exit.cause)) ? "busy" : causes(Cause.squash(exit.cause)))
+        }
+        // A row whose reference is to the held table.
+        const refers = unreached(yield* Effect.flip(store.addDiagnostics([{ level: "info", source: "test", text: "not written", created: 1 }])))
+        yield* root.executeUnprepared("unlock tables", [], undefined)
+        yield* store.setDraft("after it")
+        // A change of the schema under the store that serves (an index and
+        // a column more, as a release may bring): it goes on.
+        yield* root.executeUnprepared("alter table everchat_chat add column later bigint null, add index later (later)", [], undefined)
+        yield* store.setDraft("after the change")
+        return { waits, refers, longest: Math.max(...took), draft: (yield* store.chat).draft, lost: yield* Effect.map(Effect.timeoutOption(lease.lost, 0), (one) => one._tag === "Some") }
+      })))
+      expect(got.waits.length).toBeGreaterThan(1)
+      expect(new Set(got.waits)).toEqual(new Set(["busy"]))
+      // The bound is 1 s (`lockOf`); with none, a write waits until the end.
+      expect(got.longest).toBeLessThan(timing.time)
+      expect({ refers: got.refers, draft: got.draft, lost: got.lost }).toEqual({ refers: true, draft: "after the change", lost: false })
     }, SLOW)
 
     test("a place is made one time: eight calls at once on a fresh place (rows, write, withChats and copy among them, none that writes a row of the store) each pass, and the server has one schema of that name, with the seed's rows one time, and the copy has the place's rows", async () => {

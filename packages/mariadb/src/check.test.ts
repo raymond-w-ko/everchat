@@ -119,7 +119,7 @@ test("a column moved: the one line at another place, and no other", () => {
 
 test("a key missing: the file's key that the server lacks", () => {
   const key = lineOf("everchat_turn", "KEY `everchat_turn_running`")
-  const server = swap(shown("everchat_turn"), "  KEY `everchat_turn_running` (`chat`,`status`),\n", "")
+  const server = swap(shown("everchat_turn"), "  KEY `everchat_turn_running` (`status`,`chat`),\n", "")
   expect(compare("everchat_turn", FILES.everchat_turn, server)).toEqual([
     { _tag: "Line", table: "everchat_turn", change: "lacks", line: "key", name: "everchat_turn_running", at: key.at, file: key.text, server: null }
   ])
@@ -127,9 +127,9 @@ test("a key missing: the file's key that the server lacks", () => {
 
 test("a key's columns changed: the key of both with another text", () => {
   const key = lineOf("everchat_turn", "KEY `everchat_turn_running`")
-  const server = swap(shown("everchat_turn"), "KEY `everchat_turn_running` (`chat`,`status`)", "KEY `everchat_turn_running` (`status`,`chat`)")
+  const server = swap(shown("everchat_turn"), "KEY `everchat_turn_running` (`status`,`chat`)", "KEY `everchat_turn_running` (`chat`,`status`)")
   expect(compare("everchat_turn", FILES.everchat_turn, server)).toEqual([
-    { _tag: "Line", table: "everchat_turn", change: "other", line: "key", name: "everchat_turn_running", at: key.at, file: key.text, server: "KEY `everchat_turn_running` (`status`,`chat`)" }
+    { _tag: "Line", table: "everchat_turn", change: "other", line: "key", name: "everchat_turn_running", at: key.at, file: key.text, server: "KEY `everchat_turn_running` (`chat`,`status`)" }
   ])
 })
 

@@ -1215,6 +1215,32 @@ test("expireApprovals: the select of the candidates searches the index everchat_
   }
 })
 
+// The plan of the host's start (`Chats.running`), as above: the turns that
+// run are found by the index (status, chat), so the turns that ended are not
+// visited, however many the database has.
+test("Chats.running: the select searches the index everchat_turn_running by the status, and reads the whole of no table", async () => {
+  const file = newFile()
+  await withStore(file, Effect.void)
+  const ran: Array<string> = []
+  const heard: Statement.Transformer = (statement) =>
+    Effect.sync(() => {
+      ran.push(statement.compile()[0])
+      return statement
+    })
+  await harness.withChats(file, Effect.gen(function*() {
+    yield* (yield* Chats).running().pipe(Effect.provideService(Statement.CurrentTransformer, heard))
+  }))
+  expect(ran.length).toBe(1)
+  const db = new Sqlite(file, { readonly: true })
+  try {
+    const plan = db.query<{ detail: string }, []>("explain query plan " + ran[0]!).all().map((step) => step.detail)
+    expect(plan).toContain("SEARCH everchat_turn USING INDEX everchat_turn_running (status=?)")
+    expect(plan.filter((step) => step.startsWith("SCAN") && step !== "SCAN r")).toEqual([])
+  } finally {
+    db.close()
+  }
+})
+
 // The dialect and the writes
 // --------------------------
 

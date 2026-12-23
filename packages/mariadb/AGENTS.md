@@ -309,7 +309,7 @@ rule and the closed list of the processes that it starts.
 
 ## The schema's files
 
-The schema of the store on MariaDB at the mark 10 (`docs/schema.html`) is
+The schema of the store on MariaDB at the mark 11 (`docs/schema.html`) is
 a set of files at the root of the repository, not in the package. The
 files of the tables are made: one description of the tables in TypeScript
 (`packages/core/src/tables.ts`, the entry `@everchat/core/tables`) makes
@@ -463,8 +463,8 @@ layer holds what MariaDB's driver does otherwise. Its rules:
   later try may pass. Errors 1213 (`DeadlockError`), 1205
   (`LockTimeoutError`) and each other keep the driver's class, their `errno`
   readable in the same place. `unreached` of `@everchat/core/store` reads the
-  classes `ConnectionError` and `LockTimeoutError`, and a host then answers
-  `503 busy` and not `500`.
+  classes `ConnectionError`, `LockTimeoutError` and `DeadlockError`, and a
+  host then answers `503 busy` and not `500`.
 - **The end of a transaction (R18).** A write of the store is flat: its
   statements one after another in one fiber, no savepoint, and none after
   a failure (`packages/sqlite/AGENTS.md`, "The flat writes"). A
@@ -799,7 +799,8 @@ server on a disk is slower.
 The cases: `src/tenant.test.ts` (every table empty of what goes; every
 other row of every table as before; a UUID that is not there, a text that
 is no UUID, no variable; a user with those rights only; which writes
-wait; the lease kept through a deletion that is longer than its time), and the hosted entry's (a chat
+wait; the lease kept through a deletion that is longer than its time, and
+through a table held by `lock tables` for as long), and the hosted entry's (a chat
 and a tenant deleted while the host has the chat loaded, with a turn in
 flight and a socket open).
 
@@ -909,11 +910,16 @@ process of a rolling deploy, which must wait for the lease instead.
 `innodb_lock_wait_timeout` to `lockOf(time)`, a tenth of the lease's time in
 whole seconds, 1 at least (3 s for 30 s): a write that waits longer for a
 lock fails with 1205, is rolled back, and gives the fence's shared lock back.
+`lock_wait_timeout` has the same value, for the lock of a table (`lock
+tables`, or an `alter table` that holds it): the server's own is a day, and
+it fails with 1205 too.
 Without it, one write that waits (into a chat that an administrator deletes)
 holds back the renew, and the renew holds back every later fence, until the
 lease is lost. The bound is that of one statement's wait, so a lease of a few
 seconds (a test's) has less room. The lease's own connection has no such
-bound: a renew that waits keeps its place behind the write.
+bound: a renew that waits keeps its place behind the write. So a change of
+the table `everchat_lease` itself that holds it past the lease's time ends the
+host.
 
 What the lease does not do: it does not take back a request that a turn
 sent to a vendor before the loss. A holder that stopped inside a write
@@ -1034,6 +1040,8 @@ server, as the store's user, with a fake vendor on this machine, over HTTP
   with code 1;
 - a take waits for a write in flight; the writes of two chats run at the
   same time under one lease;
+- a turn in flight at a SIGTERM and at a SIGKILL: the second host goes on
+  with it at its start, and gives its one reply with no new send;
 - the hand-over at SIGTERM: the second serves within 2 s of the signal;
   a drain that waits on the store ends at its bound (the lease's time):
   the first ends its statement on the server and releases the lease, and

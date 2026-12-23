@@ -298,7 +298,7 @@ export const TABLES = [
     ],
     primary: ["chat", "n"],
     unique: [],
-    indexes: [{ name: "everchat_turn_running", columns: ["chat", "status"] }],
+    indexes: [{ name: "everchat_turn_running", columns: ["status", "chat"] }],
     references: [TO_CHAT, TO_PICK("pick"), inChat("head", "everchat_head"), inChat("launch", "everchat_launch")],
     deletes: "yes",
     rowid: true

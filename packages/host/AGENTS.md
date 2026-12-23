@@ -25,7 +25,8 @@ every file, and says why the package is there ("Be modular").
 - `Dockerfile` and `.dockerignore`, at the root: the container image ("The
   container image"). `docs/deploy.md`: the guide for the administrator of a
   deployment; `src/main.test.ts` reads its example of the config and its
-  order of the tables.
+  order of the tables, and runs its step for the user's password with an
+  `openssl` and a client of its own.
 - `packages/host/tests/certs.ts`: a certificate authority and its server
   certificates for the cases over TLS, made in the process, so that no key
   is in the repository and no `openssl` is needed.
@@ -36,9 +37,10 @@ every file, and says why the package is there ("Be modular").
   processes on one schema (the second waits for the lease, says so once,
   and gives no request to a route; after a SIGKILL of the first it takes the lease and
   closes the dead launch as a crash); a host paused (SIGSTOP) past its
-  lease with a turn in flight (a second takes it at epoch 2 and writes;
-  the first resumes, writes nothing more, its unload included, and exits
-  with code 1); a take that waits for a write in flight (root holds the
+  lease with a turn in flight (a second takes it at epoch 2, goes on with
+  the turn at its start and writes; the first resumes, writes nothing more,
+  its unload included, and exits with code 1); a turn in flight at a
+  SIGTERM and at a SIGKILL (the second gives its one reply with no send); a take that waits for a write in flight (root holds the
   chat's row inside the write, after the fence); the writes of two chats
   at the same time; the hand-over at SIGTERM (the second serves within
   2 s of the signal, both launches end as `exit`, the lease released); a
@@ -200,6 +202,9 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   chat. The host unloads the chat and loads it again by itself once the
   database answers, so the turn goes on with no new message
   (`docs/host.md`, section 2, "A loop that stopped").
+- A turn that the end of the last process cut (a deploy, a crash) goes on
+  at the start of the next one, once it holds the lease (section 2, "The
+  turns that the last process left").
 
 ## The container image
 

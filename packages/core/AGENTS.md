@@ -116,9 +116,18 @@ launch, and its row stays running. From then on `Turns.stopped` gives the
 fault, and `say` and `ready` fail with it before they write, so no second
 turn starts beside the one that runs; a key that the chat has still gives
 `repeat`. The owner builds the stack again over the store, which goes on
-with the turn; and with a message that came too late for a turn that ended
-well, when the turn of that message could not be written. A host does it by
-itself (`docs/host.md`, section 2, "A loop that stopped").
+with the turn. `Turns.progress` says what the launch did (a request sent
+since the last step was written, a step, a turn's end), so that the owner
+can bound the requests that it repeats. A host does it by itself
+(`docs/host.md`, section 2, "A loop that stopped").
+
+At each commit, a message that is not answered has a turn that runs: a
+turn's end and the next turn of a message that waits are one transaction
+(`endTurn` with `next`), under the loop's lock. So a new process finds all
+that it has to go on with in the turns that run: `Chats.running` gives
+their chats, of every tenant, each with the count of the crashes since the
+turn began (`docs/host.md`, section 2, "The turns that the last process
+left").
 
 ## The store's writes: one event, one flat transaction
 
@@ -131,8 +140,8 @@ passes an effect into a transaction; there is no `transaction` member.
   to `commit` (`Change`, with `Logged`: `logged` and its `Then` writes,
   `accepted`, `offered`); a note's write is a `NoteWrite`, a source's an
   `OfferWrite`. The other writes of more than one step have their own
-  member: `beginTurn` (the turn that a waiting message starts, with its
-  `start`), `startProgram` (a program's call, with its `call` event) and
+  member: `beginTurn` (a turn with its `start`; only tests call it, to set
+  a chat up), `startProgram` (a program's call, with its `call` event) and
   `takeIn` (a turn's item of the person's messages, with `taken`).
 - Nothing of a caller runs inside the transaction: no fork, no stream, no
   side effect. A publish goes after the commit (the memory's `then`, the

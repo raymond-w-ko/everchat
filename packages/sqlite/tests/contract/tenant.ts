@@ -842,6 +842,14 @@ const WRITES: { readonly [K in Write]: (s: StoreService) => Calls } & { readonly
     s.beginTurn({ head: "{\"a\":10}", steps: 3 }, 6)
   ],
   "commit of a turn's end": (s) => [endTurn(s, 1, "done"), endTurn(s, 2, "failed", "by A")],
+  // The next turn of the first message that waits in A: with every message
+  // taken in, none, although the other chats' wait; then A's own.
+  "commit of a turn's end with its next turn": (s) => [
+    s.takeIn(1, "every message of A", 1_000),
+    s.commit(change({ event: { _tag: "logged", then: [{ _tag: "endTurn", turn: 1, status: "done", why: null, next: { head: "{\"a\":\"next\"}" } }] } })),
+    s.takeIn(2, "the first two messages of A", 1),
+    s.commit(change({ event: { _tag: "logged", then: [{ _tag: "endTurn", turn: 2, status: "done", why: null, next: { head: "{\"a\":\"next\"}" } }] } }))
+  ],
   addTurnItem: (s) => [s.addTurnItem(1, "back", "a new item"), s.addTurnItem(2, "user", "a new item")],
   startCall: (s) => [
     s.startCall({ turn: 1, vendorId: "b v1", fn: "run", input: "a new program" }),
@@ -1181,8 +1189,10 @@ export const tenantCases = (harness: Harness) => {
     // The members that take a row's number: each case names a member.
     expect(Object.values(ROWS).map((row) => row.member).filter((member) => !members.store.includes(member))).toEqual([])
     // The tag's members: `make` builds the file, `store` and `reads` have
-    // the test of the tag (below), and each case above.
-    expect(members.chats).toEqual(["make", "reads", "store"])
+    // the test of the tag (below), and each case above. `running` reads
+    // every tenant by its meaning (the host's start), and its answer names
+    // each chat's tenant: its cases are the store's (store2.ts).
+    expect(members.chats).toEqual(["make", "reads", "running", "store"])
   })
 
   // The file

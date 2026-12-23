@@ -86,6 +86,7 @@ interface Spy {
 }
 const spied = (real: typeof Chats.Service, spy: Spy) =>
   Chats.of({
+    running: () => real.running(),
     make: real.make,
     store: real.store,
     reads: (tenant, chat) =>

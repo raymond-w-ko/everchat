@@ -33,9 +33,9 @@
 //   held reply is let go and A resumes (SIGCONT): A says that the lease is
 //   lost and exits with code 1, and A writes nothing after B's take: no
 //   reply of its turn, no end of its turn, no end of its launch (the
-//   unload's write is refused too), no diagnostic; the chat's rows are
-//   those of before the pause. Then B loads that chat, and closes A's
-//   launch as a crash.
+//   unload's write is refused too), no diagnostic. B's start loaded that
+//   chat by itself: it closed A's launch as a crash, and gave the turn's
+//   reply; the chat's rows are the same after A's resume.
 // - A takeover waits for a write in flight: root holds a chat's row; A's
 //   write of a message passes the fence and waits for the row; root's end
 //   of A's lease (an update of the lease's row) waits behind A's write
@@ -44,7 +44,7 @@
 //   (its answer `200`, with its turn's start, in one commit), then the
 //   lease ends, then B takes it (epoch 2); A writes nothing more (no
 //   reply, no end of its turn or of its launch), says that the lease is
-//   lost, and exits with code 1.
+//   lost, and exits with code 1; B gives the reply.
 // - Different chats at the same time under one lease: root holds the row
 //   of one chat; A's message into it waits, while A's message into another
 //   chat commits (`200`); root lets the row go, and the first commits.
@@ -53,6 +53,10 @@
 //   the lease released; B takes it within 2 s of the signal (epoch 2),
 //   and serves:
 //   the key again gives `repeat`, and a new message its turn.
+// - A deploy and a crash with a turn in flight: A's turn waits for the
+//   vendor's reply, B for the lease; A is ended by SIGTERM, or by SIGKILL;
+//   B goes on with the turn at its start, with no send: one reply, one
+//   `accepted`, and two requests to the vendor.
 // - A drain at SIGTERM that waits on the store: root holds the rows of six
 //   chats; A's unload of each (its launch's end) waits 1 s; at the bound (the
 //   lease's time from the signal) A ends its connection on the server,
@@ -202,7 +206,7 @@ const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
 // The fake vendor: each request gets a reply of text, in OpenAI's frames:
 // the answer to the newest of the cases' messages (`MESSAGES`) in the
 // request, so that each reply's text is known before the case runs.
-const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the refused message"]
+const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the refused message", "the deploy's message", "the crash's message"]
 const answerTo = (body: string): string => {
   const newest = MESSAGES.map((said) => ({ said, at: body.lastIndexOf(said) })).filter((one) => one.at >= 0).sort((x, y) => y.at - x.at)[0]
   return newest === undefined ? "no message of the cases" : `the answer to ${newest.said}`
@@ -227,7 +231,7 @@ const reply = (said: string) => [
 // `held(said).release()`.
 const REFUSED = "the refused message"
 const GATEWAY_KEY = "test-key"
-const HELD = ["the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message"]
+const HELD = ["the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the deploy's message", "the crash's message"]
 const vendor = () => {
   const holds = new Map(HELD.map((said) => [`the answer to ${said}`, { arrived: Promise.withResolvers<void>(), released: Promise.withResolvers<void>(), came: false }]))
   // Each request's chat (`X-Session-ID`) and body, in their order.
@@ -782,7 +786,7 @@ for (const server of PATHS) {
       expect(await launchesOf(at)).toEqual(["1 crash", "2 exit"])
     }, SLOW)
 
-    test("A paused past its lease with a turn in flight: B takes it (epoch 2) and writes; A resumes, says that the lease is lost, exits with code 1, and writes nothing after B's take: no reply, no end of its turn or its launch; then B closes A's launch as a crash", async () => {
+    test("A paused past its lease with a turn in flight: B takes it (epoch 2) and writes; A resumes, says that the lease is lost, exits with code 1, and writes nothing after B's take: no reply, no end of its turn or its launch; B gives the turn's one reply at its start, with no send, and closes A's launch as a crash", async () => {
       const at = await place()
       const tenant = crypto.randomUUID()
       const [chat, other] = await chatsOf(at, tenant, 2)
@@ -804,8 +808,13 @@ for (const server of PATHS) {
       // B writes: a message into the other chat, and its turn.
       expect(await send(served, other!, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
       await ended(served, other!, auth, 1)
-      const atTake = await rowsOf(at, chat!)
-      expect(atTake).toEqual(["msg 0 1 the held message", "turn 1 1 running", "launch 1 open"])
+      // B's start went on with the turn that A left, with no send: its
+      // reply is B's, and A's launch is closed as a crash by the holder.
+      await ended(served, chat!, auth, 1)
+      // B's own line of its work comes when it comes: it is left out.
+      const rows = async () => (await rowsOf(at, chat!)).filter((line) => !line.startsWith("log 2 "))
+      const atTake = await rows()
+      expect(atTake).toEqual(["msg 0 1 the held message", "msg 1 2 the answer to the held message", "turn 1 1 done", "launch 1 crash", "launch 2 open"])
 
       // The held reply goes, and A resumes: its turn's writes, its
       // unload's and its diagnostics' are refused.
@@ -813,12 +822,9 @@ for (const server of PATHS) {
       a.proc.kill("SIGCONT")
       expect(await within(a.exited, 15_000)).toBe(1)
       expect([lostLine(1, "no renew passed before its end"), lostLine(1, "a renew found it taken or ended"), lostLine(1, "a write found it taken or ended")]).toContain(await a.err)
-      expect(await rowsOf(at, chat!)).toEqual(atTake)
+      expect(await rows()).toEqual(atTake)
       expect(await leaseOf(at)).toBe("2 live")
 
-      // B loads the chat: A's launch is closed as a crash by the holder.
-      // (Its cut turn goes on at this load, so its numbers are not the
-      // case's.)
       expect((await send(served, chat!, auth, "the second message", "key-2")).status).toBe(200)
       expect(await stop(served, "SIGTERM")).toBe(130)
       expect((await rowsOf(at, chat!)).filter((line) => line.startsWith("launch"))).toEqual(["launch 1 crash", "launch 2 exit"])
@@ -858,15 +864,19 @@ for (const server of PATHS) {
       expect(await within(a.exited, 15_000)).toBe(1)
       expect([lostLine(1, "a renew found it taken or ended"), lostLine(1, "a write found it taken or ended")]).toContain(await a.err)
       // A's message is in the log, with its turn, which the same commit
-      // started; nothing of A after it: no reply, no end of that turn
-      // (its next write was refused), and no end of its launch.
-      expect(await rowsOf(at, chat!)).toEqual([
+      // started; nothing of A after it: the turn's reply and its end are
+      // B's (launch 2), whose start went on with it, and A's launch has no
+      // end of its own.
+      await ended(served, chat!, auth, 5)
+      expect((await rowsOf(at, chat!)).filter((line) => !line.startsWith("log 2 "))).toEqual([
         "msg 0 1 the first message",
         "msg 1 1 the answer to the first message",
         "msg 2 1 the second message",
+        "msg 3 2 the answer to the second message",
         "turn 1 1 done",
-        "turn 2 1 running",
-        "launch 1 open"
+        "turn 2 1 done",
+        "launch 1 crash",
+        "launch 2 open"
       ])
       expect(await stop(served, "SIGTERM")).toBe(130)
     }, SLOW)
@@ -932,6 +942,38 @@ for (const server of PATHS) {
       expect(await launchesOf(at)).toEqual(["1 exit", "2 exit"])
       expect(await leaseOf(at)).toBe("2 ended")
     }, SLOW)
+
+    for (const [signal, text, code, why] of [["SIGTERM", "the deploy's message", 130, "exit"], ["SIGKILL", "the crash's message", null, "crash"]] as const) {
+      test(`a turn in flight when its host ends by ${signal}: the host that waits for the lease goes on with it at its start, and gives its one reply with no new send`, async () => {
+        const at = await place()
+        const tenant = crypto.randomUUID()
+        const [chat] = await chatsOf(at, tenant, 1)
+        const auth = await token(tenant, [chat!])
+        const a = await host(at)
+        expect(await send(a, chat!, auth, text, "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
+        expect(await within(fake!.held(text).arrived, 15_000)).toBe(undefined)
+        const b = begin(at)
+        expect(await within(b.told(WAITING), 15_000)).toBe(WAITING)
+        const left = await stop(a, signal)
+        if (code !== null) expect(left).toBe(code)
+        const served = await within(b.ready, 15_000)
+        if (served === "late") throw new Error("B did not take the lease")
+        // No send, and no request that loads the chat: these only read.
+        const all = await ended(served, chat!, auth, 1)
+        expect(all.map(said)).toEqual([
+          [1, "accepted", text],
+          [2, "start", 1],
+          [3, "start", 1],
+          [4, "message", `the answer to ${text}`],
+          [5, "end", "done"]
+        ])
+        expect((await rowsOf(at, chat!)).filter((line) => !line.startsWith("log 2 "))).toEqual([`msg 0 1 ${text}`, `msg 1 2 the answer to ${text}`, "turn 1 1 done", `launch 1 ${why}`, "launch 2 open"])
+        expect(fake!.asked.filter((one) => one.chat === chat!).length).toBe(2)
+        fake!.held(text).release()
+        expect(await stop(served, "SIGTERM")).toBe(130)
+        expect(await served.err).toBe(WAITING)
+      }, SLOW)
+    }
 
     test("a drain at SIGTERM that waits on the store is bounded by the lease's time: the end of each chat's launch waits for the chat's row, which root holds, and fails after the session's bound; there are more chats than the time has room for, and at the bound A ends its statement on the server, releases the lease and exits with code 1, and B takes the lease while root still holds the rows", async () => {
       const at = await place()

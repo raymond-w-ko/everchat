@@ -144,6 +144,9 @@ const slowStore = (m: Model, store: typeof Store.Service): typeof Store.Service 
 // `Chats` over the real one, its stores slowed by `m`.
 const slowChats = (m: Model, real: typeof Chats.Service) =>
   Chats.of({
+    // The cases measure a message's own load of a chat that a restart cut:
+    // the host's start finds none.
+    running: () => Effect.succeed([]),
     make: real.make,
     reads: (tenant, chat) => slow(m, "reads", real.reads(tenant, chat)),
     store: (tenant, chat, launch) =>

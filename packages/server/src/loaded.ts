@@ -73,14 +73,32 @@
 // - One fiber of the loader's scope for a channel, with a hold of its own.
 //   It sleeps `first` ms, then twice as long after each try, `most` ms at
 //   the most (`AGAIN`); then it takes the lock and loads, for the limit
-//   `lock` at the most. A chat that a message loaded meanwhile ends it.
-// - A try that the store did not answer (`unreached`), or that met a full
-//   host, is tried again for as long as it takes. `NoChat` ends it.
-// - Each stop of a loop, and each other failure of a try, is one of `stops`
-//   in a row, which the `end` of a turn sets back to none: a fault that comes back
-//   each time (a reply that the store refuses) must not ask the model for
-//   ever. At `stops` the host tries no more, with one line of Effect's log,
-//   and the chat's next message loads it.
+//   `lock` at the most. A chat that a message loaded meanwhile ends it, and
+//   so does `NoChat`.
+// - A passing fault (`unreached`: the store was not reached, or was busy)
+//   and a full host are tried again for as long as it takes, also when the
+//   load passes and the turn then meets the fault, as long as that launch
+//   sent the model no request.
+// - Two counts end the tries, so that a fault that comes back does not ask
+//   the model for ever (`Past`; `Turns.progress` says what a launch did).
+//   `stops`: the faults in a row that cannot pass, or that lost a request to
+//   the model with no step written; a step that was written sets it back.
+//   `spent`: the launches of one turn that sent a request or wrote a step,
+//   and stopped; only a turn's end sets it back, for a turn that writes a
+//   step each time and stops after it. At `AGAIN.stops` or `AGAIN.spent` the
+//   host tries no more, with one line of Effect's log, and the chat's next
+//   message loads it.
+//
+// The host's start (`resume`). A turn that the end of the last process cut
+// (a deploy, a crash) still runs in the store. `resume` loads each chat with
+// such a turn (`Chats.running`), so that it goes on with no new message:
+// `AT_ONCE` loads at one time, those with the fewest crashes first, and
+// only while fewer than half of the places of `loaded` are taken, so that a
+// message in finds a place. A load that fails is tried again as after a
+// stop. What bounds a turn that ends the process each time: a crash leaves
+// the chat's launch open, which the next load closes as `crash`; a turn with
+// `AGAIN.stops` of them since it began is not loaded here, with one line of
+// Effect's log, and goes on with the chat's next message.
 //
 // Unload (steps 1 to 3 of the page), one piece of work that no interruption
 // splits: close the loaded chat's scope (the launch row ends, the listener
@@ -109,7 +127,7 @@
 
 import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Layer, Option, PubSub, Schema, Scope, Semaphore } from "effect"
 import { Memory } from "@everchat/core/memory"
-import { Chats, type Event, type LaunchLive, type NoChat, type Store, StoreError, unreached } from "@everchat/core/store"
+import { Chats, type Event, type LaunchLive, type NoChat, type Running, type Store, StoreError, unreached } from "@everchat/core/store"
 import { Turns } from "@everchat/core/turn"
 import type { Channel, Registry } from "./channel.ts"
 import { type Entry, EntryTooLarge, fit, page, type PageLimits, type TurnEvent } from "./fit.ts"
@@ -157,10 +175,13 @@ export interface Loader {
   readonly load: (channel: Channel<LoadedChat>) => Effect.Effect<LoadedChat, LoadError>
   // Unloads it, under its lock (the caller's); nothing when it is not loaded.
   readonly unload: (channel: Channel<LoadedChat>) => Effect.Effect<void>
-  // Unloads it after a fault of the store, under its lock (the caller's),
-  // and loads it again by itself (the head comment); nothing when it is not
-  // loaded.
-  readonly recover: (channel: Channel<LoadedChat>) => Effect.Effect<void>
+  // Unloads it after the fault `error` of the store, under its lock (the
+  // caller's), and loads it again by itself (the head comment); nothing when
+  // it is not loaded.
+  readonly recover: (channel: Channel<LoadedChat>, error: StoreError) => Effect.Effect<void>
+  // Loads the chats whose turn the last process left (the head comment); it
+  // ends when each was tried once.
+  readonly resume: Effect.Effect<void>
   // The places of `loaded` taken: the loaded chats and the loads under way.
   readonly loaded: () => number
   // Unloads each loaded chat, each under its channel's lock, and ends the
@@ -169,8 +190,22 @@ export interface Loader {
 }
 
 // The load again by itself: the first pause and the longest one, in ms, and
-// how many faults in a row end it (the head comment).
-export const AGAIN = { first: 1_000, most: 30_000, stops: 5 }
+// the two counts that end it (the head comment).
+export const AGAIN = { first: 1_000, most: 30_000, stops: 5, spent: 20 }
+
+// How many chats the host's start loads at one time.
+const AT_ONCE = 4
+
+// What is behind a chat that is loaded again: the tries in a row, which
+// give the pause before the next one, and the two counts.
+interface Past {
+  readonly tries: number
+  readonly stops: number
+  readonly spent: number
+}
+const NONE: Past = { tries: 0, stops: 0, spent: 0 }
+const isOver = (past: Past) => past.stops >= AGAIN.stops || past.spent >= AGAIN.spent
+const pauseOf = (tries: number) => (tries === 0 ? 0 : Math.min(AGAIN.first * 2 ** (tries - 1), AGAIN.most))
 
 type Read = (after: number, limit: number) => Effect.Effect<ReadonlyArray<Event>, StoreError>
 
@@ -238,8 +273,8 @@ interface Held {
   timer: Fiber.Fiber<void> | undefined
   // A load under way: from its place to its publication or its release.
   underWay: boolean
-  // The stops of its loop in a row, those of its loads before too.
-  stops: number
+  // What was behind the chat when it was loaded.
+  readonly past: Past
 }
 
 export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never, Chats | Scope.Scope> =>
@@ -248,8 +283,8 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
     const { limits, registry } = options
     const own = yield* Scope.fork(yield* Effect.scope, "sequential")
     const loads = new Map<Channel<LoadedChat>, Held>()
-    // The channels that a fiber loads again, each with its stops in a row.
-    const again = new Map<Channel<LoadedChat>, number>()
+    // The channels that a fiber loads again, each with what is behind it.
+    const again = new Map<Channel<LoadedChat>, Past>()
     let places = 0
     let ended = false
     // The loads under way, and the waits of the end for none.
@@ -352,9 +387,9 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
           if (now < at) {
             // A loop that stopped does not work, so its stop comes at least
             // `unload` ms before a timer's unload could.
-            const stopped = yield* Effect.raceFirst(Effect.as(Effect.sleep(at - now), false), Effect.as(chat.turns.stopped, true))
-            if (!stopped) continue
-            yield* Semaphore.withPermit(held.channel.lock, recoverHeld(held, true))
+            const stopped = yield* Effect.raceFirst(Effect.as(Effect.sleep(at - now), null), chat.turns.stopped)
+            if (stopped === null) continue
+            yield* Semaphore.withPermit(held.channel.lock, recoverHeld(held, stopped, true))
             return
           }
           const done = yield* Semaphore.withPermit(
@@ -371,73 +406,114 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
         }
       })
 
+    // What is behind a chat whose launch stopped with `error`.
+    const pastOf = (held: Held, error: StoreError): Effect.Effect<Past> =>
+      Effect.map(held.chat === undefined ? Effect.succeed({ asked: false, stepped: false, ended: false }) : held.chat.turns.progress, ({ asked, ended, stepped }) => {
+        const { spent } = ended ? NONE : held.past
+        const { stops, tries } = ended || stepped ? NONE : held.past
+        return {
+          tries: tries + 1,
+          stops: stops + (asked || !unreached(error) ? 1 : 0),
+          spent: spent + (asked || stepped ? 1 : 0)
+        }
+      })
+
     // The unload after a fault, and the fiber that loads the chat again.
-    const recoverHeld = (held: Held, timer: boolean) =>
+    const recoverHeld = (held: Held, error: StoreError, timer: boolean) =>
       Effect.uninterruptible(Effect.suspend(() => {
         const { channel } = held
         if (loads.get(channel) !== held) return Effect.void
-        const stops = held.stops + 1
-        const working = again.has(channel)
-        if (stops >= AGAIN.stops || working || ended) {
+        return Effect.flatMap(pastOf(held, error), (past) => {
           // A fiber that is at work for the channel goes on, or gives up.
-          if (working) again.set(channel, stops)
-          return Effect.andThen(stops < AGAIN.stops ? Effect.void : gaveUp(stops), unloadHeld(held, timer))
-        }
-        again.set(channel, stops)
-        return Effect.gen(function*() {
-          // The hold first, so that the channel stays the registry's. It is
-          // of a scope, not of the fiber: the loader's end can cut the fiber
-          // before its first step.
-          const scope = yield* Scope.fork(own, "sequential")
-          yield* Scope.provide(scope)(registry.held(channel.tenant, channel.uuid))
-          yield* unloadHeld(held, timer)
-          yield* Effect.forkIn(Effect.andThen(loadAgain(channel), Scope.close(scope, Exit.void)), own)
+          const working = again.has(channel)
+          if (working) again.set(channel, past)
+          if (isOver(past)) return Effect.andThen(gaveUp(past), unloadHeld(held, timer))
+          if (working || ended) return unloadHeld(held, timer)
+          again.set(channel, past)
+          return loadLater(channel, unloadHeld(held, timer))
         })
       }))
-    const gaveUp = (stops: number) =>
-      Effect.logError(`a chat failed ${stops} times in a row in its store: it is not loaded again before its next message`)
+    const gaveUp = (past: Past) =>
+      Effect.logError(
+        past.stops >= AGAIN.stops
+          ? `a chat failed ${past.stops} times in a row in its store: it is not loaded again before its next message`
+          : `a turn of a chat was cut ${past.spent} times by its store: the chat is not loaded again before its next message`
+      )
 
-    // One try of `loadAgain`, under the channel's lock: whether it was the
+    // Forks the fiber that loads the chat of `channel` again, after `first`.
+    // Its hold comes before, so that the channel stays the registry's. It is
+    // of a scope, not of the fiber: the loader's end can cut the fiber before
+    // its first step.
+    const loadLater = (channel: Channel<LoadedChat>, first: Effect.Effect<void>) =>
+      Effect.uninterruptible(Effect.gen(function*() {
+        const scope = yield* Scope.fork(own, "sequential")
+        yield* Scope.provide(scope)(registry.held(channel.tenant, channel.uuid))
+        yield* first
+        yield* Effect.forkIn(Effect.andThen(loadAgain(channel), Scope.close(scope, Exit.void)), own)
+      }))
+
+    // One try of a load again, under the channel's lock: whether it was the
     // last. `again` changes only under that lock, so a loop that stops after
     // this try finds its state.
     const tryAgain = (channel: Channel<LoadedChat>): Effect.Effect<boolean> =>
       Effect.gen(function*() {
-        if (ended || channel.loaded !== undefined || (again.get(channel) ?? 0) >= AGAIN.stops) return true
+        const past = again.get(channel) ?? NONE
+        if (ended || channel.loaded !== undefined || isOver(past)) return true
         const exit = yield* Effect.exit(Effect.timeoutOption(load(channel), limits.lock))
         if (ended || channel.loaded !== undefined) return true
-        // The load took the whole of its time: the store does not answer.
-        if (Exit.isSuccess(exit)) return false
-        const error = Option.getOrNull(Cause.findErrorOption(exit.cause))
+        const error = Exit.isSuccess(exit) ? null : Option.getOrNull(Cause.findErrorOption(exit.cause))
         if (error !== null && error._tag === "NoChat") return true
-        if (error !== null && (error._tag === "LoadedFull" || unreached(error))) return false
-        const stops = (again.get(channel) ?? 0) + 1
-        again.set(channel, stops)
-        if (stops < AGAIN.stops) return false
-        yield* gaveUp(stops)
+        // A load that took the whole of its time: the store does not answer.
+        const passing = Exit.isSuccess(exit) || (error !== null && (error._tag === "LoadedFull" || unreached(error)))
+        const now: Past = { ...past, tries: past.tries + 1, stops: past.stops + (passing ? 0 : 1) }
+        again.set(channel, now)
+        if (!isOver(now)) return false
+        yield* gaveUp(now)
         return true
-      })
+      }).pipe(Effect.tap((last) => Effect.sync(() => last && again.delete(channel))))
 
     // Loads the chat of `channel` again until it is loaded (the head comment).
     const loadAgain = (channel: Channel<LoadedChat>): Effect.Effect<void> =>
       Effect.gen(function*() {
-        let pause = AGAIN.first * 2 ** ((again.get(channel) ?? 1) - 1)
-        while (true) {
-          yield* Effect.sleep(Math.min(pause, AGAIN.most))
-          pause = Math.min(pause * 2, AGAIN.most)
-          const last = yield* Semaphore.withPermit(
-            channel.lock,
-            Effect.tap(tryAgain(channel), (last) => Effect.sync(() => last && again.delete(channel)))
-          )
-          if (last) return
-        }
+        do {
+          yield* Effect.sleep(pauseOf((again.get(channel) ?? NONE).tries))
+        } while (!(yield* Semaphore.withPermit(channel.lock, tryAgain(channel))))
       })
+
+    // The host's start (the head comment).
+    const resume = Effect.gen(function*() {
+      let rows: ReadonlyArray<Running> | null = null
+      for (let tries = 1; rows === null; tries++) {
+        const read = yield* Effect.result(chats.running())
+        if (read._tag === "Success") rows = read.success
+        else if (unreached(read.failure)) yield* Effect.sleep(pauseOf(tries))
+        else {
+          return yield* Effect.logError(`the turns that the last process left could not be read (the store's ${read.failure.op}): each goes on with its chat's next message`)
+        }
+      }
+      const [left, often] = [rows.filter((row) => row.crashes < AGAIN.stops), rows.filter((row) => row.crashes >= AGAIN.stops)]
+      if (often.length > 0) {
+        yield* Effect.logError(`${often.length} of the chats ${often.length === 1 ? "has" : "have"} a turn that ran in ${AGAIN.stops} crashes or more: not loaded before ${often.length === 1 ? "its" : "their"} next message`)
+      }
+      const room = Math.max(1, Math.floor(limits.loaded / 2))
+      yield* Effect.forEach(left.sort((a, b) => a.crashes - b.crashes), (row) =>
+        Effect.gen(function*() {
+          while (places >= room) yield* Effect.sleep(AGAIN.first)
+          const channel = yield* registry.held(row.tenant, row.chat)
+          yield* Semaphore.withPermit(channel.lock, Effect.suspend(() => {
+            // A message loaded it, or its loop stopped since.
+            if (ended || channel.loaded !== undefined || again.has(channel)) return Effect.void
+            again.set(channel, NONE)
+            return Effect.flatMap(tryAgain(channel), (last) => (last ? Effect.void : loadLater(channel, Effect.void)))
+          }))
+        }).pipe(Effect.scoped), { concurrency: AT_ONCE, discard: true })
+    })
 
     // The listener's live part: each event of the subscription (above).
     const listen = (held: Held, events: PubSub.Subscription<TurnEvent>, read: Read): Effect.Effect<never> =>
       Effect.forever(Effect.gen(function*() {
         const { channel } = held
         const event = yield* PubSub.take(events)
-        if (event.type === "end") held.stops = 0
         if (!("n" in event)) {
           const fitted = fit(event, limits.entry)
           if (fitted._tag === "Entry") yield* channel.givePiece(fitted)
@@ -477,7 +553,7 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
             finished()
             return yield* Effect.die(new Error("the channel to load is not the registry's channel of its chat"))
           }
-          const held: Held = { channel, scope: yield* Scope.fork(own, "sequential"), store: undefined, chat: undefined, timer: undefined, underWay: true, stops: again.get(channel) ?? 0 }
+          const held: Held = { channel, scope: yield* Scope.fork(own, "sequential"), store: undefined, chat: undefined, timer: undefined, underWay: true, past: again.get(channel) ?? NONE }
           const steps = Effect.gen(function*() {
             const runTag = crypto.randomUUID()
             held.store = yield* stoppable(restore, Scope.provide(held.scope)(chats.store(channel.tenant, channel.uuid, { ...options.launch, runTag })))
@@ -519,10 +595,10 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
         return held === undefined ? Effect.void : unloadHeld(held, false)
       })
 
-    const recover = (channel: Channel<LoadedChat>) =>
+    const recover = (channel: Channel<LoadedChat>, error: StoreError) =>
       Effect.suspend(() => {
         const held = loads.get(channel)
-        return held === undefined ? Effect.void : recoverHeld(held, false)
+        return held === undefined ? Effect.void : recoverHeld(held, error, false)
       })
 
     // The end (the head comment): once, and each call waits until it is whole.
@@ -543,5 +619,5 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
     }))
     yield* Effect.addFinalizer(() => end)
 
-    return { load, unload, recover, loaded: () => places, end }
+    return { load, unload, recover, resume, loaded: () => places, end }
   })

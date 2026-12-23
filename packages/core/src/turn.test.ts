@@ -15,7 +15,7 @@ import { head } from "./head.ts"
 import { Memory } from "./memory.ts"
 import type { Head, Item, Reply, Request } from "./request.ts"
 import { chatsLayer, storeLayer } from "@everchat/sqlite/bun"
-import { type Approval, Chats, Store, StoreError } from "./store.ts"
+import { type Approval, type Change, Chats, Store, StoreError } from "./store.ts"
 import { limitLayer } from "@everchat/local/limitfile"
 import { DECLARATIONS } from "@everchat/local/localfunctions"
 import { Sandbox } from "./sandbox.ts"
@@ -1122,22 +1122,22 @@ test("a turn that was cut before its first request was built builds it at the ne
 // A loop that a fault of the store stopped
 // -----------------------------------------
 
-// A store over the real one whose member `turnItems` or `beginTurn` fails at
-// its first call.
-const failsOnce = (member: "turnItems" | "beginTurn") => {
+// A store over the real one whose `turnItems` fails at its first call.
+const itemsFailOnce = () => {
   let left = 1
-  const fault = <A>(of: "turnItems" | "beginTurn", effect: Effect.Effect<A, StoreError>) =>
-    Effect.suspend(() => (of === member && left-- > 0 ? Effect.fail(new StoreError({ op: of, cause: new Error("the test's fault") })) : effect))
   return Layer.effect(
     Store,
     Effect.map(Store, (store) =>
       Store.of({
         ...store,
-        turnItems: (turn) => fault("turnItems", store.turnItems(turn)),
-        beginTurn: (turn, first) => fault("beginTurn", store.beginTurn(turn, first))
+        turnItems: (turn) =>
+          Effect.suspend(() => (left-- > 0 ? Effect.fail(new StoreError({ op: "turnItems", cause: new Error("the test's fault") })) : store.turnItems(turn)))
       }))
   )
 }
+
+// Whether a change of `commit` ends a turn.
+const endsTurn = (change: Change) => change.event?._tag === "logged" && change.event.then.some((one) => one._tag === "endTurn")
 
 test("a read of the store that fails in a turn stops the loop: `stopped` gives the fault, a new message is refused and not logged, no second turn starts, and the key that the chat has gives repeat; the next launch goes on with the turn, which gives its one reply", async () => {
   const file = newFile()
@@ -1150,7 +1150,7 @@ test("a read of the store that fails in a turn stops the loop: `stopped` gives t
     const refused = yield* Effect.flip(turnsService.say("two", "key-2"))
     const again = yield* turnsService.say("one", "key-1")
     return { fault, refused, repeat: again.repeat, busy: yield* turnsService.busy }
-  }), undefined, { store: failsOnce("turnItems") })
+  }), undefined, { store: itemsFailOnce() })
   assert.equal(got.fault.op, "turnItems")
   assert.equal(got.refused, got.fault)
   assert.deepStrictEqual([got.repeat, got.busy], [true, false])
@@ -1162,41 +1162,86 @@ test("a read of the store that fails in a turn stops the loop: `stopped` gives t
   assert.equal(wire.sent.length, 1)
 })
 
-test("a message that came too late for a turn that ended, and whose own turn could not be written, starts it at the next launch", async () => {
+test("a message that comes too late for a turn that ends has its own turn from that end's own commit on: a host that dies right after the commit leaves a turn that runs, and never a message with no turn", async () => {
   const file = newFile()
-  const late = Deferred.makeUnsafe<void>()
   const wire = fakeWire((asked) => says(asked, "Hello."))
-  // The message comes between the turn's last look for one and its end: at
-  // the turn's end write, which waits for it.
-  const holds = Layer.effect(
+  const late: { say: Effect.Effect<unknown, unknown> | null } = { say: null }
+  // The turns as each end's commit left them, before anything else runs.
+  const left: Array<ReadonlyArray<unknown>> = []
+  const looks = Layer.effect(
+    Store,
+    Effect.map(Store, (store) =>
+      Store.of({
+        ...store,
+        commit: (change) => Effect.tap(store.commit(change), () => Effect.sync(() => (endsTurn(change) ? left.push(turns(file).map((turn) => [turn.status, turn.first_msg])) : 0)))
+      }))
+  ).pipe(Layer.provide(lateStore(late, () => wire.sent.length === 1)))
+  await withTurns(file, wire, noPrograms, Effect.gen(function*() {
+    const turnsService = yield* Turns
+    late.say = turnsService.say("two")
+    yield* turnsService.say("one")
+    yield* eventually(() => wire.sent.length === 2)
+    yield* turnsService.idle
+  }), undefined, { store: looks })
+  assert.deepStrictEqual(left, [[["done", 0], ["running", 2]], [["done", 0], ["done", 2]]])
+  assert.deepStrictEqual(messages(file).map((row) => row.text), ["one", "Hello.", "two", "Hello."])
+  counted(file)
+  // Another launch finds nothing to go on with.
+  await withTurns(file, wire, noPrograms, Turns.use((turnsService) => turnsService.idle))
+  assert.equal(wire.sent.length, 2)
+})
+
+test("a turn whose end could not be written stays running, with a message that came meanwhile refused; the next launch ends it, with no second request", async () => {
+  const file = newFile()
+  const wire = fakeWire((asked) => says(asked, "Hello."))
+  let left = 1
+  const fails = Layer.effect(
     Store,
     Effect.map(Store, (store) =>
       Store.of({
         ...store,
         commit: (change) =>
-          change.event?._tag === "logged" && change.event.then.some((one) => one._tag === "endTurn")
-            ? Effect.andThen(Deferred.await(late), store.commit(change))
+          Effect.suspend(() => (endsTurn(change) && left-- > 0 ? Effect.fail(new StoreError({ op: "transaction", cause: new Error("the test's fault") })) : store.commit(change)))
+      }))
+  )
+  const got = await withTurns(file, wire, noPrograms, Effect.gen(function*() {
+    const turnsService = yield* Turns
+    const before = yield* turnsService.progress
+    yield* turnsService.say("one")
+    yield* turnsService.stopped
+    return { before, after: yield* turnsService.progress, refused: (yield* Effect.flip(turnsService.say("two")))._tag }
+  }), undefined, { store: fails })
+  // The step is written, and its turn's end is not.
+  assert.deepStrictEqual(got, { before: { asked: false, stepped: false, ended: false }, after: { asked: false, stepped: true, ended: false }, refused: "StoreError" })
+  assert.deepStrictEqual(turns(file).map((row) => row["status"]), ["running"])
+  const progress = await withTurns(file, wire, noPrograms, Turns.use((turnsService) => Effect.andThen(turnsService.idle, turnsService.progress)))
+  assert.deepStrictEqual(progress, { asked: false, stepped: false, ended: true })
+  assert.deepStrictEqual(turns(file).map((row) => row["status"]), ["done"])
+  assert.deepStrictEqual(messages(file).map((row) => row.text), ["one", "Hello."])
+  assert.equal(wire.sent.length, 1)
+})
+
+test("progress: a request whose step could not be written leaves `asked` true and `stepped` false", async () => {
+  const file = newFile()
+  const wire = fakeWire((asked) => says(asked, "Hello."))
+  const fails = Layer.effect(
+    Store,
+    Effect.map(Store, (store) =>
+      Store.of({
+        ...store,
+        commit: (change) =>
+          change.event?._tag === "logged" && change.event.then.some((one) => one._tag === "addTurnItem" && one.kind === "turn")
+            ? Effect.fail(new StoreError({ op: "transaction", cause: new Error("the test's fault") }))
             : store.commit(change)
       }))
-  ).pipe(Layer.provide(failsOnce("beginTurn")))
-  await withTurns(file, wire, noPrograms, Effect.gen(function*() {
+  )
+  const got = await withTurns(file, wire, noPrograms, Effect.gen(function*() {
     const turnsService = yield* Turns
     yield* turnsService.say("one")
-    yield* eventually(() => messages(file).length === 2)
-    const second = yield* Effect.forkChild(turnsService.say("two"))
-    yield* Effect.sleep("20 millis")
-    yield* Deferred.succeed(late, undefined)
-    yield* Fiber.join(second)
-    assert.equal((yield* turnsService.stopped).op, "beginTurn")
-  }), undefined, { store: holds })
-  assert.deepStrictEqual(messages(file).map((row) => row.text), ["one", "Hello.", "two"])
-  assert.deepStrictEqual(turns(file), [{ id: 1, status: "done", why: null, first_msg: 0 }])
-  await withTurns(file, wire, noPrograms, Turns.use((turnsService) => turnsService.idle))
-  assert.deepStrictEqual(messages(file).map((row) => row.text), ["one", "Hello.", "two", "Hello."])
-  assert.deepStrictEqual(turns(file).map((row) => row["status"]), ["done", "done"])
-  // Another launch finds no message that waits.
-  await withTurns(file, wire, noPrograms, Turns.use((turnsService) => turnsService.idle))
-  assert.equal(wire.sent.length, 2)
+    yield* turnsService.stopped
+    return yield* turnsService.progress
+  }), undefined, { store: fails })
+  assert.deepStrictEqual(got, { asked: true, stepped: false, ended: false })
 })
 
 // Busy now, and the last work

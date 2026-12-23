@@ -89,6 +89,7 @@ import {
   Pick,
   Reads,
   type Reading,
+  type Running,
   SENDER_KEY,
   TOLD,
   Store,
@@ -1569,6 +1570,16 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
       return yield* only(yield* turnRows(sql, chat, " and t.n = ?", [n]))
     })
 
+  // The first message that waits: of the kind `user` or `work`, after the
+  // last one that a request took in; none when no message waits.
+  const waitingStep = Effect.map(
+    sql<{ i: number }>`
+      select m.i from everchat_chat c join everchat_msg m on m.chat = c.id and m.i > c.taken
+      where c.tenant = ${tenant} and c.id = ${chat} and ${sql.in("m.kind", [KINDS.user, KINDS.work])}
+      order by m.i limit 1`,
+    (rows) => rows[0]?.i
+  )
+
   // The end of a turn that runs (`endTurn`); a turn that has ended, or is
   // not there, stays as it is.
   const endStep = (id: number, status: "done" | "stopped" | "failed", why: string | null) =>
@@ -1957,6 +1968,7 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
     for (const then of event !== null && event._tag === "logged" ? event.then : []) {
       if (then._tag === "addUsage") yield* as("addUsage")(checked(usageFault(then.usage)))
       if (then._tag === "addTurnItem") yield* as("addTurnItem")(checked(numberFault("a turn", then.turn, "whole")))
+      if (then._tag === "endTurn" && then.next !== undefined) yield* as("startTurn")(ceilingCheck(then.next.steps ?? null, then.next.tokens ?? null))
       if (then._tag === "endCall") yield* as("endCall")(checked(numberFault("a call's shown", then.end.shown, "whole")))
     }
     return yield* write("transaction", Effect.gen(function*() {
@@ -1987,6 +1999,10 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
               case "endTurn":
                 yield* as("endTurn")(endStep(then.turn, then.status, then.why))
                 events.push(yield* event1({ type: "end", turn: then.turn }))
+                if (then.next !== undefined) {
+                  const first = yield* as("startTurn")(waitingStep)
+                  if (first !== undefined) yield* begin(then.next, first)
+                }
                 break
               case "endCall":
                 yield* as("endCall")(callEndStep(then.call, then.end))
@@ -2160,5 +2176,18 @@ export const chatsOf = (sql: SqlClient.SqlClient, dialect: Dialect) =>
       const { tenant, chat } = yield* Inputs.decodeInput(Inputs.ChatName, "chat")({ tenant: givenTenant, chat: givenChat }).pipe(failed("open"))
       const found = yield* chatOf(sql, tenant, chat).pipe(Effect.catchTag("SqlError", (cause) => Effect.fail(new StoreError({ op: "open", cause }))))
       return Reads.of(reading(sql, dialect, found))
-    })
+    }),
+    running: Effect.fn("Chats.running")(function*() {
+      const rows = yield* sql<{ tenant: Uint8Array; uuid: Uint8Array; crashes: number }>`
+        select c.tenant, c.uuid, (
+          select count(*) from everchat_launch l
+          where l.chat = r.chat and l.n >= r.launch and (l.ended is null or l.why = 'crash')
+        ) as crashes
+        from (
+          select chat, min(launch) as launch from everchat_turn
+          where status = 'running' and agent is null group by chat
+        ) r join everchat_chat c on c.id = r.chat
+        order by r.chat`
+      return rows.map((row): Running => ({ tenant: uuidText(row.tenant), chat: uuidText(row.uuid), crashes: row.crashes }))
+    }, failed("running"))
   })

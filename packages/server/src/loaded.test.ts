@@ -96,6 +96,7 @@ const stackOf = (w: World) => {
 // `Chats` over the real one, with the gates of `w` and its count of reads.
 const wrap = (real: typeof Chats.Service, w: World) =>
   Chats.of({
+    running: () => real.running(),
     make: real.make,
     reads: real.reads,
     store: (tenant, chat, launch) =>

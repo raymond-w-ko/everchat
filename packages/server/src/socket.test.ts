@@ -98,6 +98,7 @@ const stackOf = (w: World) => {
 // reads pass through `w.reading`; the store's `append` has the gates of `w`.
 const wrap = (real: typeof Chats.Service, w: World) =>
   Chats.of({
+    running: () => real.running(),
     make: real.make,
     reads: (tenant, chat) =>
       Effect.suspend(() => {

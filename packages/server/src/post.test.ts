@@ -83,6 +83,7 @@ const stackOf = (w: World) => {
 
 const wrap = (real: typeof Chats.Service, w: World) =>
   Chats.of({
+    running: () => real.running(),
     make: real.make,
     reads: real.reads,
     store: (tenant, chat, launch) =>

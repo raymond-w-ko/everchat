@@ -313,7 +313,7 @@ test("the bound on an idle transaction: half of the lease's time in whole second
 
 test("the bound on a wait for a lock: a tenth of the lease's time in whole seconds, 1 at least, in the session's text", () => {
   expect([lockOf(30_000), lockOf(60_000), lockOf(3_000), lockOf(1_000), lockOf(600_000)]).toEqual([3, 6, 1, 1, 60])
-  expect(sessionText({ idle: 15, lock: 3 })).toBe(SESSION + "; set session idle_transaction_timeout = 15, innodb_lock_wait_timeout = 3")
+  expect(sessionText({ idle: 15, lock: 3 })).toBe(SESSION + "; set session idle_transaction_timeout = 15, innodb_lock_wait_timeout = 3, lock_wait_timeout = 3")
 })
 
 test("the loss's line names its epoch and how it was seen", () => {

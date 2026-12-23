@@ -484,7 +484,9 @@ const anEnd = (c: Context_): Then => {
     _tag: "endTurn",
     turn: anId(c.random, running.length > 0 && chance(c.random, 0.8) ? running : turnIds(c), callIds(c)),
     status: c.random.pick(["done", "stopped", "failed"] as const),
-    why: chance(c.random, 0.7) ? c.random.pick([null, ...TEXTS]) : null
+    why: chance(c.random, 0.7) ? c.random.pick([null, ...TEXTS]) : null,
+    // The next turn, of a message that waits, if one does.
+    ...(chance(c.random, 0.5) ? { next: { head: c.random.pick(["{}", ...TEXTS]), ...(chance(c.random, 0.8) ? {} : aCeiling(c.random)) } } : {})
   }
 }
 

@@ -82,6 +82,7 @@ const counting = () => {
   const chats: typeof Chats.Service = {
     make: sqlChats.make,
     store: sqlChats.store,
+    running: sqlChats.running,
     reads: (tenant, chat) =>
       Effect.suspend(() => {
         calls.push({ tenant, chat })

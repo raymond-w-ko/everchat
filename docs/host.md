@@ -54,7 +54,7 @@ WebSocket, and a signed token (ec-f7m3i Q5, Q6). No dependency is new.
 The caller gives the host three things:
 
 - the tag `Chats` (`packages/core/src/store.ts:882-886`): the chats of the database, each
-  found by its tenant and its UUID;
+  found by its tenant and its UUID, and those with a turn that still runs (`running`);
 - the stack of one chat, as a function of that chat's store: everything above the store
   that a loaded chat needs (the diagnostics, the memory, the wire, the sandbox, the
   functions, the turn loop);
@@ -294,8 +294,9 @@ The host answers it with `409 chat_elsewhere`. The lease is the server plan's [Q
 
 ### Load
 
-The host loads a chat for a message in (a `POST`, or a `say` frame of a socket), under
-the channel's lock:
+The host loads a chat for a message in (a `POST`, or a `say` frame of a socket), and by
+itself for a turn that a stop of its loop or the end of the last process cut (below, "A
+loop that stopped" and "The turns that the last process left"), under the channel's lock:
 
 1. `Chats.store(tenant, chat, launch)`: the chat by its tenant and its UUID; `NoChat` for
    any chat that is not the tenant's (`packages/core/src/store.ts:576-583`). The launch
@@ -404,16 +405,46 @@ that ran.
   takes the channel's lock, for the limit `lock` at the most. While it sleeps, one fiber
   holds the channel; a message that comes then loads the chat at once, as any message, and
   the fiber ends.
-- A store that does not answer, or is busy (`unreached`), and a full host are tried again
-  for as long as it takes. A chat that is gone ends the tries.
-- Five stops of the loop in a row, with no turn's `end` between them, end the tries, with
-  one line of the log: a fault that comes back at each load must not ask the model for
-  ever. The chat's next message then loads it.
-- A message whose send met the stop gets `503 busy`, and its send again with the same key
-  passes. A key that is in the log gives `repeat`. So each message is in the log once and
-  gets its one reply.
+- A passing fault (`unreached`: a lost connection, a wait for a lock that ended at its
+  bound, a deadlock) and a full host are tried again for as long as it takes, also when
+  the load passes and the turn then meets the fault. A chat that is gone ends the tries.
+- What costs money, or cannot pass, has an end (ec-13.14). `Turns.progress` says what the
+  launch did. Two counts, each with one line of the log at its end, and then the chat's
+  next message loads it:
+  - five stops in a row, each of which lost a request to the model with no step written,
+    or met a fault that is not passing. A step that was written sets the count back;
+  - twenty launches of one turn that sent a request or wrote a step, and stopped. Only the
+    turn's end sets it back: a turn may write a step each time and stop after it.
+- A message whose send met the stop gets `503 busy` when the fault is a passing one, else
+  `500 internal`. Its send again with the same key passes once the store is well. A key
+  that is in the log gives `repeat`. So each message is in the log once and gets its one
+  reply.
 - The clients stay on the channel. When the unload's read fails too, the clients that
   joined end with `busy`, and connect again.
+
+**The turns that the last process left** (ec-13.14; `packages/server/src/loaded.ts`,
+`resume`). A deploy, a crash or a lost lease cuts the turns that run: each row stays
+`running`. The host's layer, once its `Chats` is there (on MariaDB, once it holds the
+lease), reads the chats with such a turn (`Chats.running`: by the index of the running
+turns, never the turns that ended) and loads each, so that its turn goes on with no
+message. So an accepted message gets its reply also over a restart: at each commit, a
+message that is not answered has a turn that runs (`packages/core/src/turn.ts`, "A turn's
+end and the next message").
+
+- It does not hold up the start: the host serves meanwhile. A message for such a chat
+  loads it at once, as any message, and the start passes over it.
+- Four loads at one time, and only while fewer than half of the places of `loaded` are
+  taken: a message in finds a place. The others wait until a chat unloads.
+- The read is tried again while the store is away, with the pauses above. Another fault of
+  it is one line of the log, and each turn then waits for its chat's next message. A load
+  that fails is tried again as after a stop.
+- A turn that ends the process each time (its program or its reply takes the memory, for
+  example) makes no endless loop of starts and paid requests: a process that dies leaves
+  the chat's launch open, and the next load closes it as `crash`. A turn with five such
+  launches since it began is not loaded here, with one line of the log; the chat's next
+  message loads it. The chats with the fewest crashes are loaded first. An end by a
+  signal is no crash. A lost lease is one, since the launch's end is refused then, and a
+  turn that only ran beside the one that ends the process counts it too.
 
 **The host's stop** (lead, ec-yculc, 2; lead, ec-mhmpr, A; ec-fhxnm). It begins with the
 registry's stop: from it on, the registry refuses each new client (what a client gets at
@@ -1613,7 +1644,8 @@ to the diagnostics.
   after it (`Turns.say`, `packages/core/src/turn.ts:990-1050`).
 - **While a turn runs** the message steers, as the turn loop does today: it is logged at
   once with its `accepted`, and the turn takes it in after its step's results; one that
-  comes too late starts the next turn (ec-f7m3i Q3). The host adds no queue.
+  comes too late starts the next turn, in the transaction of the turn's end
+  (ec-f7m3i Q3; ec-13.14). The host adds no queue.
 - **A chat that an administrator deleted** (`packages/mariadb/AGENTS.md`, "The deletion of
   a chat or a tenant") while the host has it loaded: the store refuses the write, the host
   unloads the chat, looks for it by its tenant and UUID, finds none, and answers as for a

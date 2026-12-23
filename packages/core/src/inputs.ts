@@ -170,7 +170,7 @@ export const OfferWrite = Schema.Union([
 ])
 
 export const Then = Schema.Union([
-  Schema.TaggedStruct("endTurn", { turn: TurnId, status: TurnEnd, why: Schema.NullOr(Schema.String) }),
+  Schema.TaggedStruct("endTurn", { turn: TurnId, status: TurnEnd, why: Schema.NullOr(Schema.String), next: Schema.optional(TurnStart) }),
   Schema.TaggedStruct("endCall", { call: CallId, end: CallEnd }),
   Schema.TaggedStruct("addTurnItem", { turn: ItemTurn, kind: ItemKind, body: Schema.String }),
   Schema.TaggedStruct("addUsage", { usage: NewUsage }),

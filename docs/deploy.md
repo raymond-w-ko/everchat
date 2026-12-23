@@ -112,9 +112,19 @@ in the shell's history. So the statement, with a new password, goes into a file
 that only you can read, and from there to the client:
 
 ```sh
-(umask 077; echo "create user 'everchat'@'%' identified by '$(openssl rand -hex 24)' require ssl;" > user.sql)
-mariadb < user.sql
+(
+  set -euC; umask 077
+  password=$(openssl rand -hex 24)
+  [ ${#password} -eq 48 ] || { echo "openssl gave no password: nothing is done" >&2; exit 1; }
+  printf "create user 'everchat'@'%%' identified by '%s' require ssl;\n" "$password" > user.sql
+  mariadb < user.sql
+)
 ```
+
+Run it as one command, with its parentheses. It stops at the first step that
+fails, so no user is made with an empty password. It also stops when there is a
+file `user.sql` already: then nothing is written and nothing is run. When only the
+client failed, run `mariadb < user.sql` again.
 
 Leave `require ssl` out when the host connects by a socket. The host needs the
 password too ([section 4](#4-the-config-and-the-environment)); delete `user.sql`
@@ -254,10 +264,26 @@ and clients try again. A server that is frozen, or a network that drops
 everything, gives no answer at all: a request then hangs, up to about 35 seconds,
 before its `503`.
 
-A turn that could not read or write in that moment goes on by itself, with no new
-message: the host loads its chat again, at first after 1 second, then with longer
-pauses, 30 seconds at the most. A chat that fails 5 times in a row with the
-database there is left until its next message, and a line of the host says so.
+**Each message that the host accepted gets its reply, with no new message**, once
+the database is well:
+
+- A turn that could not read or write goes on by itself: the host loads its chat
+  again, at first after 1 second, then with longer pauses, 30 seconds at the most.
+  It does so for as long as the database is away or busy.
+- A turn that a deploy, a crash or a lost lease cut goes on in the next host: at
+  its start, once it holds the lease, it loads each chat with such a turn, a few at
+  a time. They take at most half of its places for loaded chats, so there is room
+  for new messages.
+
+A request to a model costs money, and one whose reply could not be kept is sent
+again. So there are three limits. At each of them a line of the host says so, and
+the chat waits for its next message, which makes the turn go on:
+
+| The host tries no more when | Limit |
+| --- | --- |
+| a chat stopped again and again in a way that waiting does not cure, or each time after a request to the model whose reply could not be kept | 5 in a row |
+| one turn was stopped after a request to the model or a kept reply | 20 times |
+| the host was killed, crashed or lost its lease while the turn ran. This counts at a start only | 5 times |
 
 ## 6. The health, and a rolling deploy
 
@@ -274,6 +300,10 @@ A host that waits is healthy on purpose. A deploy that starts the new host first
 can then see that it is good, and stop the old one, which gives the lease back.
 The new one takes it within about a second. The health does not say whether the
 database answers.
+
+A turn that is at work when the old host stops goes on in the new one, with no new
+message ([section 5](#5-run-the-host)). The request to the model that was in flight
+is sent again.
 
 So in each system:
 
@@ -405,12 +435,19 @@ section 6 for the tokens.
 
 **A new release.** When it changes the schema (`skeema diff` shows it), apply the
 files first, then deploy the new host. A host checks the tables only at its
-start: the old one goes on during the change, but it would not start again. So do
-the two steps close together.
+start: the old one goes on, but it would not start again. So do the two steps
+close together.
+
+While a change holds a table, each write into it, and into a table that refers to
+it, fails as busy after a tenth of `lease.time` (3 seconds): a send gets `503`,
+and a turn goes on by itself once the table is free. Most changes, such as a new
+index, hold it only for a moment. A change of `everchat_lease` that holds it for
+longer than `lease.time` costs the host its lease, and the host ends.
 
 **A new password for the user.** Give the statement (`alter user ... identified by
-...`) to the client from a file, as in
-[section 3](#3-the-seed-the-user-and-its-rights).
+...`) to the client from a file, by the same steps as in
+[section 3](#3-the-seed-the-user-and-its-rights), once the old `user.sql` is
+deleted.
 
 - With `login`: change it on the server and in the secret, one right after the
   other. The host reads the secret again when the server refuses a login, and goes
