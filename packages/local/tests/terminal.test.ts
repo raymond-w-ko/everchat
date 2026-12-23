@@ -591,7 +591,6 @@ const fakeTurns = (
         busy: Effect.succeed(false),
         worked: Effect.succeed(0),
         stopped: Effect.never,
-        progress: Effect.succeed({ asked: false, stepped: false, ended: false }),
         events: Stream.fromPubSub(hub),
         subscribe: Effect.gen(function*() {
           yield* Effect.orDie(before(store, made.publish))

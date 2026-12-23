@@ -5,7 +5,7 @@ import { test } from "node:test"
 import { Effect, Fiber, Layer, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { fakeWire, reply, wireError } from "@everchat/local/testing"
-import { Ask, AskDelay, TRIES } from "./ask.ts"
+import { Ask, AskDelay, BeforeSend, TRIES } from "./ask.ts"
 import { Cache } from "./cache.ts"
 import type { Request } from "./request.ts"
 
@@ -17,11 +17,12 @@ const request = (over: Partial<Request> = {}): Request => ({
   ...over
 })
 
-const run = <A, E>(effect: Effect.Effect<A, E, Ask>, wire: ReturnType<typeof fakeWire>) =>
+const run = <A, E>(effect: Effect.Effect<A, E, Ask>, wire: ReturnType<typeof fakeWire>, before: Effect.Effect<void> = Effect.void) =>
   Effect.runPromise(
     effect.pipe(
       Effect.provide(Ask.layer.pipe(Layer.provide(Layer.merge(Cache.layer, wire.layer)))),
-      Effect.provideService(AskDelay, () => Effect.succeed(0))
+      Effect.provideService(AskDelay, () => Effect.succeed(0)),
+      Effect.provideService(BeforeSend, before)
     )
   )
 
@@ -77,6 +78,15 @@ test("when the vendor names a time to wait, the next try comes after it", async 
       assert.equal(wire.sent.length, 2)
     }).pipe(Effect.provide(Layer.merge(Ask.layer.pipe(Layer.provide(Layer.merge(Cache.layer, wire.layer))), TestClock.layer())))
   )
+})
+
+test("BeforeSend runs before each send, each try too, of a patient request and of one that is not", async () => {
+  for (const patient of [false, true]) {
+    const seen: Array<number> = []
+    const wire = fakeWire((asked, n) => (n < 3 ? wireError("busy") : reply(asked)))
+    await run(Ask.use((ask) => ask.ask(request(), { patient })), wire, Effect.sync(() => void seen.push(wire.sent.length)))
+    assert.deepStrictEqual([seen, wire.sent.length], [[0, 1, 2], 3])
+  }
 })
 
 test("a pick of a vendor with no wire is refused", async () => {

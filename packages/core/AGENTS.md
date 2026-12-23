@@ -116,10 +116,13 @@ launch, and its row stays running. From then on `Turns.stopped` gives the
 fault, and `say` and `ready` fail with it before they write, so no second
 turn starts beside the one that runs; a key that the chat has still gives
 `repeat`. The owner builds the stack again over the store, which goes on
-with the turn. `Turns.progress` says what the launch did (a request sent
-since the last step was written, a step, a turn's end), so that the owner
-can bound the requests that it repeats. A host does it by itself
-(`docs/host.md`, section 2, "A loop that stopped").
+with the turn. A host does it by itself (`docs/host.md`, section 2, "A loop
+that stopped"). So that it can bound the requests that it repeats, every
+request to a model, a turn's or a compaction's, each try too, first runs
+`BeforeSend` (`packages/core/src/ask.ts`), an effect that the owner may give
+when it builds the stack: there the host counts, and holds each request
+until the load is whole. A path to a wire that does not go through `Ask`
+would go around that count: add none.
 
 At each commit, a message that is not answered has a turn that runs: a
 turn's end and the next turn of a message that waits are one transaction

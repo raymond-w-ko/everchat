@@ -158,7 +158,7 @@ import { checkedFromConfig } from "@everchat/mariadb/store"
 import { TABLES } from "@everchat/mariadb/tables"
 import { openaiLayer } from "@everchat/openai"
 import { address, Gateway, GatewayError } from "@everchat/openai/gateway"
-import { type Health, serve, serverOptions, withHealth } from "@everchat/server"
+import { type Health, type HostOptions, serve, serverOptions, withHealth } from "@everchat/server"
 import { hostedStack, LIMITS, WORKER } from "@everchat/stack"
 
 // The version of the entry, in each launch's row.
@@ -380,11 +380,13 @@ let bounded = false
 
 // What a test may give in place of the process's own: the HTTP server
 // that listens at `listen.host` and `listen.port`, the credentials of the
-// store, and the start of the bound on the end. `SEAMS` are the process's.
+// store, the start of the bound on the end, and the pauses of a chat's load
+// again (the server's `HostOptions.again`). `SEAMS` are the process's.
 export interface Seams {
   readonly server: (listen: Hosted["listen"]) => Layer.Layer<HttpServer.HttpServer, unknown>
   readonly credentials: (login: Hosted["login"]) => Layer.Layer<Credentials, CredentialsFailed>
   readonly limit: (ms: number, last: () => Promise<void>) => void
+  readonly again?: HostOptions["again"]
 }
 
 export const SEAMS: Seams = {
@@ -468,7 +470,7 @@ export const hosting = (file: string | undefined, seams: Seams = SEAMS): Effect.
       const wire = openaiLayer.pipe(Layer.provide(Layer.succeed(Gateway, gateway)))
       const stack = yield* hostedStack({ compactor: COMPACTOR, hub: LIMITS.hub, rules: config.instructions, wire, worker: WORKER })
       yield* Layer.build(
-        serve({ stack, launch: { pid: process.pid, host: os.hostname(), cwd: process.cwd(), version: VERSION }, secret, origins: config.origins, limits: LIMITS }).pipe(
+        serve({ stack, launch: { pid: process.pid, host: os.hostname(), cwd: process.cwd(), version: VERSION }, secret, origins: config.origins, limits: LIMITS, again: seams.again }).pipe(
           Layer.provide(Layer.succeed(Chats, Context.get(store, Chats))),
           Layer.provide(Layer.succeed(HttpServer.HttpServer, http))
         )

@@ -27,7 +27,14 @@ The root `AGENTS.md` holds the rules for every file.
   - `packages/server/src/loaded.ts`: the loader of a chat: its load, its
     listener, its timer and its unload, the load again after a turn loop
     that stopped, the loads of the host's start (the turns that the last
-    process left), and the bound of loaded chats.
+    process left), and the bound of loaded chats. Its head comment has two
+    rules, each held at one place for every path. A: the requests to a
+    model whose results were lost are counted for each chat, at the send,
+    the write and the end of a try (5 in a row: a pause of 10 minutes; 20
+    tries of a turn: the end); a load that is not whole sends none. B: the
+    start's chats alone count against its half of `loaded`, also while they
+    wait for another try, and give their place back soon. The pauses are
+    `HostOptions.again`, for a test.
   - `packages/server/src/host.ts`: `Host` and its layer, the rate of
     messages in, and a message in under the channel's lock.
   - `packages/server/src/http.ts`: the gate of the routes: the place, the

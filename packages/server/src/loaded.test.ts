@@ -283,21 +283,23 @@ test("the events that a restart of a cut turn writes before the listener subscri
   )
 })
 
-test("the listener subscribes before its read: events of a turn that runs while it reads reach a joined client live, each once, in order", async () => {
+test("the listener subscribes before its read: events of a turn that starts while it reads reach a joined client live, each once, in order", async () => {
   await run(() =>
     Effect.gen(function*() {
       const w = world()
       const s = yield* setup(w)
       const { uuid, channel } = yield* chatOf(s)
       const client = yield* joined(channel, 0)
-      // After the store's read of the load, and before it is given, a whole
-      // turn runs: its events are published, never read by the listener's read.
+      // After the store's read of the load, and before it is given, a
+      // turn starts: its first events are published, never read by the
+      // listener's read. Its request waits for the load (loaded.ts, rule A).
       w.gate.afterRead = () =>
         Effect.gen(function*() {
           w.gate.afterRead = undefined
-          yield* sayAll(w, "hello")
+          yield* Effect.orDie(turnsOf(w).say("hello"))
         })
       yield* load(s, channel)
+      yield* turnsOf(w).idle
       const seq = yield* seqOf(s, TENANT_A, uuid)
       expect(seq).toBe(4)
       yield* until(() => client.given === seq)
@@ -317,14 +319,15 @@ test("a live event at or below last is dropped: the listener gives each number o
       const given: Array<number> = []
       const give = channel.give.bind(channel)
       channel.give = (entry) => Effect.andThen(Effect.sync(() => given.push(entry.n as number)), give(entry))
-      // A whole turn runs before the store's read: its events come from the
+      // A turn starts before the store's read: its first events come from the
       // read, and again live, at or below `last`.
       w.gate.beforeRead = () =>
         Effect.gen(function*() {
           w.gate.beforeRead = undefined
-          yield* sayAll(w, "hello")
+          yield* Effect.orDie(turnsOf(w).say("hello"))
         })
       yield* load(s, channel)
+      yield* turnsOf(w).idle
       const seq = yield* seqOf(s, TENANT_A, uuid)
       // One more live event after them, so the listener has taken the old ones.
       yield* sayAll(w, "and again")

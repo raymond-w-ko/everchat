@@ -11,11 +11,12 @@
 
 import { Database } from "bun:sqlite"
 import { expect, test } from "bun:test"
-import { Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Redacted, Scheduler, Scope, Semaphore } from "effect"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Redacted, Scheduler, Scope, Semaphore, Stream } from "effect"
 import * as SqlError from "effect/sql/SqlError"
 import { TestClock } from "effect/testing"
 import { Ask } from "@everchat/core/ask"
 import { Cache } from "@everchat/core/cache"
+import * as Compactor from "@everchat/core/compactor"
 import { HOSTED, hostedLayer } from "@everchat/core/functions"
 import { head } from "@everchat/core/head"
 import { noFileLayer } from "@everchat/core/limit"
@@ -59,8 +60,18 @@ interface World {
   // gives (the driver's `ConnectionError`, if nothing else is given): the
   // read of a turn's items, the write of a model's step, the read of the
   // messages that wait (after a step's results are kept), `Chats.store`, and
-  // `Chats.running`.
-  faults: { read: number; step: number; waiting: number; open: number; running: number }
+  // `Chats.running`; the write of a compaction's node, and the read of the
+  // events in a load (after some ms in real time, as a server's answer).
+  faults: { read: number; step: number; waiting: number; open: number; running: number; node: number; after: number }
+  // Whether `Chats.store` fails for this chat now.
+  refuses: (chat: string) => boolean
+  // The compactor of the core, over the same wire (its requests name the
+  // model `compactor`), in place of the fake one, which sends nothing.
+  compacts: boolean
+  // What the vendor waits for before its answer, and the requests that
+  // reached it, by their model.
+  slow: (asked: Request) => Effect.Effect<void>
+  sent: Array<string>
   error: (op: string) => StoreError
   appends: number
   open: Effect.Effect<void> | undefined
@@ -81,7 +92,11 @@ const world = (over: Partial<World> = {}): World => ({
   run: () => Effect.succeed({ output: "2", failed: false }),
   stall: undefined,
   fail: false,
-  faults: { read: 0, step: 0, waiting: 0, open: 0, running: 0 },
+  faults: { read: 0, step: 0, waiting: 0, open: 0, running: 0, node: 0, after: 0 },
+  refuses: () => false,
+  compacts: false,
+  slow: () => Effect.void,
+  sent: [],
   error: away,
   appends: 0,
   open: undefined,
@@ -91,10 +106,19 @@ const world = (over: Partial<World> = {}): World => ({
 
 const stackOf = (w: World) => {
   const wire = fakeWire((asked, n) => w.answer(asked, n))
+  const { send } = wire.wire
+  wire.wire.send = (asked) =>
+    Stream.unwrap(Effect.suspend(() => {
+      w.sent.push(asked.pick.model)
+      return Effect.as(w.slow(asked), send(asked))
+    }))
   return (store: typeof Store.Service) => {
     const base = Layer.succeed(Store, store)
-    const memory = Memory.layer.pipe(Layer.provideMerge(base), Layer.provide(compactor(() => "a summary")))
     const asking = Ask.layer.pipe(Layer.provide(Layer.merge(Cache.layer, wire.layer)))
+    const compacts = w.compacts
+      ? Compactor.layer({ pick: { ...PICK, model: "compactor" }, head: head(HOSTED) }).pipe(Layer.provide(Layer.merge(asking, base)))
+      : compactor(() => "a summary")
+    const memory = Memory.layer.pipe(Layer.provideMerge(base), Layer.provide(compacts))
     const sandbox = Layer.succeed(Sandbox, Sandbox.of({ run: (program) => w.run(program) }))
     const functions = hostedLayer(HOSTED).pipe(Layer.provide(memory))
     return Turns.layer({ head: head(HOSTED) }).pipe(
@@ -127,15 +151,17 @@ const wrap = (real: typeof Chats.Service, w: World) =>
         const open = w.open
         w.open = undefined
         return open ?? Effect.void
-      }), Effect.suspend(() => w.faults.open === 0 ? real.store(tenant, chat, launch) : Effect.suspend(() => {
-        w.faults.open -= 1
+      }), Effect.suspend(() => w.faults.open === 0 && !w.refuses(chat) ? real.store(tenant, chat, launch) : Effect.suspend(() => {
+        w.faults.open = Math.max(0, w.faults.open - 1)
         return Effect.fail(w.error("launch"))
       }))), (store) => ({
         ...store,
         turnItems: (turn) => faulty(w, "read", store.turnItems(turn)),
         messagesAfter: (after, kinds) => faulty(w, "waiting", store.messagesAfter(after, kinds)),
+        eventsAfter: (after, limit) =>
+          w.faults.after === 0 ? store.eventsAfter(after, limit) : Effect.andThen(Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5))), faulty(w, "after", store.eventsAfter(after, limit))),
         commit: (change) =>
-          isStep(change) && w.faults.step > 0 ? faulty(w, "step", store.commit(change)) : change.messages.length === 0 ? store.commit(change) : Effect.gen(function*() {
+          change.event === null && change.nodes.length > 0 && w.faults.node > 0 ? faulty(w, "node", store.commit(change)) : isStep(change) && w.faults.step > 0 ? faulty(w, "step", store.commit(change)) : change.messages.length === 0 ? store.commit(change) : Effect.gen(function*() {
             w.appends += 1
             const stall = w.stall
             w.stall = undefined
@@ -660,6 +686,19 @@ const seconds = (check: () => boolean) =>
     return yield* Effect.die(new Error("the case waited for a state that did not come"))
   })
 
+// Moves the clock by `n` minutes, a minute at a time.
+const minutes = (n: number) =>
+  Effect.gen(function*() {
+    for (let k = 0; k < n; k++) {
+      yield* TestClock.adjust(60_000)
+      yield* settle
+    }
+  })
+const LONG = "Warn: a chat lost the results of 5 requests to the model in a row, as its store failed: from now on it is tried again only every 600 s, or at its next message"
+const ENDED = "Error: a chat sent requests to the model in 20 tries that its store then cut: it is not loaded again before its next message"
+// The lines of the loads again, of those that a case kept.
+const ofTries = (lines: ReadonlyArray<string>) => lines.filter((line) => line.includes("a chat lost") || line.includes("a chat sent"))
+
 for (const fault of ["read", "step"] as const) {
   test(`a turn whose ${fault === "read" ? "read of its items" : "write of the model's step"} fails: the host loads the chat again by itself, and the turn gives its one reply with no new message; the key gives repeat, before and after; a client that stayed gets each event once`, async () => {
     await quietly((file) =>
@@ -772,40 +811,137 @@ test("the store away for 100 s after the fault: the host tries again with longer
   )
 })
 
-test("a fault that comes back at each load: the host stops after 5 in a row, with one line, and asks the model no more; the next message makes the turn go on, and the count begins again", async () => {
+test("the write of the model's step fails each time: 5 requests in a row, then one every 10 minutes, with one line; the reply comes by itself once the store is well", async () => {
   await quietly((file) =>
     Effect.gen(function*() {
       const w = world()
-      const asked = asks(w)
-      w.faults.step = 5
+      w.faults.step = 1_000
       const lines: Array<string> = []
       const b = yield* build(w)
       const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* logged(b.host.say(TENANT_A, uuid, "hello", null), lines)
-      yield* seconds(() => w.faults.step === 0)
-      for (let k = 0; k < 5; k++) {
-        yield* TestClock.adjust(60_000)
-        yield* settle
-      }
-      expect(asked.n).toBe(5)
-      expect(b.host.registry.find(TENANT_A, uuid)).toBeUndefined()
-      expect(lines.filter((line) => line.includes("a chat failed"))).toEqual(["Error: a chat failed 5 times in a row in its store: it is not loaded again before its next message"])
-      expect(turnRows(file)).toEqual(["1 running"])
-      yield* b.host.say(TENANT_A, uuid, "again", null)
-      yield* loadedOf(b, TENANT_A, uuid).turns.idle
-      expect(turnRows(file).every((row) => row.endsWith("done"))).toBe(true)
-      const [turns, ends] = [turnRows(file).length, events(file).filter((row) => row.type === "end").length]
-      w.faults.step = 4
-      yield* b.host.say(TENANT_A, uuid, "once more", null)
-      yield* seconds(() => events(file).filter((row) => row.type === "end").length > ends)
-      expect(turnRows(file).length).toBe(turns + 1)
+      // 1 + 2 + 4 + 8 s.
+      expect(yield* seconds(() => w.sent.length === 5)).toBe(15)
+      yield* minutes(9)
+      expect(w.sent.length).toBe(5)
+      yield* minutes(1)
+      expect(w.sent.length).toBe(6)
+      yield* minutes(9)
+      expect({ sent: w.sent.length, turns: turnRows(file), lines: ofTries(lines) }).toEqual({ sent: 6, turns: ["1 running"], lines: [LONG] })
+      w.faults.step = 0
+      yield* minutes(1)
+      expect({ sent: w.sent.length, said: saidIn(file), turns: turnRows(file) }).toEqual({ sent: 7, said: ["user hello", "asst A reply."], turns: ["1 done"] })
       yield* b.close
     })
   )
 })
 
-// The lock that is held for longer than five tries (ec-13.14): no request was
-// sent, so the count of the stops does not grow.
+test("20 tries of a turn that sent a request end it, with one line; a message during the long pause and one after the end start at once, and the count begins again after the end", async () => {
+  await quietly((file) =>
+    Effect.gen(function*() {
+      const w = world()
+      w.faults.step = 1_000
+      const lines: Array<string> = []
+      const b = yield* build(w)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      yield* logged(b.host.say(TENANT_A, uuid, "hello", null), lines)
+      yield* seconds(() => w.sent.length === 5)
+      yield* minutes(300)
+      expect({ sent: w.sent.length, holds: b.host.registry.find(TENANT_A, uuid), lines: ofTries(lines) }).toEqual({ sent: 20, holds: undefined, lines: [LONG, ENDED] })
+      // The next message, which its own load's turn may refuse: 5 requests
+      // more, then the long pause.
+      yield* Effect.exit(b.host.say(TENANT_A, uuid, "again", null))
+      yield* seconds(() => w.sent.length === 25)
+      yield* minutes(9)
+      expect(w.sent.length).toBe(25)
+      w.faults.step = 0
+      yield* b.host.say(TENANT_A, uuid, "once more", null)
+      yield* loadedOf(b, TENANT_A, uuid).turns.idle
+      expect(turnRows(file).filter((row) => !row.endsWith("done"))).toEqual([])
+      expect(saidIn(file).at(-1)).toBe("asst A reply.")
+      yield* b.close
+    })
+  )
+}, 20_000)
+
+// A chat with a long reply, whose compaction waits at the vendor for `gate`,
+// and a second message in its log, whose turn waits for that compaction.
+const compacting = (file: string, lines: Array<string>, over: Partial<World> = {}) =>
+  Effect.gen(function*() {
+    const gate = Deferred.makeUnsafe<void>()
+    const w = world({
+      compacts: true,
+      answer: (asked, n) => says(asked, n === 1 ? "A long reply. ".repeat(200) : asked.pick.model === "compactor" ? "a summary" : "A reply."),
+      slow: (asked) => (asked.pick.model === "compactor" ? Deferred.await(gate) : Effect.void),
+      ...over
+    })
+    const b = yield* build(w)
+    const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+    yield* logged(b.host.say(TENANT_A, uuid, "one", null), lines)
+    yield* until(() => w.sent.includes("compactor") && doneTurns(file) === 1)
+    yield* logged(b.host.say(TENANT_A, uuid, "two", null), lines)
+    expect(w.sent).toEqual([PICK.model, "compactor"])
+    return { w, b, gate }
+  })
+
+test("the write of a compaction fails each time: its paid requests count as a turn's do, 5 in a row, then one every 10 minutes; the message that waits for it gets its one reply by itself once the store is well", async () => {
+  await quietly((file) =>
+    Effect.gen(function*() {
+      const lines: Array<string> = []
+      const { w, b, gate } = yield* compacting(file, lines)
+      w.faults.node = 1_000
+      yield* Deferred.succeed(gate, undefined)
+      expect(yield* seconds(() => w.sent.length === 6)).toBe(15)
+      yield* minutes(9)
+      expect(w.sent.length).toBe(6)
+      yield* minutes(10)
+      expect({ sent: w.sent.length, lines: ofTries(lines), turns: turnRows(file) }).toEqual({ sent: 7, lines: [LONG], turns: ["1 done", "2 running"] })
+      w.faults.node = 0
+      yield* minutes(1)
+      expect(turnRows(file)).toEqual(["1 done", "2 done"])
+      expect(w.sent).toEqual([PICK.model, ...Array.from({ length: 7 }, () => "compactor"), PICK.model])
+      expect(saidIn(file).at(-1)).toBe("asst A reply.")
+      yield* b.close
+    })
+  )
+})
+
+test("a compaction that was written sets the count back: 4 lost compactions, one that is kept, 4 lost requests of the turn, and the turn gives its reply with no long pause", async () => {
+  await quietly((file) =>
+    Effect.gen(function*() {
+      const lines: Array<string> = []
+      const { w, b, gate } = yield* compacting(file, lines)
+      w.faults.node = 4
+      w.faults.step = 4
+      yield* Deferred.succeed(gate, undefined)
+      expect(yield* seconds(() => doneTurns(file) === 2)).toBe(30)
+      expect(w.sent).toEqual([PICK.model, ...Array.from({ length: 5 }, () => "compactor"), ...Array.from({ length: 5 }, () => PICK.model)])
+      expect(ofTries(lines)).toEqual([])
+      yield* b.close
+    })
+  )
+})
+
+test("a slow vendor, and a read of the events that fails in the load: no request goes to the model before a load is whole, then one, and the turn gives its one reply", async () => {
+  await quietly((file) =>
+    Effect.gen(function*() {
+      const w = world({ slow: () => Effect.sleep(5_000) })
+      w.faults.read = 1
+      const b = yield* build(w)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      yield* b.host.say(TENANT_A, uuid, "hello", null)
+      yield* until(() => w.faults.read === 0)
+      w.faults.after = 6
+      yield* seconds(() => w.faults.after === 0)
+      expect(w.sent.length).toBe(0)
+      yield* seconds(() => events(file).some((row) => row.type === "end"))
+      expect({ sent: w.sent.length, said: saidIn(file) }).toEqual({ sent: 1, said: ["user hello", "asst A reply."] })
+      yield* b.close
+    })
+  )
+})
+
+// No request was sent, so no try costs anything.
 test("the store busy at 12 tries of a turn in a row, before any request: the host goes on with its pauses, 30 s at the most, and the turn gives its one reply for one request, with no new message", async () => {
   await quietly((file) =>
     Effect.gen(function*() {
@@ -819,37 +955,28 @@ test("the store busy at 12 tries of a turn in a row, before any request: the hos
       // 1 + 2 + 4 + 8 + 16 s, then 7 pauses of 30 s.
       expect(yield* seconds(() => events(file).some((row) => row.type === "end"))).toBe(241)
       expect({ asked: asked.n, said: saidIn(file), turns: turnRows(file) }).toEqual({ asked: 1, said: ["user hello", "asst A reply."], turns: ["1 done"] })
-      expect(lines.filter((line) => line.includes("not loaded again"))).toEqual([])
+      expect(ofTries(lines)).toEqual([])
       yield* b.close
     })
   )
 }, 20_000)
 
-test("a fault that cannot pass: the host stops after 5 in a row, with one line and no request to the model, and the turn stays for the next message", async () => {
+test("a fault that is no passing one, before any request: the host goes on with its pauses, asks the model nothing, and the turn gives its reply once the fault is gone, with no new message", async () => {
   await quietly((file) =>
     Effect.gen(function*() {
       const w = world({ error: (op) => new StoreError({ op, cause: new Error("a refused statement") }) })
-      const asked = asks(w)
       w.faults.read = 9
       const lines: Array<string> = []
       const b = yield* build(w)
       const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* logged(b.host.say(TENANT_A, uuid, "hello", null), lines)
-      yield* seconds(() => w.faults.read === 4)
-      for (let k = 0; k < 5; k++) {
-        yield* TestClock.adjust(60_000)
-        yield* settle
-      }
-      expect({ left: w.faults.read, asked: asked.n, turns: turnRows(file) }).toEqual({ left: 4, asked: 0, turns: ["1 running"] })
-      expect(lines.filter((line) => line.includes("not loaded again"))).toEqual(["Error: a chat failed 5 times in a row in its store: it is not loaded again before its next message"])
-      w.faults.read = 0
-      yield* b.host.say(TENANT_A, uuid, "again", null)
-      yield* loadedOf(b, TENANT_A, uuid).turns.idle
-      expect(turnRows(file).every((row) => row.endsWith("done"))).toBe(true)
+      // 1 + 2 + 4 + 8 + 16 s, then 4 pauses of 30 s.
+      expect(yield* seconds(() => events(file).some((row) => row.type === "end"))).toBe(151)
+      expect({ sent: w.sent.length, said: saidIn(file), lines: ofTries(lines) }).toEqual({ sent: 1, said: ["user hello", "asst A reply."], lines: [] })
       yield* b.close
     })
   )
-})
+}, 20_000)
 
 test("a step that was written sets the count back: 4 lost requests, a step, 4 more, and the turn gives its reply", async () => {
   await quietly((file) =>
@@ -867,7 +994,8 @@ test("a step that was written sets the count back: 4 lost requests, a step, 4 mo
       const b = yield* build(w)
       const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, uuid, "hello", null)
-      yield* seconds(() => events(file).some((row) => row.type === "end"))
+      // 1 + 2 + 4 + 8 s to the step, then the same again: no long pause.
+      expect(yield* seconds(() => events(file).some((row) => row.type === "end"))).toBe(30)
       expect({ asked: asked.n, turns: turnRows(file), last: saidIn(file).at(-1) }).toEqual({ asked: 10, turns: ["1 done"], last: "asst Done." })
       yield* b.close
     })
@@ -896,7 +1024,7 @@ test("a turn that writes a step at each load and is stopped after it: the host e
         yield* settle
       }
       expect({ asked: asked.n, turns: turnRows(file) }).toEqual({ asked: 20, turns: ["1 running"] })
-      expect(lines.filter((line) => line.includes("not loaded again"))).toEqual(["Error: a turn of a chat was cut 20 times by its store: the chat is not loaded again before its next message"])
+      expect(ofTries(lines)).toEqual([ENDED])
       yield* b.close
     })
   )
@@ -976,31 +1104,136 @@ test("the host's start goes on with each turn that the last process cut, with no
   )
 })
 
-test("the host's start takes fewer than half of the places of `loaded`, 4 loads at one time: a message in for another chat finds a place, and the other cut chats go on as places come free", async () => {
+// A world whose turns' programs wait for `gate`; `started` counts them. Each
+// turn runs one program, then ends.
+const heldWorld = (over: Partial<World> = {}) => {
+  const gate = Deferred.makeUnsafe<void>()
+  const held = { gate, started: 0 }
+  const w = world({
+    answer: (asked, n) => (JSON.stringify(asked.items.at(-1)).includes("held:") ? says(asked, "Done.") : runs(asked, `again_${n}`, "slow()")),
+    run: () => Effect.andThen(Effect.sync(() => (held.started += 1)), Effect.as(Deferred.await(gate), { output: "held: 2", failed: false })),
+    ...over
+  })
+  return { w, held }
+}
+
+test("the host's start takes half of the places of `loaded` at the most: a message in for another chat finds a place, and the other cut chats go on as those end", async () => {
   await quietly((file) =>
     Effect.gen(function*() {
       yield* cutTurns(9)
-      const gate = Deferred.makeUnsafe<void>()
-      let started = 0
-      // The program that each cut turn runs next holds it at work.
-      const w = world({
-        answer: (asked, n) => (n <= 6 ? runs(asked, `again_${n}`, "slow()") : says(asked, "Done.")),
-        run: () => Effect.andThen(Effect.sync(() => (started += 1)), Effect.as(Deferred.await(gate), { output: "2", failed: false }))
-      })
-      const b = yield* build(w, { limits: { loaded: 12, unload: 30_000 } })
-      yield* until(() => started === 6)
-      for (let k = 0; k < 3; k++) {
-        yield* TestClock.adjust(1_000)
-        yield* settle
-      }
+      const { w, held } = heldWorld()
+      const b = yield* build(w, { limits: { loaded: 12 } })
+      yield* until(() => held.started === 6)
+      yield* seconds(() => true)
       expect(w.opens).toBe(6)
       const uuid = yield* b.real.make(TENANT_B, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_B, uuid, "one of now", null)
-      yield* loadedOf(b, TENANT_B, uuid).turns.idle
-      expect(doneTurns(file)).toBe(1)
-      yield* Deferred.succeed(gate, undefined)
-      yield* seconds(() => doneTurns(file) === 10)
+      yield* until(() => held.started === 7)
+      yield* Deferred.succeed(held.gate, undefined)
+      // The other three start when the first end: seconds, not the 6 minutes.
+      expect(yield* seconds(() => doneTurns(file) === 10)).toBeLessThan(6)
       expect(w.opens).toBe(10)
+      yield* b.close
+    })
+  )
+})
+
+test("3 cut chats with `loaded` 4 and two chats that messages keep busy: every cut turn ends, for the busy ones do not count against the start's places", async () => {
+  await quietly((file) =>
+    Effect.gen(function*() {
+      yield* cutTurns(3)
+      const gate = Deferred.makeUnsafe<void>()
+      let busy = 0
+      const w = world({
+        answer: (asked, n) => (JSON.stringify(asked.items).includes("a long work") ? runs(asked, `busy_${n}`, "slow()") : says(asked, "Done.")),
+        run: () => Effect.andThen(Effect.sync(() => (busy += 1)), Effect.as(Deferred.await(gate), { output: "2", failed: false }))
+      })
+      // The start's first tries fail, so that the two messages come first.
+      w.faults.open = 2
+      const b = yield* build(w, { limits: { loaded: 4 } })
+      yield* until(() => w.faults.open === 0)
+      for (let k = 0; k < 2; k++) {
+        const uuid = yield* b.real.make(TENANT_B, crypto.randomUUID(), PICK)
+        yield* b.host.say(TENANT_B, uuid, "a long work", null)
+      }
+      yield* until(() => busy === 2)
+      expect(yield* seconds(() => doneTurns(file) === 3)).toBeLessThan(15)
+      expect(turnRows(file).filter((row) => row.endsWith("running")).length).toBe(2)
+      yield* b.close
+    })
+  )
+})
+
+test("9 cut chats, each of whose first load fails, and `loaded` 8: the chats that wait for another try stay in the start's half, so another tenant's message is served; then every cut turn ends", async () => {
+  await quietly((file) =>
+    Effect.gen(function*() {
+      const failing = new Set(yield* cutTurns(9))
+      const { w, held } = heldWorld({ refuses: (chat) => failing.delete(chat) })
+      const b = yield* build(w, { limits: { loaded: 8 } })
+      yield* seconds(() => held.started === 4)
+      for (let k = 0; k < 40; k++) {
+        yield* TestClock.adjust(1_000)
+        yield* settle
+      }
+      // Four at work, of which each failed once: no other was tried.
+      expect({ started: held.started, opens: w.opens, untried: failing.size }).toEqual({ started: 4, opens: 8, untried: 5 })
+      const uuid = yield* b.real.make(TENANT_B, crypto.randomUUID(), PICK)
+      yield* b.host.say(TENANT_B, uuid, "one of now", null)
+      yield* until(() => held.started === 5)
+      yield* Deferred.succeed(held.gate, undefined)
+      yield* seconds(() => doneTurns(file) === 10)
+      expect(w.opens).toBe(19)
+      yield* b.close
+    })
+  )
+})
+
+test("a chat of the start that cannot load gives its place to the others after 5 tries, and is tried on, also after a message for it failed; its turn ends once it loads, with no new message", async () => {
+  await quietly((file) =>
+    Effect.gen(function*() {
+      yield* cutTurns(2)
+      let bad: string | undefined
+      let refusing = true
+      const w = world({
+        refuses: (chat) => {
+          bad ??= chat
+          return refusing && chat === bad
+        }
+      })
+      const b = yield* build(w, { limits: { loaded: 2 } })
+      // 1 + 2 + 4 + 8 + 16 s: the start has one place.
+      const other = yield* seconds(() => doneTurns(file) === 1)
+      expect(other).toBeGreaterThanOrEqual(15)
+      expect(other).toBeLessThanOrEqual(31)
+      expect(yield* Effect.flip(b.host.say(TENANT_A, bad!, "again", null))).toBeInstanceOf(StoreError)
+      refusing = false
+      expect(yield* seconds(() => doneTurns(file) === 2)).toBeLessThanOrEqual(31)
+      yield* b.close
+    })
+  )
+})
+
+test("a message for a chat of the start has it from then on: the start's place is free while that turn still runs, and the chat stays loaded for the 6 minutes; a chat that no message came for is unloaded after 2 s", async () => {
+  await quietly((file) =>
+    Effect.gen(function*() {
+      const uuids = yield* cutTurns(2)
+      const { w, held } = heldWorld()
+      const b = yield* build(w, { limits: { loaded: 3 } })
+      const loaded = (uuid: string) => b.host.registry.find(TENANT_A, uuid)?.loaded !== undefined
+      yield* until(() => held.started === 1)
+      const [mine, other] = loaded(uuids[0]!) ? [uuids[0]!, uuids[1]!] : [uuids[1]!, uuids[0]!]
+      yield* seconds(() => true)
+      expect({ started: held.started, other: loaded(other) }).toEqual({ started: 1, other: false })
+      yield* b.host.say(TENANT_A, mine, "again", null)
+      yield* until(() => held.started === 2)
+      expect({ mine: loaded(mine), other: loaded(other) }).toEqual({ mine: true, other: true })
+      yield* Deferred.succeed(held.gate, undefined)
+      yield* until(() => rows(file, "select n from everchat_turn where status = 'running'").length === 0)
+      yield* seconds(() => !loaded(other))
+      yield* minutes(5)
+      expect(loaded(mine)).toBe(true)
+      yield* minutes(2)
+      expect(loaded(mine)).toBe(false)
       yield* b.close
     })
   )

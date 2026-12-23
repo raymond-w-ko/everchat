@@ -1206,42 +1206,17 @@ test("a turn whose end could not be written stays running, with a message that c
   )
   const got = await withTurns(file, wire, noPrograms, Effect.gen(function*() {
     const turnsService = yield* Turns
-    const before = yield* turnsService.progress
     yield* turnsService.say("one")
     yield* turnsService.stopped
-    return { before, after: yield* turnsService.progress, refused: (yield* Effect.flip(turnsService.say("two")))._tag }
+    return (yield* Effect.flip(turnsService.say("two")))._tag
   }), undefined, { store: fails })
   // The step is written, and its turn's end is not.
-  assert.deepStrictEqual(got, { before: { asked: false, stepped: false, ended: false }, after: { asked: false, stepped: true, ended: false }, refused: "StoreError" })
+  assert.equal(got, "StoreError")
   assert.deepStrictEqual(turns(file).map((row) => row["status"]), ["running"])
-  const progress = await withTurns(file, wire, noPrograms, Turns.use((turnsService) => Effect.andThen(turnsService.idle, turnsService.progress)))
-  assert.deepStrictEqual(progress, { asked: false, stepped: false, ended: true })
+  await withTurns(file, wire, noPrograms, Turns.use((turnsService) => turnsService.idle))
   assert.deepStrictEqual(turns(file).map((row) => row["status"]), ["done"])
   assert.deepStrictEqual(messages(file).map((row) => row.text), ["one", "Hello."])
   assert.equal(wire.sent.length, 1)
-})
-
-test("progress: a request whose step could not be written leaves `asked` true and `stepped` false", async () => {
-  const file = newFile()
-  const wire = fakeWire((asked) => says(asked, "Hello."))
-  const fails = Layer.effect(
-    Store,
-    Effect.map(Store, (store) =>
-      Store.of({
-        ...store,
-        commit: (change) =>
-          change.event?._tag === "logged" && change.event.then.some((one) => one._tag === "addTurnItem" && one.kind === "turn")
-            ? Effect.fail(new StoreError({ op: "transaction", cause: new Error("the test's fault") }))
-            : store.commit(change)
-      }))
-  )
-  const got = await withTurns(file, wire, noPrograms, Effect.gen(function*() {
-    const turnsService = yield* Turns
-    yield* turnsService.say("one")
-    yield* turnsService.stopped
-    return yield* turnsService.progress
-  }), undefined, { store: fails })
-  assert.deepStrictEqual(got, { asked: true, stepped: false, ended: false })
 })
 
 // Busy now, and the last work

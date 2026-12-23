@@ -77,11 +77,9 @@
 // fault, and `say` and `ready` fail with it before they write, so no second
 // turn starts beside the one whose row runs. A key that the chat has still
 // gives its first message (`repeat`). The loop's owner makes it again over
-// the store, as a restart (below), and the turn goes on. `progress` tells it
-// what the launch did, so that it can bound the requests that it repeats:
-// whether a request was sent since the last step was written, and whether a
-// step, or a turn's end, was written. A host does it by itself (docs/host.md, section 2, "A loop
-// that stopped"); the terminal and the pipe say it to the person.
+// the store, as a restart (below), and the turn goes on. A host does it by
+// itself (docs/host.md, section 2, "A loop that stopped"); the terminal and
+// the pipe say it to the person.
 //
 // A turn's request
 //
@@ -304,13 +302,6 @@ export const Kept = Schema.Union([
 ])
 export type Kept = typeof Kept.Type
 
-// What a launch did (`Turns.progress`).
-export interface Progress {
-  readonly asked: boolean
-  readonly stepped: boolean
-  readonly ended: boolean
-}
-
 // How a turn ended (`run`): `drive` writes it.
 interface Outcome {
   readonly status: "done" | "stopped" | "failed"
@@ -500,11 +491,6 @@ export class Turns extends Context.Service<Turns, {
   // error, or one of the op `turn` over a defect (the head comment, "A loop
   // that stopped"). It never ends while the loop works.
   readonly stopped: Effect.Effect<StoreError>
-  // What this launch did, now: `asked`, whether it sent a turn's request to
-  // the model after the last step that it wrote (its reply is lost if the
-  // loop stops now, and the next launch asks again); `stepped`, whether it
-  // wrote a step; `ended`, whether it wrote a turn's end.
-  readonly progress: Effect.Effect<Progress>
   // What happens, as it happens.
   readonly events: Stream.Stream<TurnEvent>
   // The same, for a listener that must miss nothing from a known moment on:
@@ -551,10 +537,6 @@ export class Turns extends Context.Service<Turns, {
         // it on, no message and no offer is logged.
         let fault: StoreError | null = null
         const faulted = yield* Deferred.make<StoreError>()
-        // What `progress` gives.
-        let asked = false
-        let stepped = false
-        let ended = false
         const clock = yield* Clock.Clock
         // When the last turn ended; the layer's start before any.
         let rested = clock.currentTimeMillisUnsafe()
@@ -851,7 +833,6 @@ export class Turns extends Context.Service<Turns, {
         // One request of the turn: its step, or why the turn failed.
         const step = Effect.fnUntraced(function*(turn: Turn, head: Head, items: ReadonlyArray<Kept>) {
           let reply: Reply | null = null
-          asked = true
           const answered = yield* Effect.result(Stream.runForEach(ask.stream({ session, pick: turn.pick, head, items: items.map(item) }), (event) => {
             if (event.type === "end") {
               reply = event.reply
@@ -874,11 +855,7 @@ export class Turns extends Context.Service<Turns, {
                   _tag: "addUsage" as const,
                   usage: { served: "turn" as const, turn: turn.id, pick: got.pick, request: got.request, ...got.usage, expected: got.cache?.expected ?? null }
                 }])
-            ],
-            () => Effect.sync(() => {
-              asked = false
-              stepped = true
-            })
+            ]
           )
           if (got.stop !== "done") {
             return failed(got.stop === "max" ? "the model reached the most tokens it may write" : "the vendor's content filter stopped the reply")
@@ -990,8 +967,6 @@ export class Turns extends Context.Service<Turns, {
               // failed turn, the source's offer starts the next turn.
               const following: Effect.Effect<Turn | null, StoreError> = Effect.gen(function*() {
                 const next = yield* end(at, outcome.status, outcome.why, outcome.status === "failed" ? undefined : begin(), (next) => {
-                  asked = false
-                  ended = true
                   if (next !== null && running !== null) {
                     running.turn = next.id
                   }
@@ -1218,7 +1193,7 @@ export class Turns extends Context.Service<Turns, {
         // after the turn's call in flight.
         yield* Effect.addFinalizer(() => Effect.all([memory.cut, Scope.close(turns, Exit.void)], { concurrency: 2, discard: true }))
 
-        return Turns.of({ say, stop, note, ready, idle, busy, worked, stopped: Deferred.await(faulted), progress: Effect.sync(() => ({ asked, stepped, ended })), events: Stream.fromPubSub(hub), subscribe: PubSub.subscribe(hub) })
+        return Turns.of({ say, stop, note, ready, idle, busy, worked, stopped: Deferred.await(faulted), events: Stream.fromPubSub(hub), subscribe: PubSub.subscribe(hub) })
       })
     )
 }

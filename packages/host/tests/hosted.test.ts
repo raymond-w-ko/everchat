@@ -112,6 +112,13 @@
 //   turn goes on and gives its one reply with no new message. Each message is
 //   in its log once, each chat's events have no hole and one `accepted` for
 //   each send, every turn ends, and the host keeps its lease (epoch 1).
+// - The table of the token use held by root while a compaction's result is
+//   written (`tests/quick.ts`: the entry with short pauses): the message that
+//   waits for that compaction is accepted. A table that others can read:
+//   each load again pays for one compaction, 5 in a row, and then comes the
+//   long pause, as the fake vendor's count says. A table that they cannot:
+//   the loads fail, and pay nothing. Once the table is free, the message gets
+//   its one reply with no new send.
 // - The inference gateway repeats the key in its errors, in the body and in
 //   the code field, for a try that is sent again and for the last one: the
 //   key is in no answer of a route, no line of the host and no row; the
@@ -163,6 +170,7 @@ import { chatsLayerNoDatabase } from "@everchat/mariadb/store"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "@everchat/mariadb/testing"
 import { make, STAGE } from "@everchat/mariadb/testing/schema"
 import { makeBackendToken, makeToken } from "@everchat/server/backend"
+import { COMPACTOR } from "../src/main.ts"
 import { authority } from "./certs.ts"
 
 const GIVEN = process.env[VARIABLE]
@@ -173,6 +181,7 @@ const SLOW = 4 * WAIT_MAX
 const ENTRY = path.join(import.meta.dir, "../src/main.ts")
 const HELD_ENTRY = path.join(import.meta.dir, "held.ts")
 // The entry with the tests' client of AWS Secrets Manager.
+const QUICK_ENTRY = path.join(import.meta.dir, "quick.ts")
 const ROTATED_ENTRY = path.join(import.meta.dir, "rotated.ts")
 
 // The administrator's files, and the tables whose rows are of a chat.
@@ -206,11 +215,14 @@ const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
 // The fake vendor: each request gets a reply of text, in OpenAI's frames:
 // the answer to the newest of the cases' messages (`MESSAGES`) in the
 // request, so that each reply's text is known before the case runs.
-const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the refused message", "the deploy's message", "the crash's message"]
+const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the refused message", "the deploy's message", "the crash's message", "the long message"]
 const answerTo = (body: string): string => {
   const newest = MESSAGES.map((said) => ({ said, at: body.lastIndexOf(said) })).filter((one) => one.at >= 0).sort((x, y) => y.at - x.at)[0]
-  return newest === undefined ? "no message of the cases" : `the answer to ${newest.said}`
+  return newest === undefined ? "no message of the cases" : `the answer to ${newest.said}` + (newest.said === LONG ? " and more of it".repeat(200) : "")
 }
+// A message whose reply is long, so that the memory compacts it. A chat's
+// compactions wait for `summed(chat).release()`.
+const LONG = "the long message"
 const frame = (event: Record<string, unknown>) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`
 const usage = { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 105 }
 const reply = (said: string) => [
@@ -235,7 +247,14 @@ const HELD = ["the held message", "the deleted chat's message", "the deleted ten
 const vendor = () => {
   const holds = new Map(HELD.map((said) => [`the answer to ${said}`, { arrived: Promise.withResolvers<void>(), released: Promise.withResolvers<void>(), came: false }]))
   // Each request's chat (`X-Session-ID`) and body, in their order.
-  const asked: Array<{ chat: string | null; body: string }> = []
+  // `sums`: a compaction's; `at`: when it came.
+  const asked: Array<{ chat: string | null; body: string; sums: boolean; at: number }> = []
+  const sums = new Map<string | null, { arrived: PromiseWithResolvers<void>; released: PromiseWithResolvers<void> }>()
+  const summed = (chat: string | null) => {
+    const got = sums.get(chat) ?? { arrived: Promise.withResolvers<void>(), released: Promise.withResolvers<void>() }
+    sums.set(chat, got)
+    return got
+  }
   let refusals = 0
   const server = Bun.serve({
     port: 0,
@@ -243,7 +262,14 @@ const vendor = () => {
     idleTimeout: 0,
     fetch: async (request) => {
       const body = await request.text()
-      asked.push({ chat: request.headers.get("x-session-id"), body })
+      const chat = request.headers.get("x-session-id")
+      const isSum = (JSON.parse(body) as { model?: string }).model === COMPACTOR.model
+      asked.push({ chat, body, sums: isSum, at: Date.now() })
+      if (isSum) {
+        summed(chat).arrived.resolve()
+        await summed(chat).released.promise
+        return new Response(reply("a summary").map(frame).join(""), { status: 200, headers: { "content-type": "text/event-stream" } })
+      }
       const said = answerTo(body)
       // A gateway that repeats the request's key: a try that may be sent
       // again, then a refusal.
@@ -266,7 +292,7 @@ const vendor = () => {
     if (hold === undefined) throw new Error(`${said} is not held`)
     return { arrived: hold.arrived.promise, release: () => hold.released.resolve() }
   }
-  return { address: "http://127.0.0.1:" + server.port, stop: () => server.stop(true), held, asked }
+  return { address: "http://127.0.0.1:" + server.port, stop: () => server.stop(true), held, asked, summed: (chat: string) => ({ arrived: summed(chat).arrived.promise, release: () => summed(chat).released.resolve() }) }
 }
 
 const open: Array<() => unknown> = []
@@ -621,6 +647,20 @@ for (const server of PATHS) {
         return conn
       }).pipe(Scope.provide(scope)))
       return { commit: () => Effect.runPromise(conn.executeUnprepared("commit", [], undefined)) }
+    }
+
+    // Root holds the table `table` until `unlock`: with a lock of `kind`
+    // `read`, others read it and do not write it; with `write`, neither.
+    const holdTable = async (at: Place, table: string, kind: "read" | "write") => {
+      const scope = await Effect.runPromise(Scope.make())
+      open.push(() => Effect.runPromise(Scope.close(scope, Exit.void)))
+      const conn = await Effect.runPromise(Effect.gen(function*() {
+        const sql = Context.get(yield* Layer.build(session({ socket: one().socket, user: "root", schema: at.name, pool: 1 })), SqlClient.SqlClient)
+        const conn = yield* sql.reserve
+        yield* conn.executeUnprepared(`lock tables ${table} ${kind}`, [], undefined)
+        return conn
+      }).pipe(Scope.provide(scope)))
+      return { unlock: () => Effect.runPromise(conn.executeUnprepared("unlock tables", [], undefined)) }
     }
 
     // The rows of a chat that a launch writes, as lines: each message (its
@@ -1447,6 +1487,41 @@ for (const server of PATHS) {
       expect(await stop(h, "SIGTERM")).toBe(130)
       expect(await leaseOf(at)).toBe("1 ended")
     }, SLOW)
+
+    for (const kind of ["read", "write"] as const) {
+      test(`the table of the token use is held with a ${kind} lock while a compaction's result is written: ${kind === "read" ? "5 paid compactions in a row, then the long pause" : "the loads that fail pay nothing"}; once the table is free, the message that waits for it gets its one reply with no new send`, async () => {
+        const at = await place()
+        const tenant = crypto.randomUUID()
+        const [chat] = await chatsOf(at, tenant, 1)
+        const auth = await token(tenant, [chat!])
+        const h = await host(at, at.config, QUICK_ENTRY)
+        const { arrived, release } = fake!.summed(chat!)
+        expect((await send(h, chat!, auth, LONG, "key-1")).status).toBe(200)
+        expect(await within(arrived, 15_000)).toBe(undefined)
+        await ended(h, chat!, auth, 1)
+        expect((await send(h, chat!, auth, "the second message", "key-2")).status).toBe(200)
+        const table = await holdTable(at, "everchat_usage", kind)
+        release()
+        // Each write waits for the table until its bound (1 s).
+        if (kind === "read") expect(await within(h.told("a chat lost the results of 5 requests"), 20_000)).not.toBe("late")
+        else await until("the fourth launch", async () => Number((await one().query(`use ${at.name}; select count(*) from everchat_launch`)).trim()) >= 4)
+        const of = (sums: boolean) => fake!.asked.filter((one) => one.chat === chat && one.sums === sums)
+        const paid = of(true).length
+        // The first compaction was sent before the first turn's end was
+        // written, so that end may set the count back once.
+        expect(paid).toBeGreaterThanOrEqual(kind === "read" ? 5 : 1)
+        expect(paid).toBeLessThanOrEqual(kind === "read" ? 6 : 1)
+        expect(of(false).length).toBe(1)
+        await table.unlock()
+        const all = await ended(h, chat!, auth, 5)
+        expect(all.filter((event) => event.type === "message").map((event) => said(event)[2]).at(-1)).toBe("the answer to the second message")
+        expect({ sums: of(true).length, turns: of(false).length }).toEqual({ sums: paid + 1, turns: 2 })
+        const times = of(true).map((one) => one.at)
+        if (kind === "read") expect(times[paid]! - times[paid - 1]!).toBeGreaterThanOrEqual(3_000)
+        expect((await one().query(`use ${at.name}; select concat(n, ' ', status) from everchat_turn order by n`)).trim()).toBe("1 done\n2 done")
+        expect(await stop(h, "SIGTERM")).toBe(130)
+      }, SLOW)
+    }
 
     test("a gateway that repeats the key in its errors, in the body and in the code field, for a try that is sent again and for the last one: the key is in no event, message, line or row", async () => {
       const at = await place()

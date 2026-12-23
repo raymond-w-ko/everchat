@@ -353,7 +353,9 @@ launch. A client that only reads never loads a chat.
 An idle chat uses no memory: the host unloads it after 6 minutes with no work
 (`docs/design.md`, "Tenants and isolation" [Q12, Q20]). Work is a turn that runs, a
 compaction that runs, or a call that runs (lead, ec-mxcl, decision 10). A connected
-client is no work: the chat unloads and the client stays connected to its channel.
+client is no work: the chat unloads and the client stays connected to its channel. A chat
+that the host's start loaded, and that no message came for since, is unloaded after 2 s
+with no work (below, "The turns that the last process left").
 
 The host's timer of a loaded chat: a fiber that sleeps until 6 minutes after the last
 work, then takes the channel's lock, and unloads the chat when it has no work and its last
@@ -393,7 +395,7 @@ lock, finds no loaded chat, and loads it again. It is not lost. A message never 
 scope that is closing, because the load, the unload and each message in take the same
 lock.
 
-**A loop that stopped** (ec-13.10; `packages/server/src/loaded.ts`, `recover`). A turn
+**A loop that stopped** (ec-13.10, ec-13.17; `packages/server/src/loaded.ts`, `recover`). A turn
 whose read or write of the store fails stops the chat's turn loop: its row stays running,
 and the loop refuses each later message (`Turns.stopped`, `packages/core/src/turn.ts`),
 so no second turn runs beside it. The host waits for that. It takes the channel's lock,
@@ -401,20 +403,24 @@ unloads the chat (steps 1 to 3), and loads it again by itself, so the turn goes 
 no new message. The same follows a message whose own write failed: the unload cuts a turn
 that ran.
 
-- The pause before the first try is 1 s, and it doubles after each try, up to 30 s. A try
-  takes the channel's lock, for the limit `lock` at the most. While it sleeps, one fiber
-  holds the channel; a message that comes then loads the chat at once, as any message, and
-  the fiber ends.
-- A passing fault (`unreached`: a lost connection, a wait for a lock that ended at its
-  bound, a deadlock) and a full host are tried again for as long as it takes, also when
-  the load passes and the turn then meets the fault. A chat that is gone ends the tries.
-- What costs money, or cannot pass, has an end (ec-13.14). `Turns.progress` says what the
-  launch did. Two counts, each with one line of the log at its end, and then the chat's
-  next message loads it:
-  - five stops in a row, each of which lost a request to the model with no step written,
-    or met a fault that is not passing. A step that was written sets the count back;
-  - twenty launches of one turn that sent a request or wrote a step, and stopped. Only the
-    turn's end sets it back: a turn may write a step each time and stop after it.
+- One fiber sleeps, takes the channel's lock and loads the chat, for the limit `lock` at
+  the most, until the load passes. It holds the channel meanwhile. A chat that is gone
+  ends it. A message that comes then loads the chat at once, as any message, and the
+  fiber ends; when that load fails, the fiber goes on.
+- **What costs money is bounded, whatever the path** (ec-13.17). Every request of a chat
+  to a model, a turn's or a compaction's, passes one place just before the wire
+  (`BeforeSend`, `packages/core/src/ask.ts`). It waits there until the chat's load is
+  whole, so a load that fails has paid nothing; then the host notes that a request is out.
+  A commit that has the result (a turn's step, a compaction) takes the note back. Each end
+  of a load, also of one that failed, adds what is noted to one count of the chat:
+  - A try that paid for nothing it lost: the pause before the next one is 1 s, then twice
+    as long after each try, up to 30 s, with no end, whatever the fault is.
+  - A try that sent a request and lost its result is a **paid loss**. After five in a row
+    the pause is 10 minutes, with one line of the log: so the turn still gets its reply by
+    itself once the store is well. A result that was written sets this count back.
+  - Twenty tries of one turn that sent a request, whether a result was written or not, are
+    the end, with one line of the log: the chat's next message loads it, and the count
+    begins again. Before that, only a turn's end sets this count back.
 - A message whose send met the stop gets `503 busy` when the fault is a passing one, else
   `500 internal`. Its send again with the same key passes once the store is well. A key
   that is in the log gives `repeat`. So each message is in the log once and gets its one
@@ -433,11 +439,19 @@ end and the next message").
 
 - It does not hold up the start: the host serves meanwhile. A message for such a chat
   loads it at once, as any message, and the start passes over it.
-- Four loads at one time, and only while fewer than half of the places of `loaded` are
-  taken: a message in finds a place. The others wait until a chat unloads.
+- **These loads always make progress, and never crowd out others** (ec-13.17). The start has
+  half of the places of `loaded`. Only its own chats count against them, and the chats that
+  messages loaded do not; the full bound of `loaded` holds for both. Four of the start's
+  loads run at one time; the chats that find no place wait in a queue.
+- A chat keeps its place of the start while its turn runs, and while it waits for another
+  try after a fault. The place is free again when the chat is unloaded, which for such a
+  chat comes 2 s after its last work, not 6 minutes; when a message for it comes, for from
+  then on it is a chat as any other; and when its tries end. A chat whose loads failed five
+  times in a row, or that has the pause of 10 minutes, gives its place back and goes to the
+  end of the queue after its pause, so it never keeps the others waiting.
 - The read is tried again while the store is away, with the pauses above. Another fault of
   it is one line of the log, and each turn then waits for its chat's next message. A load
-  that fails is tried again as after a stop.
+  that fails is tried again as after a stop, and stays under the limits above.
 - A turn that ends the process each time (its program or its reply takes the memory, for
   example) makes no endless loop of starts and paid requests: a process that dies leaves
   the chat's launch open, and the next load closes it as `crash`. A turn with five such

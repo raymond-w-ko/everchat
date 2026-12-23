@@ -86,7 +86,7 @@ import type { Sent, Turns } from "@everchat/core/turn"
 import { type Channel, makeRegistry, type Registry } from "./channel.ts"
 import { utf8 } from "./fit.ts"
 import { type Limits, limits as makeLimits, type LimitsRefused } from "./limits.ts"
-import { type LaunchFields, type LoadedChat, type LoadedFull, makeLoader, type StackFailed } from "./loaded.ts"
+import { type Again, type LaunchFields, type LoadedChat, type LoadedFull, makeLoader, type StackFailed } from "./loaded.ts"
 import { makeRate, type TooMany } from "./rate.ts"
 import { makeReads, type ReadPlaces } from "./reads.ts"
 
@@ -104,6 +104,8 @@ export interface HostOptions {
   readonly origins: ReadonlyArray<string>
   // The limits of section 8, each with its default.
   readonly limits?: Partial<Limits>
+  // The pauses and the counts of a load again (loaded.ts, `AGAIN`).
+  readonly again?: Partial<Again> | undefined
 }
 
 // The secret is shorter than 32 bytes. Neither the error nor its text holds
@@ -214,7 +216,7 @@ const make = (options: HostOptions) =>
       stop: base.stop
     }
 
-    const loader = yield* makeLoader({ stack: options.stack, launch: options.launch, limits, registry })
+    const loader = yield* makeLoader({ stack: options.stack, launch: options.launch, limits, registry, again: options.again })
 
     // The rate, by the pair of the tenant and the chat.
     const rate = makeRate(limits.said, limits.saidWindow)
@@ -227,7 +229,7 @@ const make = (options: HostOptions) =>
     // `said` gets the `Sent` from the core's `told`, which runs in that step.
     const work = (channel: Channel<LoadedChat>, text: string, key: string | null, said: (sent: Sent) => void) =>
       Effect.gen(function*() {
-        const chat = channel.loaded ?? (yield* loader.load(channel))
+        const chat = yield* loader.load(channel)
         return yield* chat.turns.say(text, key, (sent) => Effect.sync(() => said(sent)))
       })
 
@@ -266,7 +268,7 @@ const make = (options: HostOptions) =>
             // key's check above, and the limit `key` at most 128).
             if (error._tag === "Some" && error.value instanceof StoreError) {
               failed = true
-              yield* loader.recover(channel, error.value)
+              yield* loader.recover(channel)
             }
             if (error._tag === "Some") yield* logged(error.value)
           }

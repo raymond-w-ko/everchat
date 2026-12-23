@@ -22,6 +22,8 @@ every file, and says why the package is there ("Be modular").
 - `packages/host/tests/rotated.ts`: the entry (its `run`) with a login from
   a secret, over a client of the tests in the place of the SDK's of AWS
   (`Seams.credentials`): the secret is a file, and each read is counted.
+- `packages/host/tests/quick.ts`: the entry (its `run`) with short pauses of
+  a chat's load again (`Seams.again`).
 - `Dockerfile` and `.dockerignore`, at the root: the container image ("The
   container image"). `docs/deploy.md`: the guide for the administrator of a
   deployment; `src/main.test.ts` reads its example of the config and its
@@ -70,7 +72,11 @@ every file, and says why the package is there ("Be modular").
   with TLS, the config from the variable and the user made with `require
   ssl`; the server restarted under a host that serves, with two turns in
   flight (503 busy while it is down, then the same sends pass with their
-  keys, under the same lease, each message and event once); each fault of
+  keys, under the same lease, each message and event once); the table of the
+  token use held by root while a compaction's result is written
+  (`tests/quick.ts`: 5 paid compactions in a row, then the long pause; with
+  a table that nobody else can read, the loads fail and pay nothing; then
+  the message that waits gets its one reply with no new send); each fault of
   a store that a host cannot use at its start, over TCP with TLS and by a
   socket, by its line; another stage in
   the database than the config's, or none (code 1 and one line, the lease
@@ -200,8 +206,9 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
 - A turn whose read or write fails because the database is away, or because
   another transaction holds a lock too long, stops the turn loop of its
   chat. The host unloads the chat and loads it again by itself once the
-  database answers, so the turn goes on with no new message
-  (`docs/host.md`, section 2, "A loop that stopped").
+  database answers, so the turn goes on with no new message. The requests
+  to the model that this loses are bounded (`docs/host.md`, section 2, "A
+  loop that stopped").
 - A turn that the end of the last process cut (a deploy, a crash) goes on
   at the start of the next one, once it holds the lease (section 2, "The
   turns that the last process left").

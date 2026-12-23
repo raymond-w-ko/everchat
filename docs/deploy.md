@@ -269,21 +269,24 @@ the database is well:
 
 - A turn that could not read or write goes on by itself: the host loads its chat
   again, at first after 1 second, then with longer pauses, 30 seconds at the most.
-  It does so for as long as the database is away or busy.
+  It does so for as long as it takes.
 - A turn that a deploy, a crash or a lost lease cut goes on in the next host: at
   its start, once it holds the lease, it loads each chat with such a turn, a few at
-  a time. They take at most half of its places for loaded chats, so there is room
-  for new messages.
+  a time. These chats take at most half of its places for loaded chats, so there
+  is room for new messages; and chats that new messages keep busy do not hold them
+  up.
 
-A request to a model costs money, and one whose reply could not be kept is sent
-again. So there are three limits. At each of them a line of the host says so, and
-the chat waits for its next message, which makes the turn go on:
+A request to a model costs money, and one whose result could not be kept is sent
+again: a turn's request, and one that compacts the chat's memory. So their count is
+bounded. At each of these limits a line of the host says so:
 
-| The host tries no more when | Limit |
+| When | What the host does |
 | --- | --- |
-| a chat stopped again and again in a way that waiting does not cure, or each time after a request to the model whose reply could not be kept | 5 in a row |
-| one turn was stopped after a request to the model or a kept reply | 20 times |
-| the host was killed, crashed or lost its lease while the turn ran. This counts at a start only | 5 times |
+| the results of 5 requests of a chat in a row could not be kept | it tries that chat only every 10 minutes from then on. Once the database is well, the message still gets its reply by itself, within 10 minutes |
+| 20 tries of one turn sent a request, and the database cut each | it tries no more: the chat waits for its next message |
+| the host was killed, crashed or lost its lease 5 times while the turn ran | the next start does not load the chat: it waits for its next message |
+
+A new message for the chat starts at once, at each of them.
 
 ## 6. The health, and a rolling deploy
 

@@ -30,7 +30,7 @@
 
 import { Context, Effect, Layer, Option, Random, Stream } from "effect"
 import { Cache } from "./cache.ts"
-import { type Event, type Reply, type Request, VendorWire, WireError } from "./request.ts"
+import { type Event, type Reply, type Request, VendorWire, type Wire, WireError } from "./request.ts"
 
 // This module's diagnostics name it as their source (diagnostics.ts).
 const diagnostic = Effect.annotateLogs("source", "ask")
@@ -43,6 +43,14 @@ export const TRIES = 5
 // between half and all of that. A test replaces it.
 export const AskDelay = Context.Reference<(n: number) => Effect.Effect<number>>("everchat/ask/AskDelay", {
   defaultValue: () => (n) => Effect.map(Random.nextBetween(0.5, 1), (part) => Math.round(Math.min(60_000, 1000 * 2 ** (n - 1)) * part))
+})
+
+// What runs just before each send of a request to its wire, each try too: the
+// one place that every request of a chat to a model passes, a turn's and a
+// compaction's. A host counts there, and holds a request until the chat is
+// loaded (`@everchat/server`, loaded.ts). It is read at the layer's build.
+export const BeforeSend = Context.Reference<Effect.Effect<void>>("everchat/ask/BeforeSend", {
+  defaultValue: () => Effect.void
 })
 
 export interface Asking {
@@ -60,6 +68,7 @@ export class Ask extends Context.Service<Ask, {
     Effect.gen(function*() {
       const cache = yield* Cache
       const delay = yield* AskDelay
+      const before = yield* BeforeSend
       // The wires that the layer was given, one for each vendor.
       const wires = yield* Effect.context<VendorWire>()
 
@@ -71,8 +80,9 @@ export class Ask extends Context.Service<Ask, {
             new WireError({ kind: "input", message: `no wire for the vendor "${request.pick.vendor}"`, retry: false, began: false, after: null, status: null, code: null, request: null })
           )
         }
+        const wire: Wire = { ...found.value, send: (asked) => Stream.unwrap(Effect.as(before, found.value.send(asked))) }
         const attempt = (n: number): Stream.Stream<Event, WireError> =>
-          cache.send(found.value, request, patient).pipe(
+          cache.send(wire, request, patient).pipe(
             Stream.catch((error) => {
               const again = error.retry && (patient || (!error.began && n < TRIES))
               if (!again) {
