@@ -24,9 +24,11 @@
 //   sees what committed before it (a pick that another connection made:
 //   `pickOf`). READ COMMITTED needs a binary log by rows; the start's check
 //   (`./check`) refuses a server whose `binlog_format` is STATEMENT. With
-//   `idle` (`sessionOver(logins, idle)`, `session(options, idle)`), it runs
-//   `sessionText(idle)`, `SESSION` and `idle_transaction_timeout`: the
-//   bound of the lease's store on a process stopped inside a write. The
+//   `bounds` (`sessionOver(logins, bounds)`, `session(options, bounds)`), it
+//   runs `sessionText(bounds)`: `SESSION`, `idle_transaction_timeout` (the
+//   bound of the lease's store on a process stopped inside a write), and
+//   `innodb_lock_wait_timeout` (its bound on a write that waits for a lock,
+//   so that it does not hold back the lease's renew). The
 //   layer keeps the driver's connections that have run `SESSION` (by
 //   mysql2's connection of the pool, its `conn`, held weakly), so a
 //   connection that the pool makes later runs it at its first use, and
@@ -80,8 +82,7 @@
 // `sessionOver` takes the one in the context, so that a caller can share
 // one pool among its layers.
 //
-// What it is not: no statement of the store, no dialect, and no limit of a
-// lock's wait (the server's own holds); the server, TCP and TLS are the
+// What it is not: no statement of the store and no dialect; the server, TCP and TLS are the
 // driver's client's (`./client`).
 
 import { MysqlClient } from "@effect/sql-mysql2"
@@ -99,17 +100,28 @@ export const SQL_MODE = "STRICT_ALL_TABLES,SIMULTANEOUS_ASSIGNMENT,ERROR_FOR_DIV
 export const SESSION = `set session sql_mode = '${SQL_MODE}', sql_quote_show_create = 1, time_zone = '+00:00', autocommit = 1; ` +
   "set session transaction isolation level read committed"
 
-// The text that sets a connection's session with a bound on an idle
-// transaction: `SESSION`, then `idle_transaction_timeout`, in whole
-// seconds. The server ends the connection (and so rolls its transaction
+// The bounds of a session, in whole seconds: on a transaction that waits
+// with no statement (`idle`), and on a statement's wait for a lock (`lock`;
+// none: the server's own, 50 s by default).
+export interface Bounds {
+  readonly idle: number
+  readonly lock?: number | undefined
+}
+
+// The text that sets a connection's session with `bounds`: `SESSION`, then
+// `idle_transaction_timeout`, then `innodb_lock_wait_timeout`. A statement
+// that waits past `lock` fails with 1205, and its write is rolled back.
+// `idle`: the server ends the connection (and so rolls its transaction
 // back) when a transaction waits that long with no statement: a process
 // that stopped inside a write (a pause, a frozen machine) then holds the
 // fence's lock, and the chat's, no longer than that. Not
 // `idle_write_transaction_timeout`: on 10.11 and 11.8 a transaction with
 // only locking reads (the fence) is not a write to the server, and it
 // does not end it.
-export const sessionText = (idle: number | undefined): string =>
-  idle === undefined ? SESSION : `${SESSION}; set session idle_transaction_timeout = ${idle}`
+export const sessionText = (bounds: Bounds | undefined): string =>
+  bounds === undefined
+    ? SESSION
+    : `${SESSION}; set session idle_transaction_timeout = ${bounds.idle}` + (bounds.lock === undefined ? "" : `, innodb_lock_wait_timeout = ${bounds.lock}`)
 
 // The server's errors whose reason is a `ConstraintError`.
 export const CONSTRAINTS: ReadonlySet<number> = new Set([1451, 1452, 4025])
@@ -331,15 +343,15 @@ const acquirer = (driver: SqlClient.SqlClient, logins: Logins, set: WeakSet<obje
 
 // The store's client over the driver's client in the context: `SqlClient`,
 // over that one pool, and `Taken`, its connections taken now; `logins`, the
-// ones that the driver's client was made with; with `idle`, the bound in
-// seconds on an idle transaction (`sessionText`), none without.
-export const sessionOver = (logins: Logins, idle?: number): Layer.Layer<SqlClient.SqlClient | Taken, never, MysqlClient.MysqlClient> => Layer.effectContext(
+// ones that the driver's client was made with; with `bounds`, the session's
+// (`sessionText`), none without.
+export const sessionOver = (logins: Logins, bounds?: Bounds): Layer.Layer<SqlClient.SqlClient | Taken, never, MysqlClient.MysqlClient> => Layer.effectContext(
   Effect.gen(function*() {
     const driver = yield* MysqlClient.MysqlClient
     const taken = new Set<number>()
     const sql = yield* SqlClient.make({
       driver: "mysql2",
-      acquirer: acquirer(driver, logins, new WeakSet(), sessionText(idle), taken),
+      acquirer: acquirer(driver, logins, new WeakSet(), sessionText(bounds), taken),
       compiler: MysqlClient.makeCompiler(),
       releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
       isTransaction,
@@ -350,7 +362,7 @@ export const sessionOver = (logins: Logins, idle?: number): Layer.Layer<SqlClien
 ).pipe(Layer.provide(Reactivity.layer))
 
 // The store's client over the server of `options`: `SqlClient` and
-// `Taken`, with `idle` as `sessionOver`'s. Its build fails as
+// `Taken`, with `bounds` as `sessionOver`'s. Its build fails as
 // `client(options)`'s does.
-export const session = (options: Options, idle?: number): Layer.Layer<SqlClient.SqlClient | Taken, SqlError.SqlError> =>
-  sessionOver(loginsOf(options), idle).pipe(Layer.provide(client(options)))
+export const session = (options: Options, bounds?: Bounds): Layer.Layer<SqlClient.SqlClient | Taken, SqlError.SqlError> =>
+  sessionOver(loginsOf(options), bounds).pipe(Layer.provide(client(options)))

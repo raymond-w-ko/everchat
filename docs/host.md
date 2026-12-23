@@ -392,6 +392,29 @@ lock, finds no loaded chat, and loads it again. It is not lost. A message never 
 scope that is closing, because the load, the unload and each message in take the same
 lock.
 
+**A loop that stopped** (ec-13.10; `packages/server/src/loaded.ts`, `recover`). A turn
+whose read or write of the store fails stops the chat's turn loop: its row stays running,
+and the loop refuses each later message (`Turns.stopped`, `packages/core/src/turn.ts`),
+so no second turn runs beside it. The host waits for that. It takes the channel's lock,
+unloads the chat (steps 1 to 3), and loads it again by itself, so the turn goes on with
+no new message. The same follows a message whose own write failed: the unload cuts a turn
+that ran.
+
+- The pause before the first try is 1 s, and it doubles after each try, up to 30 s. A try
+  takes the channel's lock, for the limit `lock` at the most. While it sleeps, one fiber
+  holds the channel; a message that comes then loads the chat at once, as any message, and
+  the fiber ends.
+- A store that does not answer, or is busy (`unreached`), and a full host are tried again
+  for as long as it takes. A chat that is gone ends the tries.
+- Five stops of the loop in a row, with no turn's `end` between them, end the tries, with
+  one line of the log: a fault that comes back at each load must not ask the model for
+  ever. The chat's next message then loads it.
+- A message whose send met the stop gets `503 busy`, and its send again with the same key
+  passes. A key that is in the log gives `repeat`. So each message is in the log once and
+  gets its one reply.
+- The clients stay on the channel. When the unload's read fails too, the clients that
+  joined end with `busy`, and connect again.
+
 **The host's stop** (lead, ec-yculc, 2; lead, ec-mhmpr, A; ec-fhxnm). It begins with the
 registry's stop: from it on, the registry refuses each new client (what a client gets at
 the stop: section 3). The loader's end comes last (`packages/server/src/host.ts:329-339`, the
@@ -446,8 +469,8 @@ ec-349x0, Q1; section 3, "Admission", 5).
   `packages/core/src/memory.ts:741-758`), so it ends within `store`. A write that fails
   so is rolled back, and nothing is published for it. After a write fails, the memory of
   that loaded chat refuses each later write (`packages/core/src/memory.ts:784-791`): so
-  the host unloads the chat at once, under the same lock (Unload, steps 1 to 3), and the
-  next message loads it again. When the write failed before the deadline, the host then
+  the host unloads the chat at once, under the same lock (Unload, steps 1 to 3), and
+  loads it again by itself (above, "A loop that stopped"). When the write failed before the deadline, the host then
   reads once, still under the lock, whether the chat is there (section 5, "A chat that an
   administrator deleted"). Where the timer cannot tell whether a commit happened (a
   store on a network whose answer to the commit is lost), the message may be in the log
@@ -1533,7 +1556,9 @@ and no text.
 
 **A store that was not reached** (`unreached`, `packages/core/src/store.ts`; `faulted`,
 `packages/server/src/http.ts`). When a request fails because the host has no connection to
-its database (it could not be made, or it was lost), the answer is `503 busy` with
+its database (it could not be made, or it was lost), or because a wait for a lock that
+another transaction held passed its bound (`packages/mariadb/AGENTS.md`, "The lease"), the
+answer is `503 busy` with
 `retry-after: 1` on every route, R4's `close` has the reason `busy`, R6 closes with
 `4503`, and a `say` on R6 gets an `error` frame with `busy`: a later try may pass, and
 the client waits and tries again by itself (section 3, "The order and the numbers", 3).

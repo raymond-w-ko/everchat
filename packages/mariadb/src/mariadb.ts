@@ -93,7 +93,7 @@ import { chatsOf, type Dialect, inserted, only } from "@everchat/sqlite/sql"
 import { check, type WrongSchema } from "./check.ts"
 import { client, loginsOf, type Options, POOL } from "./client.ts"
 import { type Config, Credentials, type CredentialsFailed } from "./config.ts"
-import { idleOf, Lease, type LeaseMissing, statements, takeLease, type Timing, TIMING } from "./lease.ts"
+import { idleOf, Lease, type LeaseMissing, lockOf, statements, takeLease, type Timing, TIMING } from "./lease.ts"
 import { makeLogins } from "./logins.ts"
 import { matched, session, sessionOver, Taken } from "./session.ts"
 import { checkStage, type WrongStage } from "./stage.ts"
@@ -191,13 +191,15 @@ export const checkedStore = Effect.fnUntraced(function*(
   timing: Timing = TIMING
 ): Effect.fn.Return<Checked, SqlError.SqlError | WrongSchema | WrongStage | LeaseMissing, Scope.Scope> {
   const idle = idleOf(timing.time)
-  const store = yield* Layer.build(sessionOver(loginsOf(options), idle).pipe(Layer.provide(client({ ...options, pool: options.pool ?? POOL }))))
+  // The pool's sessions alone bound a wait for a lock: the lease's own
+  // connection keeps its place behind a write (`./lease`, "A long lock").
+  const store = yield* Layer.build(sessionOver(loginsOf(options), { idle, lock: lockOf(timing.time) }).pipe(Layer.provide(client({ ...options, pool: options.pool ?? POOL }))))
   yield* Effect.provideContext(Effect.andThen(check(texts), checkStage(stage)), store)
   const sql = Context.get(store, SqlClient.SqlClient)
   const taken = Context.get(store, Taken)
   return {
     take: Effect.fnUntraced(function*(waiting: Effect.Effect<void> = Effect.void) {
-      const own = Context.get(yield* Layer.build(session({ ...options, pool: 1 }, idle)), SqlClient.SqlClient)
+      const own = Context.get(yield* Layer.build(session({ ...options, pool: 1 }, { idle })), SqlClient.SqlClient)
       // The store's statements in flight, ended on the server from the
       // lease's own connection: each connection of the store's pool that
       // is taken now, by its id (the store's user may end its own).

@@ -4,6 +4,7 @@
 //
 // No test here sends a request to a real model (tests/vendor.ts).
 
+import { Database } from "bun:sqlite"
 import { afterEach, expect, test } from "bun:test"
 import { Effect } from "effect"
 import * as fs from "node:fs"
@@ -111,7 +112,9 @@ test("a turn that failed leaves its note in the output, and the exit code is 1",
   expect(ran.err).toBe("")
   expect(turns(at.file).map((one) => one.status)).toEqual(["failed", "done"])
   expect(ran.out).toStartWith("› hello\n\n· ")
-  expect(ran.out).toContain("the key is not known")
+  // The wire's own words, and nothing of the vendor's text.
+  expect(ran.out).toContain("OpenAI answered 401: it refused the key.")
+  expect(ran.out).not.toContain("the key is not known")
   // The lines after it are still sent.
   expect(ran.out).toEndWith("› are you there?\n\nNot asked.\n")
   // The launch itself ended cleanly.
@@ -119,6 +122,29 @@ test("a turn that failed leaves its note in the output, and the exit code is 1",
 })
 
 // Three starts of the program: alone 2,479 to 5,974 ms (median 3,652, 10 runs, load near 35 on 30 cores).
+test("the turn loop stops for a fault of the store: the program ends with the reason and exit code 1, reads no line more, and the next launch goes on with the turn", async () => {
+  const at = place()
+  let broken = true
+  const server = fake((n) => {
+    if (broken) {
+      broken = false
+      const db = new Database(at.file)
+      db.run("alter table everchat_usage rename to away")
+      db.close()
+    }
+    return text("Answer " + n + ".")
+  })
+  const ran = await run(at, server.address, "first\nsecond\n")
+  expect({ out: ran.out, code: ran.code, lines: ran.err.trim().split("\n").length }).toEqual({ out: "› first\n", code: 1, lines: 1 })
+  expect(ran.err).toStartWith("everchat: the database failed (")
+  expect(server.bodies.length).toBe(1)
+  const db = new Database(at.file)
+  db.run("alter table away rename to everchat_usage")
+  db.close()
+  expect(await run(at, server.address, "")).toEqual({ out: "Answer 2.\n", err: "", code: 0 })
+  expect(messages(at.file)).toEqual([{ kind: "user", text: "first" }, { kind: "asst", text: "Answer 2." }])
+})
+
 test("an empty standard input sends nothing, and a launch writes nothing of the log from before it", async () => {
   const at = place()
   const server = fake(() => text("Hello."))

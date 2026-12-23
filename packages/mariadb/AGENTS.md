@@ -459,17 +459,18 @@ layer holds what MariaDB's driver does otherwise. Its rules:
   one, is a `ConnectionError`, which the driver gives as an `UnknownError`
   in most cases, and so is a login that the server refused (1045, the
   driver's `AuthenticationError`): the credentials are read again, so a
-  later try may pass. `unreached` of `@everchat/core/store` reads the class, and
-  a host then answers `503 busy` and not `500`. Errors 1213
-  (`DeadlockError`), 1205 (`LockTimeoutError`) and each other keep the
-  driver's class, their `errno` readable in the same place.
+  later try may pass. Errors 1213 (`DeadlockError`), 1205
+  (`LockTimeoutError`) and each other keep the driver's class, their `errno`
+  readable in the same place. `unreached` of `@everchat/core/store` reads the
+  classes `ConnectionError` and `LockTimeoutError`, and a host then answers
+  `503 busy` and not `500`.
 - **The end of a transaction (R18).** A write of the store is flat: its
   statements one after another in one fiber, no savepoint, and none after
   a failure (`packages/sqlite/AGENTS.md`, "The flat writes"). A
   transaction of the layer that fails is rolled back on its own
   connection, and the pool's next statement runs: after a body's own
   failure, after a deadlock (1213, the server's victim) and after a lock's
-  wait past the server's `innodb_lock_wait_timeout` (1205). The layer
+  wait past the session's `innodb_lock_wait_timeout` (1205). The layer
   keeps, for each taking of a connection (a statement outside a
   transaction, or a transaction), whether its transaction ended, and puts
   right three things that the server and the driver do. Their caller is
@@ -576,8 +577,8 @@ What the first version does not have:
 
 - No second run of a transaction after 1213, 1205 or a lost connection:
   the write fails with a `StoreError` whose cause holds the driver's
-  error, and wrote nothing. A lock's wait is the server's
-  `innodb_lock_wait_timeout`.
+  error, and wrote nothing. A lock's wait ends at the bound of the store's
+  sessions (`lockOf`, "The lease").
 - No limit `store` (SQLite's `Database.Limits`): a call waits as long as
   the server's own waits, and a wait for a connection of a full pool as
   long as mysql2's queue (no bound).
@@ -782,17 +783,22 @@ is not there.
 **What waits for it.** Until its transaction commits, a write of the host
 into the deleted chat waits, and so does one into the chat whose rows are
 just before it (InnoDB's cascade locks the gap between them, at READ
-COMMITTED too); the other chats go on. A write that waits holds the fence's
-shared lock, so the lease's renew waits behind it: a host whose write waits
-as long as the lease's time (30 s by default) loses the lease and ends with
-code 1. A chat of 50,000 messages (about 260,000 rows) went in 2 s on this
-project's machine, in memory; a server on a disk is slower. So delete a far
-larger chat while no host runs, or when nobody writes.
+COMMITTED too); a write into another chat does not wait for it. A write
+that waits holds the fence's shared lock, so the lease's renew waits behind
+it, and each later write of every chat behind the renew. So a wait ends at the bound of the
+store's sessions, a tenth of the lease's time (3 s for 30 s; `lockOf`, "The
+lease"): the write fails with 1205, which a host answers with `503 busy`, the
+renew passes, and the host keeps its lease however long the deletion takes.
+A write of another chat waits at most about that bound. A turn that failed
+so goes on by itself after the deletion when its chat is still there
+(`docs/host.md`, section 2, "A loop that stopped"). A chat of 50,000 messages
+(about 260,000 rows) went in 2 s on this project's machine, in memory; a
+server on a disk is slower.
 
 The cases: `src/tenant.test.ts` (every table empty of what goes; every
 other row of every table as before; a UUID that is not there, a text that
 is no UUID, no variable; a user with those rights only; which writes
-wait), and the hosted entry's (a chat
+wait; the lease kept through a deletion that is longer than its time), and the hosted entry's (a chat
 and a tenant deleted while the host has the chat loaded, with a turn in
 flight and a socket open).
 
@@ -897,6 +903,16 @@ and exits with code 1.
 The guard of before (one connection's `get_lock` for each schema) is
 gone: the lease is the fence, and a guard would refuse to start the new
 process of a rolling deploy, which must wait for the lease instead.
+
+**A long lock.** The sessions of the store's pool set
+`innodb_lock_wait_timeout` to `lockOf(time)`, a tenth of the lease's time in
+whole seconds, 1 at least (3 s for 30 s): a write that waits longer for a
+lock fails with 1205, is rolled back, and gives the fence's shared lock back.
+Without it, one write that waits (into a chat that an administrator deletes)
+holds back the renew, and the renew holds back every later fence, until the
+lease is lost. The bound is that of one statement's wait, so a lease of a few
+seconds (a test's) has less room. The lease's own connection has no such
+bound: a renew that waits keeps its place behind the write.
 
 What the lease does not do: it does not take back a request that a turn
 sent to a vendor before the loss. A holder that stopped inside a write

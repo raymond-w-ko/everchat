@@ -566,6 +566,12 @@ export class Terminal extends Context.Service<Terminal, {
             Effect.sync(() => tell(what + ": the database refused it (" + error.op + "). /diagnostics shows more."))
           )
 
+        // The turn loop stopped for a fault of the store (turn.ts, "A loop
+        // that stopped"): this launch takes no message more, and the next
+        // one goes on with the turn.
+        fork(Effect.flatMap(turns.stopped, (error) =>
+          Effect.sync(() => tell("The turn stopped: the database failed (" + error.op + "). Start EverChat again: the turn goes on from where it was."))))
+
         const send = (said: string) =>
           turns.say(said).pipe(
             Effect.asVoid,

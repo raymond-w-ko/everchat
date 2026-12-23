@@ -2,6 +2,7 @@
 // functions, and a terminal in memory (screen.ts). What the person sees,
 // what a key does, and what the database holds after.
 
+import { Database } from "bun:sqlite"
 import { expect, test } from "bun:test"
 import { Deferred, Effect, Fiber, Layer, PubSub, Queue, Stream } from "effect"
 import * as path from "node:path"
@@ -360,6 +361,33 @@ test("a turn that failed leaves its note on the screen, and the terminal is idle
   expect(turns(file)).toEqual([{ id: 1, status: "failed" }])
 })
 
+test("the turn loop stops for a fault of the store: the screen says so and what to do, a message after it is refused and stays in the input, and the next launch goes on with the turn", async () => {
+  const file = newFile()
+  const screen = new Screen(100, 20)
+  // Another program drops a table that a step's write needs.
+  const wire = wireOf((asked) => {
+    const db = new Database(file)
+    db.run("alter table everchat_usage rename to away")
+    db.close()
+    return whole(says(asked, "Hello."))
+  })
+  await launch(file, wire, screen, Effect.gen(function*() {
+    send(screen, "hello")
+    yield* sees(screen, "The turn stopped: the database failed (", "Start EverChat again")
+    send(screen, "more")
+    yield* sees(screen, "The message was not accepted")
+  }))
+  expect(messages(file).map((one) => one.text)).toEqual(["hello"])
+  const db = new Database(file)
+  db.run("alter table away rename to everchat_usage")
+  db.close()
+  const next = new Screen(100, 20)
+  await launch(file, talker(), next, Effect.gen(function*() {
+    yield* sees(next, "Hello to you.", IDLE)
+  }))
+  expect(turns(file)).toEqual([{ id: 1, status: "done" }])
+})
+
 // The keys
 // --------
 
@@ -562,6 +590,7 @@ const fakeTurns = (
         idle: Effect.void,
         busy: Effect.succeed(false),
         worked: Effect.succeed(0),
+        stopped: Effect.never,
         events: Stream.fromPubSub(hub),
         subscribe: Effect.gen(function*() {
           yield* Effect.orDie(before(store, made.publish))

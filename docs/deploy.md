@@ -216,8 +216,10 @@ gives code 130, or 1 when it had to be cut short.
 
 **When the database is away for a moment**, shorter than the lease's time, the
 host stays up. Each request gets `503` with `retry-after`, and clients try
-again. A turn whose reply came in that moment stays open: it goes on when the
-chat gets its next message.
+again. A turn that could not read or write in that moment goes on by itself: the
+host loads its chat again, at first after 1 second, then with longer pauses, 30
+seconds at the most. A chat that fails 5 times in a row with the database there
+is left until its next message, and a line of the host says so.
 
 ## 6. The health, and a rolling deploy
 
@@ -391,7 +393,9 @@ mariadb --init-command="set @everchat_tenant = '<UUID>'" acme_dev < schema/maria
 
 Each prints what it deleted, or `nothing changed`. First let the backend stop to
 make tokens and chats for it, and read its token use, which goes too. The host may
-run. Backups and the binary log keep their copies until they expire.
+run: a write into the chat that is being deleted fails as busy after a tenth of
+`lease.time` (3 seconds), so the host keeps its lease and the other chats go on.
+Backups and the binary log keep their copies until they expire.
 `packages/mariadb/AGENTS.md`, "The deletion of a chat or a tenant", says what waits
 in the meantime.
 

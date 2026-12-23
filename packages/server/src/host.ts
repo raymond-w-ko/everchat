@@ -56,7 +56,9 @@
 // lock that the wait took just as its time passed is given back too.
 // After a work that failed in the store, the host unloads the chat at once,
 // under the same lock, before the lock goes back: its memory refuses each
-// later write. A turn that started runs in the loaded chat's scope, and an
+// later write. Then it loads the chat again by itself, as after a turn loop
+// that stopped (loaded.ts, `recover`): a turn that ran goes on with no new
+// message. A turn that started runs in the loaded chat's scope, and an
 // end of the caller never stops it.
 //
 // The rate (`count`, "Admission", 8): at most `said` in a window of
@@ -260,7 +262,7 @@ const make = (options: HostOptions) =>
             // key's check above, and the limit `key` at most 128).
             if (error._tag === "Some" && error.value instanceof StoreError) {
               failed = true
-              yield* loader.unload(channel)
+              yield* loader.recover(channel)
             }
             if (error._tag === "Some") yield* logged(error.value)
           }

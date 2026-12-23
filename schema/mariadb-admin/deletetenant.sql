@@ -14,11 +14,11 @@
 -- nothing changed (the variable not set, or a text that is no UUID, too).
 --
 -- Each chat goes in a transaction of its own, then the tenant with any chat
--- made since: a write of the host may wait for that transaction
--- (deletechat.sql says which), and a host whose write waits as long as its
--- lease loses the lease. So a failure can leave the tenant with some of its
--- chats, each whole: run it again. The mariadb client reads the word
--- `delimiter`, which is not SQL: another client needs its own way.
+-- made since: a write of the host may wait for that transaction, and then
+-- fail as busy (deletechat.sql says which, and how long). A failure can
+-- leave the tenant with some of its chats, each whole: run it again. The
+-- mariadb client reads the word `delimiter`, which is not SQL: another
+-- client needs its own way.
 --
 -- The references do the work (`on delete cascade`), so their check is
 -- turned on.

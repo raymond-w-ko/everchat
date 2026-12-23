@@ -26,6 +26,10 @@
 //   and `everchat_tenant` can run both, with the documented command; while a
 //   deletion is not yet committed, only a write into
 //   the chat whose rows are just before the deleted one's waits for it.
+// - A long deletion under the product's store and its lease: each write into
+//   the chat fails as busy after the session's bound on a wait for a lock
+//   (`lockOf` of `./lease.ts`), so the renew passes, the lease is kept past
+//   its time, and another tenant's writes go on.
 // - A place is made one time (the harness's head): eight calls of the
 //   harness at once on a fresh place, none of which writes a row of the
 //   store (the contract's `copy` is of a place that no store has open),
@@ -39,15 +43,18 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { Context, Effect, Exit, Layer, Scope } from "effect"
+import { Cause, Context, Effect, Exit, Fiber, Layer, Redacted, Scope } from "effect"
 import { SqlClient } from "effect/sql"
-import { Chats } from "@everchat/core/store"
+import { Chats, unreached } from "@everchat/core/store"
 import { change, options } from "@everchat/sqlite/contract/harness"
 import { both, chatId, shape, TENANT_A, TENANT_B, tenantCases } from "@everchat/sqlite/contract/tenant"
 import { mariadbHarness } from "../tests/harness.ts"
+import { Lease } from "./lease.ts"
+import { checkedStore } from "./mariadb.ts"
 import { session } from "./session.ts"
 import { TABLES } from "./tables.ts"
-import { type Server, serverPaths, start, VARIABLE, WAIT_MAX } from "../tests/server.ts"
+import { STAGE, texts } from "../tests/schema.ts"
+import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
 
 // The administrator's files.
 const ADMIN = path.join(import.meta.dir, "../../../schema/mariadb-admin")
@@ -89,6 +96,9 @@ if (GIVEN === undefined) {
     throw new Error(`${VARIABLE} is set and names no server (${JSON.stringify(GIVEN)}): give the servers' paths, separated by spaces, or leave it unset to skip the cases on a server`)
   })
 }
+
+// A launch of the product's store, by its run tag.
+const launchOf = (runTag: string) => ({ ...options().launch, runTag })
 
 // One harness for every server: the suite keeps the one that it gets.
 const { close, harness, open } = mariadbHarness()
@@ -270,6 +280,49 @@ for (const server of PATHS) {
       }
       expect(await countOf(place, [id])).toEqual(NONE)
     })
+
+    test("a deletion held open longer than the lease's time, with writes into its chat that wait, one after another, and a renew behind each: each of them fails as busy after the session's bound, the lease is kept, and every write of another tenant passes", async () => {
+      const place = await harness.copy(both.file)
+      const timing = { time: 3_000, renew: 300, wait: 100 }
+      await started!.query(`use ${place}; update everchat_lease set until = 0, stage = '${STAGE}' where id = 1`)
+      const [start] = fs.readFileSync(path.join(ADMIN, "deletechat.sql"), "utf8").split("\ncommit;\n")
+      const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+        const options = { socket: started!.socket, user: USER, password: Redacted.make(PASSWORD), schema: place }
+        const context = yield* (yield* checkedStore(options, texts(), STAGE, timing)).take()
+        const lease = Context.get(context, Lease)
+        const chats = Context.get(context, Chats)
+        const gone = yield* chats.store(TENANT_A, both.a, launchOf("gone"))
+        const kept = yield* chats.store(TENANT_B, both.b, launchOf("kept"))
+        const lost = yield* Effect.forkChild(Effect.exit(lease.lost))
+        const sql = Context.get(yield* Layer.build(session({ socket: started!.socket, user: "root", schema: place, pool: 1 })), SqlClient.SqlClient)
+        const root = yield* sql.reserve
+        yield* root.executeUnprepared(`set @everchat_chat = '${both.a}'`, [], undefined)
+        yield* root.executeUnprepared(start!, [], undefined)
+        const from = Date.now()
+        const over = () => Date.now() - from > timing.time + 1_500
+        const waits: Array<string> = []
+        const waiter = yield* Effect.forkChild(Effect.gen(function*() {
+          while (!over()) {
+            const exit = yield* Effect.exit(gone.setDraft("into the deleted chat"))
+            waits.push(Exit.isSuccess(exit) ? "written" : unreached(Cause.squash(exit.cause)) ? "busy" : causes(Cause.squash(exit.cause)))
+          }
+        }))
+        let writes = 0
+        while (!over()) {
+          yield* kept.setDraft(`write ${++writes}`)
+          yield* Effect.sleep(20)
+        }
+        yield* Fiber.join(waiter)
+        yield* root.executeUnprepared("commit", [], undefined)
+        const after = causes(yield* Effect.flip(gone.setDraft("after the deletion")))
+        return { waits, writes, after, epoch: lease.epoch, lost: lost.pollUnsafe() !== undefined }
+      })))
+      expect(got.waits.length).toBeGreaterThan(1)
+      expect(new Set(got.waits)).toEqual(new Set(["busy"]))
+      expect(got.writes).toBeGreaterThan(5)
+      expect(got.after).toContain("the chat is not there")
+      expect(got.lost).toBe(false)
+    }, SLOW)
 
     test("a place is made one time: eight calls at once on a fresh place (rows, write, withChats and copy among them, none that writes a row of the store) each pass, and the server has one schema of that name, with the seed's rows one time, and the copy has the place's rows", async () => {
       const place = harness.newFile()

@@ -195,13 +195,11 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   the start (the stack, `serve`): a loss before the address is
   printed gives the same line, no address, the bound at once, and code 1.
 
-- A turn whose write fails because the database is away stops the turn loop
-  of its chat, and the host does not load the chat again by itself. The turn
-  stays open: a send with a key that the chat has gives `repeat` and changes
-  nothing; the chat's next new message gets one `503 busy`, which unloads the
-  chat, and its next try loads it, and the turn goes on. No message is lost.
-  An unload after 6 minutes, or a restart of the host, does the same as that
-  `503`.
+- A turn whose read or write fails because the database is away, or because
+  another transaction holds a lock too long, stops the turn loop of its
+  chat. The host unloads the chat and loads it again by itself once the
+  database answers, so the turn goes on with no new message
+  (`docs/host.md`, section 2, "A loop that stopped").
 
 ## The container image
 

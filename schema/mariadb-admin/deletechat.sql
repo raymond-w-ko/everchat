@@ -15,9 +15,9 @@
 --
 -- While it runs, a write of the host into this chat waits, and so may one
 -- into the chat whose rows are just before this one's (InnoDB locks the
--- gap between them). The other chats go on. A host whose write waits as
--- long as its lease (30 s by default) loses the lease and ends, so delete a
--- very large chat while no host runs, or when nobody writes.
+-- gap between them). Such a write waits at most a tenth of the time of the
+-- host's lease (3 s by default) and then fails as busy, so the host keeps
+-- its lease. The writes of the other chats go on; one may wait as long.
 --
 -- The references do the work (`on delete cascade`), so their check is
 -- turned on.

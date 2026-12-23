@@ -42,7 +42,7 @@ import { type LaunchInput, type Pick } from "@everchat/core/store"
 import { chatsOf } from "@everchat/sqlite/sql"
 import { make } from "../tests/schema.ts"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "../tests/server.ts"
-import { holding, idleOf, type Lease, LeaseLost, LeaseMissing, NOW, type Statements, statements, takeLease, type Timing } from "./lease.ts"
+import { holding, idleOf, type Lease, LeaseLost, LeaseMissing, lockOf, NOW, type Statements, statements, takeLease, type Timing } from "./lease.ts"
 import { mariadbDialect } from "./mariadb.ts"
 import { session, SESSION, sessionText } from "./session.ts"
 
@@ -307,8 +307,13 @@ test("a take with no row fails with LeaseMissing, and one with another error fai
 
 test("the bound on an idle transaction: half of the lease's time in whole seconds, 1 at least, after the session's text", () => {
   expect([idleOf(30_000), idleOf(3_000), idleOf(1_000), idleOf(600_000)]).toEqual([15, 2, 1, 300])
-  expect(sessionText(2)).toBe(SESSION + "; set session idle_transaction_timeout = 2")
+  expect(sessionText({ idle: 2 })).toBe(SESSION + "; set session idle_transaction_timeout = 2")
   expect(sessionText(undefined)).toBe(SESSION)
+})
+
+test("the bound on a wait for a lock: a tenth of the lease's time in whole seconds, 1 at least, in the session's text", () => {
+  expect([lockOf(30_000), lockOf(60_000), lockOf(3_000), lockOf(1_000), lockOf(600_000)]).toEqual([3, 6, 1, 1, 60])
+  expect(sessionText({ idle: 15, lock: 3 })).toBe(SESSION + "; set session idle_transaction_timeout = 15, innodb_lock_wait_timeout = 3")
 })
 
 test("the loss's line names its epoch and how it was seen", () => {
@@ -572,7 +577,7 @@ for (const server of PATHS) {
       const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
         const root = yield* rootOf(name)
         yield* root`update everchat_lease set owner = 'owner-a', epoch = 1, until = 0 where id = 1`
-        const own = Context.get(yield* Layer.build(session({ socket: one().socket, user: USER, password: Redacted.make(PASSWORD), schema: name, pool: 1 }, 1)), SqlClient.SqlClient)
+        const own = Context.get(yield* Layer.build(session({ socket: one().socket, user: USER, password: Redacted.make(PASSWORD), schema: name, pool: 1 }, { idle: 1 })), SqlClient.SqlClient)
         const locked = yield* Deferred.make<void>()
         const go = yield* Deferred.make<void>()
         // The holder's write: the fence's shared lock, then no statement.

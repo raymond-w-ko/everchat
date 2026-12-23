@@ -111,6 +111,15 @@ lock is cut as the close begins, not after the turn's call in flight. A
 write that holds the lock ends first. A node whose compaction was cut stays
 not built, and the next launch's load asks for it again.
 
+A turn whose read or write of the store fails stops the turn loop for the
+launch, and its row stays running. From then on `Turns.stopped` gives the
+fault, and `say` and `ready` fail with it before they write, so no second
+turn starts beside the one that runs; a key that the chat has still gives
+`repeat`. The owner builds the stack again over the store, which goes on
+with the turn; and with a message that came too late for a turn that ended
+well, when the turn of that message could not be written. A host does it by
+itself (`docs/host.md`, section 2, "A loop that stopped").
+
 ## The store's writes: one event, one flat transaction
 
 The store (`packages/core/src/store.ts`, a seam) owns each transaction.

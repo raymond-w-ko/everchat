@@ -4,11 +4,12 @@
 import { expect, test } from "bun:test"
 import { Effect, Layer, Redacted, Stream } from "effect"
 import { Gateway } from "./gateway.ts"
-import { body, Fetch, type Fetcher, OpenAI, openaiLayer } from "./openai.ts"
+import { body, Fetch, type Fetcher, OpenAI, openaiLayer, plainCode } from "./openai.ts"
 import { type Event, type Head, type Reply, type Request, WireError } from "@everchat/core/request"
 
 const KEY = "sk-secret-key-0123456789"
-const gateway = Layer.succeed(Gateway, Gateway.of({ address: "http://gateway.test:4000", key: Redacted.make(KEY) }))
+const ADDRESS = "http://gateway.test:4000"
+const gateway = Layer.succeed(Gateway, Gateway.of({ address: ADDRESS, key: Redacted.make(KEY) }))
 
 const head: Head = {
   system: "You are EverChat.",
@@ -364,7 +365,7 @@ test("a stream that ends or breaks before the reply ends is cut", async () => {
   expect(await fails(request(), vendor(() => sse([])).fetcher)).toMatchObject({ kind: "cut", retry: true, began: false })
   const broken = await fails(request(), vendor(() => sse(text, { cut: true })).fetcher)
   expect(broken).toMatchObject({ kind: "cut", retry: true })
-  expect(broken.message).toContain("socket closed")
+  expect(broken.message).toBe("the stream broke")
   const junk = new Response("data: {not json\n\n", { status: 200 })
   expect(await fails(request(), vendor(() => junk).fetcher)).toMatchObject({ kind: "protocol" })
 })
@@ -387,8 +388,45 @@ test("an HTTP error says what kind it is: busy, a used-up quota, a bad request, 
     const error = await fails(request(), fetcher)
     expect(error).toMatchObject({ ...expected, began: false, request: "req_err" })
   }
-  const bad = await fails(request(), http(400, { message: "Too much input." }))
-  expect(bad.message).toBe("OpenAI answered 400: Too much input.")
+  const bad = await fails(request(), http(400, { code: "context_length_exceeded", message: "Too much input." }))
+  expect(bad.message).toBe("OpenAI answered 400 (context_length_exceeded): it refused the request")
+  expect((await fails(request(), http(500, "<html>oops</html>"))).message).toBe("OpenAI answered 500: it could not serve the request now")
+})
+
+test("an error holds no text of the vendor, of the gateway or of the connection: a body, a message, a code, a reason or a failed connection that repeats the key, whole or in part, or the address, gives the status, a plain code alone, and the wire's own words", async () => {
+  const text = `Bad key ${KEY} at ${ADDRESS}`
+  const http = (status: number, error: unknown) => vendor(() => new Response(typeof error === "string" ? error : JSON.stringify({ error }), { status })).fetcher
+  const failed = (code: string) => vendor(() => sse([{ type: "response.failed", response: { id: "resp_3", status: "failed", output: [], usage: null, error: { code, message: text } } }])).fetcher
+  const cases: Array<[Fetcher, string, string | null]> = [
+    [http(401, { code: KEY, type: KEY, message: text }), "OpenAI answered 401: it refused the key", null],
+    [http(401, { code: "invalid_api_key", message: text }), "OpenAI answered 401 (invalid_api_key): it refused the key", "invalid_api_key"],
+    [http(401, { code: "key_" + KEY, message: text }), "OpenAI answered 401: it refused the key", null],
+    [http(429, { type: KEY, message: text }), "OpenAI answered 429: it could not serve the request now", null],
+    [http(500, text), "OpenAI answered 500: it could not serve the request now", null],
+    [http(502, { code: "Bad Gateway", message: text }), "OpenAI answered 502: it could not serve the request now", null],
+    [failed(KEY), "OpenAI failed the request: it could not serve the request now", null],
+    [failed("server_error"), "OpenAI failed the request (server_error): it could not serve the request now", "server_error"],
+    [vendor(() => sse([{ type: "error", code: KEY, message: text }])).fetcher, "OpenAI sent an error: it could not serve the request now", null],
+    [vendor(() => sse([{ type: "response.incomplete", response: { id: "resp_3", output: [], incomplete_details: { reason: KEY } } }])).fetcher, "OpenAI stopped the reply: it gave no reason that the wire knows", null],
+    // An event whose fields the wire cannot decode: the decoder's text has them.
+    [vendor(() => sse([{ type: "response.completed", response: { id: 1, output: text } }])).fetcher, "the stream broke", null],
+    [() => Promise.reject(new Error(text)), "the request did not reach the inference gateway", null]
+  ]
+  for (const [fetcher, message, code] of cases) {
+    const error = await fails(request(), fetcher)
+    expect({ message: error.message, code: error.code }).toEqual({ message, code })
+    const whole = [JSON.stringify(error), String(error), Bun.inspect(error), error.stack].join("\n")
+    expect(whole).not.toContain(KEY)
+    expect(whole).not.toContain(ADDRESS)
+  }
+})
+
+test("a plain code: small letters and `_`, 64 characters at most, and no part of the key", () => {
+  const key = "abcdefgh_ijkl"
+  expect(["server_error", "abcdefgh_ijkl", "x_abcdefgh_ijkl", "abcdefgh", "sk-1", "Server_error", "a__b", "e4x", "", "a".repeat(65)].map((code) => plainCode(code, key))).toEqual(
+    ["server_error", null, null, null, null, null, null, null, null, null]
+  )
+  expect(plainCode(null, key)).toBeNull()
 })
 
 test("a request that does not reach the inference gateway is busy, and no error holds the key", async () => {

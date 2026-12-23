@@ -69,6 +69,18 @@
 // that read or write fails again, `ready` fails with its error, asks no
 // source, writes nothing more, and the lost end waits for the next `ready`.
 //
+// A loop that stopped
+//
+// A turn whose read or write of the store fails (or that has a defect) stops
+// the loop: its row stays running, and nothing of this launch goes on with
+// it. From then on the loop is stopped for the launch: `stopped` gives the
+// fault, and `say` and `ready` fail with it before they write, so no second
+// turn starts beside the one whose row runs. A key that the chat has still
+// gives its first message (`repeat`). The loop's owner makes it again over
+// the store, as a restart (below): the turn goes on, and so does a message
+// that waited. A host does it by itself (docs/host.md, section 2, "A loop
+// that stopped"); the terminal and the pipe say it to the person.
+//
 // A turn's request
 //
 // Its first item is: the chat's view up to the first message that goes
@@ -128,7 +140,9 @@
 // A restart (section 8): each call that still runs is closed as cut, with a
 // `tool` and an `echo` that say so. Then the turn that still runs goes on
 // from its items: it builds its first item if it has none, it finishes a
-// step whose results are not all in, and it sends the next step.
+// step whose results are not all in, and it sends the next step. With no
+// turn that runs, a message that came too late for a turn that ended well,
+// and whose own turn could not be written, starts it now.
 //
 // The events of a chat
 //
@@ -181,7 +195,7 @@
 //
 // Not here yet: agents, hooks, and images.
 
-import { Clock, Context, Deferred, Effect, Exit, Fiber, Layer, Option, PubSub, Schema, Scope, Semaphore, Stream } from "effect"
+import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Layer, Option, PubSub, Schema, Scope, Semaphore, Stream } from "effect"
 import { Ask } from "./ask.ts"
 import { waits, wakeNote } from "./functions.ts"
 import { TOOL } from "./head.ts"
@@ -458,6 +472,10 @@ export class Turns extends Context.Service<Turns, {
   // while a turn runs, else when the last one ended, else when the layer
   // started.
   readonly worked: Effect.Effect<number>
+  // Waits until the loop has stopped for a fault, and gives it: the store's
+  // error, or one of the op `turn` over a defect (the head comment, "A loop
+  // that stopped"). It never ends while the loop works.
+  readonly stopped: Effect.Effect<StoreError>
   // What happens, as it happens.
   readonly events: Stream.Stream<TurnEvent>
   // The same, for a listener that must miss nothing from a known moment on:
@@ -500,6 +518,10 @@ export class Turns extends Context.Service<Turns, {
         // The reason of a stop whose end could not be written: `ready`
         // writes it before it asks the source (the head comment).
         let lost: string | null = null
+        // The fault that stopped the loop, and its signal (`stopped`): from
+        // it on, no message and no offer is logged.
+        let fault: StoreError | null = null
+        const faulted = yield* Deferred.make<StoreError>()
         const clock = yield* Clock.Clock
         // When the last turn ended; the layer's start before any.
         let rested = clock.currentTimeMillisUnsafe()
@@ -976,6 +998,11 @@ export class Turns extends Context.Service<Turns, {
             Effect.catchCause((cause) =>
               Effect.gen(function*() {
                 rest()
+                if (!Cause.hasInterruptsOnly(cause)) {
+                  const error = Option.getOrNull(Cause.findErrorOption(cause))
+                  fault = error ?? new StoreError({ op: "turn", cause: Cause.squash(cause) })
+                  Deferred.doneUnsafe(faulted, Exit.succeed(fault))
+                }
                 yield* diagnostic(Effect.logError("the turn loop stopped", cause))
               })
             )
@@ -1023,6 +1050,11 @@ export class Turns extends Context.Service<Turns, {
                 yield* told(sent)
                 return sent
               }
+            }
+            // A loop that stopped for a fault takes no message (the head
+            // comment): the turn that it left runs in the store.
+            if (fault !== null) {
+              return yield* Effect.fail(fault)
             }
             // A stopped turn whose end is not yet written: the message waits
             // for that end, as if it came just after it (the head comment),
@@ -1091,6 +1123,9 @@ export class Turns extends Context.Service<Turns, {
           if (source === null || running !== null || ending) {
             return Effect.void
           }
+          if (fault !== null) {
+            return Effect.fail(fault)
+          }
           return Effect.gen(function*() {
             yield* writeLost
             yield* offer(launch)
@@ -1129,6 +1164,15 @@ export class Turns extends Context.Service<Turns, {
           // Its `start`, in a transaction of its own (`resumeTurn`).
           yield* record(Effect.map(store.resumeTurn(cut.id), (n) => [undefined, [{ type: "start", n, turn: cut.id }]] as const))
           yield* launch(cut)
+        } else {
+          // After a turn that ended well (`drive`: a done one, or one at its
+          // ceiling) no message waits, but one whose turn could not be
+          // written: a fault or a stop came between that end and `beginTurn`.
+          const [last] = yield* store.turns(null, 1)
+          const next = last !== undefined && (last.status === "done" || (last.status === "stopped" && last.why === CEILING)) ? (yield* waiting)[0] : undefined
+          if (next !== undefined) {
+            yield* record(Effect.map(store.beginTurn(begin(), next.i), (begun) => [begun.turn, [started(begun)]] as const), launch)
+          }
         }
 
         // The close: the first thing that the layer's close does (added last,
@@ -1139,7 +1183,7 @@ export class Turns extends Context.Service<Turns, {
         // after the turn's call in flight.
         yield* Effect.addFinalizer(() => Effect.all([memory.cut, Scope.close(turns, Exit.void)], { concurrency: 2, discard: true }))
 
-        return Turns.of({ say, stop, note, ready, idle, busy, worked, events: Stream.fromPubSub(hub), subscribe: PubSub.subscribe(hub) })
+        return Turns.of({ say, stop, note, ready, idle, busy, worked, stopped: Deferred.await(faulted), events: Stream.fromPubSub(hub), subscribe: PubSub.subscribe(hub) })
       })
     )
 }

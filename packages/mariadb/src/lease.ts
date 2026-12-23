@@ -89,6 +89,14 @@
 // server with their locks (`stop`, which the store gives), then the
 // release.
 //
+// A long lock. A write that waits for a row (one of a chat that an
+// administrator deletes) holds the fence's shared lock; the renew, an
+// update, waits behind it, and each later fence, of every chat, behind the
+// renew. So the store's sessions wait for a lock at most `lockOf(time)`, a
+// tenth of the lease's time: that write then fails (1205) and gives its
+// locks back, the renew passes, and the other chats go on. The lease's own
+// connection has no such bound: a renew keeps its place behind the write.
+//
 // What the lease does not do: it cannot take back a request that a turn
 // sent to a vendor before the loss. A holder that stopped inside a write
 // keeps the fence's shared lock, and the take waits for it, until the
@@ -169,6 +177,11 @@ export class Lease extends Context.Service<Lease, {
 // keeps the fence's shared lock, and so a take waits, at most that long
 // after the server last heard it.
 export const idleOf = (time: number): number => Math.max(1, Math.ceil(time / 2_000))
+
+// The bound on a wait for a lock of the store's sessions, in whole seconds,
+// for a lease of `time` ms: a tenth of it (3 s for 30 s), 1 s at least,
+// which is the server's least with a wait. The head, "A long lock".
+export const lockOf = (time: number): number => Math.max(1, Math.floor(time / 10_000))
 
 // The lease's statements, but the fence's.
 export interface Statements {

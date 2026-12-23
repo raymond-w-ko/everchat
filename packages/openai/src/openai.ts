@@ -46,6 +46,18 @@
 // - A refusal is text in a message, not an error. `response.incomplete` ends
 //   the reply with why it stopped.
 //
+// An error's text
+//
+// A `WireError`'s message goes into the chat's log (a turn's note and its
+// end), to the clients of a host, and into the diagnostics. So it holds no
+// text that came from outside: not the vendor's or the gateway's message or
+// body (a gateway may repeat the request's key in it, or its own address),
+// and not the reason of a connection that failed. It has the HTTP status,
+// the vendor's error code when that is a plain one (`plainCode`), and the
+// wire's own words for the kind (`WORDS`). `code` holds the plain code
+// alone. The wire still reads the body and the code as they came, to choose
+// the kind and whether another try can help.
+//
 // Not here yet: a limit on a silent stream (the documents give none), the
 // count of the input's tokens, and web search.
 
@@ -274,6 +286,27 @@ const QUOTA = new Set([
   "organization_usage_limit_exceeded"
 ])
 
+// What a message says of each kind of a vendor's error.
+const WORDS: Record<WireErrorKind, string> = {
+  busy: "it could not serve the request now",
+  limit: "the account's quota or budget is used up",
+  input: "it refused the request",
+  auth: "it refused the key",
+  policy: "its rules stopped the request",
+  cut: "the reply stopped before its end",
+  protocol: "the wire cannot read what it sent"
+}
+
+// A code or a reason that came from outside, when it is a plain one: words
+// of small letters with `_` between them, 64 characters at most, as each of
+// OpenAI's is. Another, and one that is a part of the key or holds it, is
+// null.
+export const plainCode = (code: string | null, key: string): string | null =>
+  code !== null && code.length <= 64 && /^[a-z]+(_[a-z]+)*$/.test(code) && !code.includes(key) && !key.includes(code) ? code : null
+
+// The message of a vendor's error (the head comment, "An error's text").
+const said = (what: string, code: string | null, kind: WireErrorKind) => `${what}${code === null ? "" : ` (${code})`}: ${WORDS[kind]}`
+
 const classify = (code: string | null): readonly [WireErrorKind, boolean] => {
   if (code === null) return ["busy", true]
   if (QUOTA.has(code)) return ["limit", false]
@@ -285,31 +318,37 @@ const classify = (code: string | null): readonly [WireErrorKind, boolean] => {
 }
 
 // An HTTP status that is not 2xx: the stream did not start.
-const refused = async (response: Response, request: string | null): Promise<WireError> => {
+const refused = async (response: Response, request: string | null, key: string): Promise<WireError> => {
   const text = await response.text().catch(() => "")
   const error = decodeHttpError(text)
   const code = error._tag === "Some" ? error.value.error.code ?? error.value.error.type ?? null : null
-  const said = error._tag === "Some" ? error.value.error.message ?? "" : text.slice(0, 500)
   const seconds = Number(response.headers.get("retry-after"))
-  const more = { status: response.status, code, request, after: Number.isFinite(seconds) && seconds > 0 ? seconds : null }
-  const message = `OpenAI answered ${response.status}${said === "" ? "" : ": " + said}`
+  const plain = plainCode(code, key)
+  const more = { status: response.status, code: plain, request, after: Number.isFinite(seconds) && seconds > 0 ? seconds : null }
   const status = response.status
+  const fail = (kind: WireErrorKind, retry: boolean) => failure(kind, said(`OpenAI answered ${status}`, plain, kind), retry, more)
   if (status === 429) {
     // A 429 is not always "busy": a used-up quota needs a person (O3).
-    return QUOTA.has(code ?? "") ? failure("limit", message, false, more) : failure("busy", message, true, more)
+    return QUOTA.has(code ?? "") ? fail("limit", false) : fail("busy", true)
   }
-  if (status === 401) return failure("auth", message, false, more)
-  if (status === 403) return failure("policy", message, false, more)
-  if (status === 408 || status === 409 || status >= 500) return failure("busy", message, true, more)
-  return failure("input", message, false, more)
+  if (status === 401) return fail("auth", false)
+  if (status === 403) return fail("policy", false)
+  if (status === 408 || status === 409 || status >= 500) return fail("busy", true)
+  return fail("input", false)
 }
 
 // The events of one reply, from the bytes of the stream.
-async function* read(stream: ReadableStream<Uint8Array>, asked: Request, request: string | null): AsyncGenerator<Event> {
+async function* read(stream: ReadableStream<Uint8Array>, asked: Request, request: string | null, key: string): AsyncGenerator<Event> {
   const done = new Map<number, unknown>() // the output items that are complete, by index
   let began = false
   const fail = (kind: WireErrorKind, message: string, retry: boolean, code: string | null = null) =>
     failure(kind, message, retry, { began, code, request })
+  // An error that the vendor sent in the stream, by its code.
+  const sent = (what: string, code: string | null) => {
+    const [kind, retry] = classify(code)
+    const plain = plainCode(code, key)
+    return fail(kind, said(what, plain, kind), retry, plain)
+  }
 
   const reply = (raw: unknown, stopped: boolean): Reply => {
     const response = decodeResponse(raw)
@@ -332,7 +371,8 @@ async function* read(stream: ReadableStream<Uint8Array>, asked: Request, request
     if (stopped) {
       const reason = response.incomplete_details?.reason ?? null
       if (reason !== "max_output_tokens" && reason !== "content_filter") {
-        throw fail("cut", `OpenAI stopped the reply: ${reason ?? "it gave no reason"}`, true, reason)
+        const plain = plainCode(reason, key)
+        throw fail("cut", `OpenAI stopped the reply: ${plain ?? "it gave no reason that the wire knows"}`, true, plain)
       }
       stop = reason === "max_output_tokens" ? "max" : "filter"
     }
@@ -403,21 +443,16 @@ async function* read(stream: ReadableStream<Uint8Array>, asked: Request, request
           case "response.incomplete":
             yield { type: "end", reply: reply(event.response, event.type === "response.incomplete") }
             return
-          case "response.failed": {
-            const error = decodeResponse(event.response).error ?? null
-            const [kind, retry] = classify(error?.code ?? null)
-            throw fail(kind, `OpenAI failed the request: ${error?.message ?? "it gave no reason"}`, retry, error?.code ?? null)
-          }
-          case "error": {
-            const [kind, retry] = classify(event.code ?? null)
-            throw fail(kind, `OpenAI sent an error: ${event.message ?? "it gave no reason"}`, retry, event.code ?? null)
-          }
+          case "response.failed":
+            throw sent("OpenAI failed the request", decodeResponse(event.response).error?.code ?? null)
+          case "error":
+            throw sent("OpenAI sent an error", event.code ?? null)
         }
       }
     }
   } catch (cause) {
     if (cause instanceof WireError) throw cause
-    throw fail("cut", `the stream broke: ${cause instanceof Error ? cause.message : String(cause)}`, true)
+    throw fail("cut", "the stream broke", true)
   }
   throw fail("cut", "the stream ended before the reply did", true)
 }
@@ -456,17 +491,17 @@ export const openaiLayer = Layer.effect(
               body: JSON.stringify(json),
               signal: abort.signal
             }),
-          catch: (cause) => failure("busy", `the request did not reach the inference gateway: ${cause instanceof Error ? cause.message : String(cause)}`, true)
+          catch: () => failure("busy", "the request did not reach the inference gateway", true)
         })
         const id = response.headers.get("x-request-id")
         if (!response.ok) {
-          return yield* Effect.flatMap(Effect.promise(() => refused(response, id)), Effect.fail)
+          return yield* Effect.flatMap(Effect.promise(() => refused(response, id, Redacted.value(gateway.key))), Effect.fail)
         }
         if (response.body === null) {
           return yield* failure("protocol", "OpenAI answered with no stream", true, { request: id, status: response.status })
         }
-        return Stream.fromAsyncIterable(read(response.body, request, id), (cause) =>
-          cause instanceof WireError ? cause : failure("cut", `the stream broke: ${String(cause)}`, true, { request: id }))
+        return Stream.fromAsyncIterable(read(response.body, request, id, Redacted.value(gateway.key)), (cause) =>
+          cause instanceof WireError ? cause : failure("cut", "the stream broke", true, { request: id }))
       }))
 
     return OpenAI.of({ send })

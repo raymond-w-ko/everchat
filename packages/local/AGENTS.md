@@ -49,6 +49,13 @@ So the local build must (see `docs/factory.md`):
   fails on such a row. `Wrapped` and `Row` in `packages/local/src/paint.ts`
   keep to that.
 
+A turn loop that stopped for a fault of the store (`Turns.stopped`,
+`packages/core/AGENTS.md`) takes no message more in that launch, and the next
+launch goes on with the turn. The terminal says so in a line of its own, and
+gives a message that was refused back to the input. Pipe mode writes what
+the log has, reads no line more, and ends with the reason and the exit code
+1. `everchat serve` loads the chat again by itself, as every host.
+
 What holds for both:
 
 - No control character of a text reaches the terminal or the standard output

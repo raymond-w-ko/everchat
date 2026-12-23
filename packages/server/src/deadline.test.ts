@@ -285,6 +285,9 @@ const drive = <A, E>(m: Model, channel: Channel<LoadedChat>, fiber: Fiber.Fiber<
       if (seen.taken !== null && seen.freed === null && free(channel) === 1) seen.freed = now
       if (fiber.pollUnsafe() !== undefined) {
         seen.ended = now
+        // The lock goes back before the message in ends: one that is not free
+        // here is taken again, by the load that the host makes by itself.
+        seen.freed ??= now
         return seen
       }
       const next = Math.min(...[...m.dues, ...marks].filter((at) => at > now))
@@ -442,7 +445,9 @@ test("the lock, for a log whose write fails just before the deadline: the unload
       return []
     }))
   near(got.freed, DEFAULTS.lock + 4 * STORE)
-  expect(got.trace).toMatch(/commit 14\.995-19\.995!, .*reads\* [\d.]+-39\.99\d$/)
+  // The last call is the load that the host makes by itself, which takes the
+  // lock at the instant that it is free.
+  expect(got.trace).toMatch(/commit 14\.995-19\.995!, .*reads\* [\d.]+-(39\.99\d), launch\* \1-\?$/)
   expect(got.exit).toMatchObject({ _tag: "Failure", cause: { reasons: [{ error: { _tag: "StoreError" } }] } })
 })
 

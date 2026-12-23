@@ -39,6 +39,10 @@
 // - When the standard output cannot be written to (its reader went away,
 //   as in `everchat | head -1`), the program ends with that reason. A
 //   turn that runs then is cut, and it continues at the next launch.
+// - When the turn loop stops for a fault of the store (turn.ts, "A loop that
+//   stopped"), the program writes what the log has and ends with that
+//   fault, and exits with 1: no line is read after it. The turn that it cut
+//   continues at the next launch.
 //
 // What it does not do: it writes no diagnostic to the standard error. As
 // in the terminal, the diagnostics go to the table `log`.
@@ -112,13 +116,19 @@ export class Pipe extends Context.Service<Pipe, {
       const read = Stream.runForEach(lines, (line) => (line.trim() === "" ? Effect.void : Effect.andThen(turns.idle, turns.say(line))))
 
       const work = Effect.gen(function*() {
-        yield* Effect.raceFirst(Effect.andThen(read, turns.idle), Fiber.join(writer))
+        const fault = yield* Effect.raceFirst(
+          Effect.raceFirst(Effect.as(Effect.andThen(read, turns.idle), null), turns.stopped),
+          Fiber.join(writer)
+        )
         // No turn runs, so every event is in the subscription by now. The
         // writer stops after the event that it has, and the rest is written
         // here.
         yield* Fiber.interrupt(writer)
         while ((yield* PubSub.remaining(events)) > 0) {
           yield* handle(yield* PubSub.take(events))
+        }
+        if (fault !== null) {
+          return yield* Effect.fail(fault)
         }
         return well
       })

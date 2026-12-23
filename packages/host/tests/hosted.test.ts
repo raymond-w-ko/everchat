@@ -53,11 +53,11 @@
 //   the lease released; B takes it within 2 s of the signal (epoch 2),
 //   and serves:
 //   the key again gives `repeat`, and a new message its turn.
-// - A drain at SIGTERM that waits on the store: root holds the row of the
-//   chat; A's unload (its launch's end) waits for it; at the bound (the
+// - A drain at SIGTERM that waits on the store: root holds the rows of six
+//   chats; A's unload of each (its launch's end) waits 1 s; at the bound (the
 //   lease's time from the signal) A ends its connection on the server,
 //   releases the lease and exits with code 1; B takes the lease while root
-//   still holds the row; A's launch stays open.
+//   still holds the rows; A's launches stay open.
 // - A holder stopped inside a write: A's message passes the fence and
 //   waits for the chat's row; A is stopped (SIGSTOP) and root lets the row
 //   go; the server ends A's idle transaction after the session's bound,
@@ -104,9 +104,14 @@
 //   in flight: each send while it is down gets 503 busy, and passes with its
 //   key once it is up. One turn's reply comes after the restart, and the
 //   turn ends as if nothing was; the other's comes while the server is down,
-//   so the turn is cut and goes on at its chat's next load. Each message is
+//   so its write fails, and the host loads the chat again by itself: the
+//   turn goes on and gives its one reply with no new message. Each message is
 //   in its log once, each chat's events have no hole and one `accepted` for
 //   each send, every turn ends, and the host keeps its lease (epoch 1).
+// - The inference gateway repeats the key in its errors, in the body and in
+//   the code field, for a try that is sent again and for the last one: the
+//   key is in no answer of a route, no line of the host and no row; the
+//   turn's note and its end have the status and the host's own words.
 // - A store that a host cannot use at its start: seven faults, over TCP and
 //   TLS (an authority that did not sign, a name that the certificate has
 //   not, ...) and by a socket, each with its own line and with no user,
@@ -197,7 +202,7 @@ const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
 // The fake vendor: each request gets a reply of text, in OpenAI's frames:
 // the answer to the newest of the cases' messages (`MESSAGES`) in the
 // request, so that each reply's text is known before the case runs.
-const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message"]
+const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the refused message"]
 const answerTo = (body: string): string => {
   const newest = MESSAGES.map((said) => ({ said, at: body.lastIndexOf(said) })).filter((one) => one.at >= 0).sort((x, y) => y.at - x.at)[0]
   return newest === undefined ? "no message of the cases" : `the answer to ${newest.said}`
@@ -220,11 +225,14 @@ const reply = (said: string) => [
 // The first request whose newest message is one of `HELD` is held:
 // `held(said).arrived` resolves when it comes, and its reply is sent at
 // `held(said).release()`.
+const REFUSED = "the refused message"
+const GATEWAY_KEY = "test-key"
 const HELD = ["the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message"]
 const vendor = () => {
   const holds = new Map(HELD.map((said) => [`the answer to ${said}`, { arrived: Promise.withResolvers<void>(), released: Promise.withResolvers<void>(), came: false }]))
   // Each request's chat (`X-Session-ID`) and body, in their order.
   const asked: Array<{ chat: string | null; body: string }> = []
+  let refusals = 0
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -233,6 +241,13 @@ const vendor = () => {
       const body = await request.text()
       asked.push({ chat: request.headers.get("x-session-id"), body })
       const said = answerTo(body)
+      // A gateway that repeats the request's key: a try that may be sent
+      // again, then a refusal.
+      if (said === `the answer to ${REFUSED}`) {
+        const key = request.headers.get("authorization")!.replace(/^Bearer /, "")
+        refusals += 1
+        return Response.json({ error: { type: key, code: key, message: `the key ${key} is refused` } }, { status: refusals === 1 ? 503 : 401 })
+      }
       const hold = holds.get(said)
       if (hold !== undefined && !hold.came) {
         hold.came = true
@@ -459,7 +474,7 @@ for (const server of PATHS) {
           TMPDIR: process.env.TMPDIR,
           HOME: at.root,
           EVERCHAT_GATEWAY_URL: fake!.address,
-          EVERCHAT_GATEWAY_KEY: "test-key",
+          EVERCHAT_GATEWAY_KEY: GATEWAY_KEY,
           EVERCHAT_MARIADB_USER: USER,
           EVERCHAT_MARIADB_PASSWORD: PASSWORD,
           EVERCHAT_HOST_SECRET: SECRET_HEX,
@@ -857,7 +872,8 @@ for (const server of PATHS) {
     }, SLOW)
 
     test("different chats at the same time under one lease: A's message into one chat waits for its row, while A's message into another chat commits", async () => {
-      const at = await place()
+      // A long lease, and so a long bound on a wait for a lock (6 s).
+      const at = await place({ time: 60_000, renew: 500, wait: 100 })
       const tenant = crypto.randomUUID()
       const [first, second] = await chatsOf(at, tenant, 2)
       const auth = await token(tenant, [first!, second!])
@@ -917,21 +933,24 @@ for (const server of PATHS) {
       expect(await leaseOf(at)).toBe("2 ended")
     }, SLOW)
 
-    test("a drain at SIGTERM that waits on the store is bounded by the lease's time: A's unload waits for its chat's row, which root holds; at the bound A ends its statement on the server, releases the lease and exits with code 1, and B takes the lease while root still holds the row", async () => {
+    test("a drain at SIGTERM that waits on the store is bounded by the lease's time: the end of each chat's launch waits for the chat's row, which root holds, and fails after the session's bound; there are more chats than the time has room for, and at the bound A ends its statement on the server, releases the lease and exits with code 1, and B takes the lease while root still holds the rows", async () => {
       const at = await place()
       const tenant = crypto.randomUUID()
-      const [chat] = await chatsOf(at, tenant, 1)
-      const auth = await token(tenant, [chat!])
+      const chats = await chatsOf(at, tenant, 6)
+      const auth = await token(tenant, chats)
 
       const a = await host(at)
-      expect(await send(a, chat!, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
-      await ended(a, chat!, auth, 1)
+      await Promise.all(chats.map(async (chat) => {
+        expect(await send(a, chat, auth, "the first message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: false } })
+        await ended(a, chat, auth, 1)
+      }))
       const b = begin(at)
       expect(await within(b.told(WAITING), 15_000)).toBe(WAITING)
-      const row = await holdRow(at, chat!)
-      // The drain's end of the launch waits for the chat's row; the bound
-      // (the lease's 3 s from the signal, then at most `LAST_MAX`, 2 s)
-      // ends A, long before the server's lock's wait (50 s).
+      const held = []
+      for (const chat of chats) held.push(await holdRow(at, chat))
+      // Each chat's unload waits 1 s for its row (`lockOf` of the lease's
+      // time), one chat after another; the bound (the lease's 3 s from the
+      // signal, then at most `LAST_MAX`, 2 s) ends A before the sixth.
       a.proc.kill("SIGTERM")
       const exiting = within(a.exited, 6_000)
       await until("A's drain's wait for the chat's row", () => running(USER, CHAT_LOCK))
@@ -943,10 +962,10 @@ for (const server of PATHS) {
       // still holds the row, within 2 s of A's end (the lease's `until`,
       // which A renewed in its drain, is later: the take is the release's).
       const served = await within(b.ready, 2_000)
-      if (served === "late") throw new Error("B did not take the lease while root held the chat's row")
+      if (served === "late") throw new Error("B did not take the lease while root held the chats' rows")
       expect({ lease: await leaseOf(at), waits: await running(USER, CHAT_LOCK) }).toEqual({ lease: "2 live", waits: false })
-      await row.commit()
-      expect(await launchesOf(at)).toEqual(["1 open"])
+      for (const row of held) await row.commit()
+      expect(await launchesOf(at)).toEqual(chats.map(() => "1 open"))
       expect(await stop(served, "SIGTERM")).toBe(130)
     }, SLOW)
 
@@ -1360,23 +1379,55 @@ for (const server of PATHS) {
       expect((await ended(h, busy!, auth, 1)).map(said)).toEqual([[1, "accepted", "the restart's message"], [2, "start", 1], [3, "message", "the answer to the restart's message"], [4, "end", "done"]])
 
       // The turn whose reply came while the server was down could not write
-      // it: it is a cut turn, which goes on at the chat's next load, and the
-      // chat's next message makes that load. (Or its write came after the
-      // server's start: then it had ended.) Either way:
-      expect(await passes(cut!, "the third message", "key-2")).toMatchObject({ status: 200, body: { repeat: false } })
-      const textsOf = async () => ((await messages(h, cut!, auth)) as Array<{ text: string }>).map((one) => one.text)
-      await until("the answer to the last message", async () => (await textsOf()).at(-1) === "the answer to the third message")
-      await until("the end of every turn", async () => (await one().query(`use ${at.name}; select count(*) from everchat_turn where status <> 'done'`)).trim() === "0")
-      const texts = await textsOf()
-      expect(texts.length).toBe(new Set(texts).size)
-      expect(texts.filter((text) => !text.startsWith("the answer to"))).toEqual(["the outage's message", "the third message"])
-      const all = (await events(h, cut!, auth)) as Array<Told>
+      // it, and stopped its chat's turn loop: the host loads the chat again
+      // by itself, so the turn goes on, with no new message, and gives its
+      // one reply. A send again with its key changes nothing.
+      const all = await ended(h, cut!, auth, 1)
       expect(all.map((event) => event.n)).toEqual(all.map((_, i) => i + 1))
-      expect(all.filter((event) => event.type === "accepted").map((event) => said(event)[2])).toEqual(["the outage's message", "the third message"])
+      expect(all.filter((event) => event.type === "start").length).toBeGreaterThan(1)
+      expect(all.filter((event) => event.type !== "start").map((event) => said(event).slice(1))).toEqual([
+        ["accepted", "the outage's message"],
+        ["message", "the answer to the outage's message"],
+        ["end", "done"]
+      ])
+      expect(await passes(cut!, "the outage's message", "key-1")).toEqual({ status: 200, body: { n: 1, first: 0, last: 0, repeat: true } })
+      expect(await passes(cut!, "the third message", "key-2")).toMatchObject({ status: 200, body: { repeat: false } })
+      await ended(h, cut!, auth, all.length + 1)
+      expect(((await messages(h, cut!, auth)) as Array<{ text: string }>).map((one) => one.text)).toEqual([
+        "the outage's message",
+        "the answer to the outage's message",
+        "the third message",
+        "the answer to the third message"
+      ])
+      expect((await one().query(`use ${at.name}; select count(*) from everchat_turn where status <> 'done'`)).trim()).toBe("0")
 
       expect(await leaseOf(at)).toBe("1 live")
       expect(await stop(h, "SIGTERM")).toBe(130)
       expect(await leaseOf(at)).toBe("1 ended")
+    }, SLOW)
+
+    test("a gateway that repeats the key in its errors, in the body and in the code field, for a try that is sent again and for the last one: the key is in no event, message, line or row", async () => {
+      const at = await place()
+      const tenant = crypto.randomUUID()
+      const [chat] = await chatsOf(at, tenant, 1)
+      const auth = await token(tenant, [chat!])
+      const h = await host(at)
+      expect((await send(h, chat!, auth, REFUSED, "key-1")).status).toBe(200)
+      const all = await ended(h, chat!, auth, 1)
+      const why = "OpenAI answered 401: it refused the key"
+      expect(all.map((event) => said(event).slice(1))).toEqual([
+        ["accepted", REFUSED],
+        ["start", 1],
+        ["message", `No reply: ${why}. Send a message to try again.`],
+        ["end", "failed"]
+      ])
+      expect(await stop(h, "SIGTERM")).toBe(130)
+      const rows = await one().query(`use ${at.name}; ${TABLES.map((table) => `select * from ${table.name};`).join("\n")}`)
+      // The rows are there to look at: the end's reason, and the diagnostic
+      // of the try that was sent again.
+      expect(rows).toContain(why)
+      expect(rows).toContain("OpenAI answered 503: it could not serve the request now")
+      for (const text of [JSON.stringify(all), rows, h.out, await h.err]) expect(text).not.toContain(GATEWAY_KEY)
     }, SLOW)
 
     test("a store that a host cannot use at its start: each fault has its own line, by the error's code, and none names the user, the password or the address", async () => {

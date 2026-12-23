@@ -539,16 +539,17 @@ export class StoreError extends Schema.TaggedError<StoreError>()("StoreError", {
   cause: Schema.Defect()
 }) {}
 
-// Whether `error` says that the database was not reached: a `StoreError`,
-// or an error that holds one as its cause (a stack that did not build),
-// whose own cause is the driver's `ConnectionError`. Such a failure says
-// nothing of the data or of the request, and a later try may pass. Every
-// other failure (a refused statement, a row not understood, a lost lease)
-// is not one.
+// Whether `error` says that the database was not reached, or was busy: a
+// `StoreError`, or an error that holds one as its cause (a stack that did
+// not build), whose own cause is the driver's `ConnectionError`, or its
+// `LockTimeoutError` (a wait for a lock that another transaction held past
+// the bound). Such a failure says nothing of the data or of the request,
+// and a later try may pass. Every other failure (a refused statement, a row
+// not understood, a lost lease) is not one.
 export const unreached = (error: unknown): boolean => {
   let at = error
   while (typeof at === "object" && at !== null) {
-    if (isSqlError(at)) return at.reason._tag === "ConnectionError"
+    if (isSqlError(at)) return at.reason._tag === "ConnectionError" || at.reason._tag === "LockTimeoutError"
     at = "cause" in at ? at.cause : undefined
   }
   return false

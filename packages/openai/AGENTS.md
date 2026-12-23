@@ -13,6 +13,19 @@ The root `AGENTS.md` holds the rules for every file.
   (`reply`) and its failure (`wireError`), for the tests of other
   packages; `@everchat/local/testing` exports them again.
 
+## The text of an error
+
+A `WireError`'s message goes into a turn's note and its end (the chat's
+log), to a host's clients, and into the diagnostics. It holds only the HTTP
+status, the vendor's error code when that is a plain one, and the wire's own
+words for the kind (`WORDS`); `code` holds the plain code alone. A plain code
+(`plainCode`) is words of small letters with `_` between them, 64 characters
+at most, and neither a part of the key nor a text that holds it. The
+vendor's message, a body, and the reason of a connection that failed are
+never in it: the inference gateway may repeat the key or its address there.
+The wire reads the body and the code as they came only to choose the kind
+and whether another try can help. A new error of the wire keeps this rule.
+
 ## Our own vendor wires
 
 We write and keep our own code for each model vendor's API (a "wire": it

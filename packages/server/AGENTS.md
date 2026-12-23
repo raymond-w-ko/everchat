@@ -25,7 +25,8 @@ The root `AGENTS.md` holds the rules for every file.
   - `packages/server/src/reads.ts`: the places of `reads`, and a client's
     own first read with its join.
   - `packages/server/src/loaded.ts`: the loader of a chat: its load, its
-    listener, its timer and its unload, and the bound of loaded chats.
+    listener, its timer and its unload, the load again after a turn loop
+    that stopped, and the bound of loaded chats.
   - `packages/server/src/host.ts`: `Host` and its layer, the rate of
     messages in, and a message in under the channel's lock.
   - `packages/server/src/http.ts`: the gate of the routes: the place, the
