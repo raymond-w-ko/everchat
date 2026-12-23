@@ -403,6 +403,8 @@ unloads the chat (steps 1 to 3), and loads it again by itself, so the turn goes 
 no new message. The same follows a message whose own write failed: the unload cuts a turn
 that ran.
 
+- The host looks for the stop, under the lock, before it takes a chat for idle: a loop may
+  stop while its load still runs, before the chat's timer is there.
 - One fiber sleeps, takes the channel's lock and loads the chat, for the limit `lock` at
   the most, until the load passes. It holds the channel meanwhile. A chat that is gone
   ends it. A message that comes then loads the chat at once, as any message, and the
@@ -410,7 +412,9 @@ that ran.
 - **What costs money is bounded, whatever the path** (ec-13.17). Every request of a chat
   to a model, a turn's or a compaction's, passes one place just before the wire
   (`BeforeSend`, `packages/core/src/ask.ts`). It waits there until the chat's load is
-  whole, so a load that fails has paid nothing; then the host notes that a request is out.
+  whole, so a load that fails has paid nothing. When the chat has a paid loss in its count
+  (below), it waits also until the count's pause has passed, or until a message of this
+  load is in the log; then the host notes that a request is out.
   A commit that has the result (a turn's step, a compaction) takes the note back. Each end
   of a load, also of one that failed, adds what is noted to one count of the chat:
   - A try that paid for nothing it lost: the pause before the next one is 1 s, then twice
@@ -419,8 +423,12 @@ that ran.
     the pause is 10 minutes, with one line of the log: so the turn still gets its reply by
     itself once the store is well. A result that was written sets this count back.
   - Twenty tries of one turn that sent a request, whether a result was written or not, are
-    the end, with one line of the log: the chat's next message loads it, and the count
-    begins again. Before that, only a turn's end sets this count back.
+    the end, with one line of the log: the chat's next message loads it. A turn's end sets
+    this count back.
+  - A message that is in the log begins all of the count again, and the turn goes on at
+    once. A message that is refused changes no count and no pause, so a client that sends
+    it again and again gets no more requests sent than the pauses allow. One whose key is in
+    the log (`repeat`) is no new message: its turn goes on once the pause has passed.
 - A message whose send met the stop gets `503 busy` when the fault is a passing one, else
   `500 internal`. Its send again with the same key passes once the store is well. A key
   that is in the log gives `repeat`. So each message is in the log once and gets its one

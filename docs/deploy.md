@@ -286,7 +286,8 @@ bounded. At each of these limits a line of the host says so:
 | 20 tries of one turn sent a request, and the database cut each | it tries no more: the chat waits for its next message |
 | the host was killed, crashed or lost its lease 5 times while the turn ran | the next start does not load the chat: it waits for its next message |
 
-A new message for the chat starts at once, at each of them.
+A new message that the host accepts makes the chat go on at once, at each of
+them. One that it refuses (`503`) changes nothing here, however often it is sent.
 
 ## 6. The health, and a rolling deploy
 

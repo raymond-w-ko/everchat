@@ -2,7 +2,7 @@
 
 import * as assert from "node:assert/strict"
 import { test } from "node:test"
-import { Effect, Fiber, Layer, Stream } from "effect"
+import { Deferred, Effect, Fiber, Layer, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { fakeWire, reply, wireError } from "@everchat/local/testing"
 import { Ask, AskDelay, BeforeSend, TRIES } from "./ask.ts"
@@ -87,6 +87,30 @@ test("BeforeSend runs before each send, each try too, of a patient request and o
     await run(Ask.use((ask) => ask.ask(request(), { patient })), wire, Effect.sync(() => void seen.push(wire.sent.length)))
     assert.deepStrictEqual([seen, wire.sent.length], [[0, 1, 2], 3])
   }
+})
+
+test("the wire's `send` is called after BeforeSend has run: a wire that starts its request in `send` sends nothing before", async () => {
+  const gate = Deferred.makeUnsafe<void>()
+  const wire = fakeWire((asked) => reply(asked))
+  const { send } = wire.wire
+  let called = 0
+  wire.wire.send = (asked) => {
+    called += 1
+    return send(asked)
+  }
+  await run(
+    Effect.gen(function*() {
+      const ask = yield* Ask
+      const asking = yield* Effect.forkChild(ask.ask(request()), { startImmediately: true })
+      yield* Effect.sleep(5)
+      assert.equal(called, 0)
+      yield* Deferred.succeed(gate, undefined)
+      yield* Fiber.join(asking)
+      assert.equal(called, 1)
+    }),
+    wire,
+    Deferred.await(gate)
+  )
 })
 
 test("a pick of a vendor with no wire is refused", async () => {

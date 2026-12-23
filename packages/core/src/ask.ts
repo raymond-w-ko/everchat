@@ -80,7 +80,7 @@ export class Ask extends Context.Service<Ask, {
             new WireError({ kind: "input", message: `no wire for the vendor "${request.pick.vendor}"`, retry: false, began: false, after: null, status: null, code: null, request: null })
           )
         }
-        const wire: Wire = { ...found.value, send: (asked) => Stream.unwrap(Effect.as(before, found.value.send(asked))) }
+        const wire: Wire = { ...found.value, send: (asked) => Stream.unwrap(Effect.map(before, () => found.value.send(asked))) }
         const attempt = (n: number): Stream.Stream<Event, WireError> =>
           cache.send(wire, request, patient).pipe(
             Stream.catch((error) => {
