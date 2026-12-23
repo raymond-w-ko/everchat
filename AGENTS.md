@@ -77,10 +77,11 @@ caller's own thread), but none in a separate Worker. So do the two new
 ones: `server` is the host with no lease and no provider, and `mcp` has
 only the version of the protocol, with no client yet. And `wakeups` has
 only its first module, `./time`: the check of a zone and the parse of a
-wake-up's time. `mariadb` has the store on MariaDB (`./store`: `Chats`,
-whose product's layer runs the start's check of the schema, `./check`, and
-the check of the stage's name, then takes the lease of the deployment, `./lease`, whose fence is the first
-statement of each write), its config and credentials' interface
+wake-up's time. `mariadb` has the store on MariaDB (`./store`:
+`checkedStore`, which runs the start's check of the schema, `./check`, and
+the check of the stage's name, and then gives the take of the lease of the
+deployment, `./lease`, whose fence is the first statement of each write,
+and with it `Chats`), its config and credentials' interface
 (`./config`), and the driver's client over a socket or TCP with verified
 TLS (`./client`), with no reading of AWS Secrets Manager; the store's user's rights are
 `schema/mariadb-admin/grants.sql`, and the hosted entry that serves it is

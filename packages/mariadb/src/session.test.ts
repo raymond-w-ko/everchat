@@ -645,7 +645,7 @@ for (const server of PATHS) {
       expect({ ...got.value, seen }).toEqual({ ended: ["Interrupt undefined"], other: ["ok"], same: true, open: 0, seen: "" })
     }, SLOW)
 
-    test("a transaction whose connection the server's root kills between two statements fails typed with the driver's error, which holds the connection lost, and no defect (Effect's ROLLBACK is not sent on the lost connection): nothing is written, and the pool's next statement runs", async () => {
+    test("a transaction whose connection the server's root kills between two statements fails with a ConnectionError that holds the driver's error, and no defect (Effect's ROLLBACK is not sent on the lost connection): nothing is written, and the pool's next statement runs", async () => {
       const name = await schema(["create table mark (n int not null primary key)"])
       const got = await run(name, Effect.gen(function*() {
         const sql = yield* SqlClient.SqlClient
@@ -663,7 +663,7 @@ for (const server of PATHS) {
       }))
       expect(Exit.isSuccess(got)).toBe(true)
       if (!Exit.isSuccess(got)) return
-      expect(got.value).toEqual({ ended: ["Fail UnknownError -"], fatal: true, marks: [] })
+      expect(got.value).toEqual({ ended: ["Fail ConnectionError -"], fatal: true, marks: [] })
     }, SLOW)
 
     test("a stream of the layer is not run: it fails with the layer's error, with no errno", async () => {

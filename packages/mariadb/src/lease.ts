@@ -52,7 +52,7 @@
 // The holding (`takeLease`): the take is tried every `wait` until it passes
 // (`waiting` runs once, at the first that does not), also after a lock's
 // wait past the server's bound, a deadlock, or a connection lost or not
-// made; a process serves nothing before. Then a fiber of the caller's
+// made; a process gives no request to a route before. Then a fiber of the caller's
 // scope renews it every `renew`. The time of a holding is known on this
 // machine too: the `deadline` is the time at which the last renew that
 // passed was sent, and `time` after it (the database's `until` is later

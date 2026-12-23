@@ -6,7 +6,7 @@
 // seed writes, and the host's config holds the name of the stage that the
 // host serves (`./config`, `stage`). `checkStage(stage)` compares the two
 // at the start, after the check of the schema and before the take of the
-// lease (`./store`, `chatsLayer`): a host of `acme_qa` on a copy of the
+// lease (`./store`, `checkedStore`): a host of `acme_qa` on a copy of the
 // database of `acme_dev` ends there, and has written nothing.
 //
 // The two names are compared as they are written, letter case too. No

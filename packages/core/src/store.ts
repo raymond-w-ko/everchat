@@ -45,6 +45,7 @@
 // Not here yet: the agents. They come with the code that needs them.
 
 import { Context, type Effect, type Option, Schema, type Scope } from "effect"
+import { isSqlError } from "effect/sql/SqlError"
 
 // Data
 // ----
@@ -537,6 +538,21 @@ export class StoreError extends Schema.TaggedError<StoreError>()("StoreError", {
   op: Schema.String,
   cause: Schema.Defect()
 }) {}
+
+// Whether `error` says that the database was not reached: a `StoreError`,
+// or an error that holds one as its cause (a stack that did not build),
+// whose own cause is the driver's `ConnectionError`. Such a failure says
+// nothing of the data or of the request, and a later try may pass. Every
+// other failure (a refused statement, a row not understood, a lost lease)
+// is not one.
+export const unreached = (error: unknown): boolean => {
+  let at = error
+  while (typeof at === "object" && at !== null) {
+    if (isSqlError(at)) return at.reason._tag === "ConnectionError"
+    at = "cause" in at ? at.cause : undefined
+  }
+  return false
+}
 
 // The database in `file` was made by another version of the program: its
 // schema's mark is `have` (0: none), and this program's is `want`. There is

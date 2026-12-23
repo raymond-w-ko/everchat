@@ -10,6 +10,7 @@
 import { expect, test } from "bun:test"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Scope, Semaphore } from "effect"
 import { TestClock } from "effect/testing"
+import * as SqlError from "effect/sql/SqlError"
 import { Ask } from "@everchat/core/ask"
 import { Cache } from "@everchat/core/cache"
 import { HOSTED, hostedLayer } from "@everchat/core/functions"
@@ -18,7 +19,7 @@ import { noFileLayer } from "@everchat/core/limit"
 import { Memory } from "@everchat/core/memory"
 import type { Reply, Request } from "@everchat/core/request"
 import { Sandbox } from "@everchat/core/sandbox"
-import { Chats, type Event, LaunchLive, NoChat, Store } from "@everchat/core/store"
+import { Chats, type Event, LaunchLive, NoChat, Store, StoreError } from "@everchat/core/store"
 import { Turns } from "@everchat/core/turn"
 import { compactor, fakeWire, newFile, PICK, reply, rows } from "@everchat/local/testing"
 import { chatsLayer, ProcessAlive } from "@everchat/sqlite/bun"
@@ -54,7 +55,7 @@ interface World {
   gate: {
     store?: Effect.Effect<void> | undefined
     stack?: Effect.Effect<void> | undefined
-    beforeRead?: (() => Effect.Effect<void>) | undefined
+    beforeRead?: (() => Effect.Effect<void, StoreError>) | undefined
     afterRead?: (() => Effect.Effect<void>) | undefined
   }
   reads: Array<number>
@@ -682,6 +683,24 @@ test("a load whose stack fails gives StackFailed and leaves nothing held", async
       expect(launches(file).map((row) => row.ended !== null)).toEqual([true])
     })
   )
+})
+
+test("a store that does not give an unload's events ends each client that joined: with busy when it was not reached, else with internal", async () => {
+  const gone = new SqlError.SqlError({ reason: new SqlError.ConnectionError({ cause: new Error("gone") }) })
+  for (const [cause, reason] of [[gone, "busy"], [new Error("the disk failed"), "internal"]] as const) {
+    await run(() =>
+      Effect.gen(function*() {
+        const w = world()
+        const s = yield* setup(w)
+        const { channel } = yield* chatOf(s)
+        yield* load(s, channel)
+        const client = yield* joined(channel, 0)
+        w.gate.beforeRead = () => Effect.fail(new StoreError({ op: "eventsAfter", cause }))
+        yield* logged(unload(s, channel), [])
+        expect(client.ended).toEqual({ reason })
+      })
+    )
+  }
 })
 
 // An event that cannot be given

@@ -11,6 +11,7 @@ import { Cause, Context, Effect, Exit, Layer, Logger, Option, Redacted, Scope } 
 import { Base64Url } from "effect/encoding"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { TestClock } from "effect/testing"
+import * as SqlError from "effect/sql/SqlError"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -70,7 +71,7 @@ const counting = (overrides: Partial<typeof Chats.Service> = {}) => {
     reads: (tenant, chat) =>
       Effect.suspend(() => {
         calls.reads.push(tenant + "/" + chat)
-        return sqlChats.reads(tenant, chat)
+        return (overrides.reads ?? sqlChats.reads)(tenant, chat)
       })
   }
   return { chats, calls }
@@ -289,6 +290,15 @@ test("(b) R9's rate: 10 in a window of a minute; the 11th is 429 with its second
   expect((await ask(failing.find, "chats")).status).toBe(500)
   expect((await ask(failing.find, "chats")).status).toBe(429)
   expect(lines.join("\n")).not.toContain("the disk failed")
+})
+
+test("R9 and R10: a store that was not reached is 503 busy with retry-after", async () => {
+  const gone = () => Effect.fail(new StoreError({ op: "make", cause: new SqlError.SqlError({ reason: new SqlError.ConnectionError({ cause: new Error("gone") }) }) }))
+  const { find } = await pageOf({ overrides: { make: gone, reads: gone } })
+  for (const [route, more] of [["chats", {}], ["token", { body: JSON.stringify({ chats: [crypto.randomUUID()] }) }]] as const) {
+    const answer = await ask(find, route, more)
+    expect([route, answer.status, answer.text, answer.headers["retry-after"]]).toEqual([route, 503, errorText("busy"), "1"])
+  }
 })
 
 // R10: a token

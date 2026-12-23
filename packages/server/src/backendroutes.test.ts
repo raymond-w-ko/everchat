@@ -8,6 +8,7 @@ import { afterAll, expect, test } from "bun:test"
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Redacted, Scope } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { TestClock } from "effect/testing"
+import * as SqlError from "effect/sql/SqlError"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -241,6 +242,23 @@ test("R11's rate: `tenantChats` in a window for one tenant, a repeat and a refus
   expect([many.status, many.text, many.retry]).toEqual([429, errorText("too_many"), "59"])
   expect((await make(newChat, { chat: crypto.randomUUID(), pick: PICK }, { token: BACKEND_B })).status).toBe(200)
   expect((await make(newChat, body, { at: NOW + 60_000 })).status).toBe(200)
+})
+
+// The driver's error for a database that was not reached: a `StoreError`
+// with it is `503 busy`, and no `500`.
+const GONE = new SqlError.SqlError({ reason: new SqlError.ConnectionError({ cause: new Error("SECRET-HOST") }) })
+
+test("R11 and R12: a store that was not reached is 503 busy with retry-after, with its tag in the log", async () => {
+  const gone = () => Effect.fail(new StoreError({ op: "make", cause: GONE }))
+  const { newChat, usage } = routesOf({ overrides: { make: gone, reads: gone } })
+  const made = await make(newChat, { chat: crypto.randomUUID(), pick: PICK })
+  expect([made.status, made.text, made.retry]).toEqual([503, errorText("busy"), "1"])
+  expect(lastLine()).toEqual({ route: "R11", status: 503, error: "busy", fault: "StoreError" })
+  const chat = crypto.randomUUID()
+  const read = await ask(usage(chat), usageUrl(chat), {})
+  expect([read.status, read.text, read.retry]).toEqual([503, errorText("busy"), "1"])
+  expect(lastLine()).toEqual({ route: "R12", status: 503, error: "busy", fault: "StoreError" })
+  expect(lines.join("\n")).not.toContain("SECRET-HOST")
 })
 
 test("R11: a fault of the store is 500 internal, with its tag in the log and nothing of the body", async () => {

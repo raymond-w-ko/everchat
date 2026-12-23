@@ -178,7 +178,8 @@ How to test them:
     characters. A relative path is resolved against the work directory, not
     the home. `~` is not expanded: a `rules` of `~/x.md` is the path
     `<work directory>/~/x.md`. `rulesOf` of `config.ts` reads the file one time, right after
-    the config, at most 32,768 bytes (`RULES_MAX`) of UTF-8; a blank file
+    the config, at most 32,768 bytes (`RULES_MAX` of
+    `@everchat/core/head`) of UTF-8; a blank file
     gives no rules. Its text joins the system prompt of every request (the
     turns, the compactions and the subagents), under its own heading at the
     end. A file that is missing, not a file, unreadable, over the cap or not

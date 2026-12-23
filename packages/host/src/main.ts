@@ -29,6 +29,15 @@
 //               any free port
 //     origins   the origins of the clients' pages, as `serve` takes them
 //               (`HostOptions.origins`), at most 64
+//     instructions
+//               optional: a text of the deployment's own instructions for
+//               all its chats, at most 32,768 bytes of UTF-8 (`RULES_MAX`).
+//               It goes into the head as the local program's `rules` do,
+//               under the same title (`@everchat/core/head`), so into every
+//               request of a turn and of a compaction. None, or a blank
+//               one: the head has no such part. The config is read once,
+//               so a change takes a restart, and holds from each chat's
+//               next load. It is no secret
 //
 // - The environment, read once at the start, each variable then deleted
 //   from it (so that no child of the process, the sandbox's worker too,
@@ -46,16 +55,28 @@
 //   repository, read once at the start, for the start's check.
 //
 // Its start, in this order: the config; the secret; the gateway; the
-// schema's files; the store's layer (`chatsFromConfig`: the client, the
-// start's check, the check that the database is of the config's stage, then
-// the lease of the deployment, `@everchat/mariadb/lease`:
-// while another process holds it, this one prints `WAITING` once on the
-// standard error and waits, and serves nothing, not even its port); the
-// HTTP server; the stack (`hostedStack`, with the terminal's compactor);
-// then `serve`. A failure of any step ends the process with code 1 and one
-// line on the standard error that says why (`HostRefused`, `WrongSchema`'s
-// differences, `WrongStage`, `LeaseMissing`), with no secret in it, and no value of the
-// config's `listen.host`.
+// schema's files; the store's checks (`checkedFromConfig`: the client, the
+// start's check of the schema, the check that the database is of the
+// config's stage); the HTTP server, which listens from here on; the lease of
+// the deployment (`@everchat/mariadb/lease`: while another process holds
+// it, this one prints `WAITING` once on the standard error and waits); the
+// stack (`hostedStack`, with the terminal's compactor); then `serve`. A
+// failure of any step ends the process with code 1 and one line on the
+// standard error that says why (`HostRefused`, `WrongSchema`'s differences,
+// `WrongStage`, `LeaseMissing`, or for a store that the host could not use
+// `connectFault`'s line, which tells a wrong certificate, name, password,
+// schema, port and a server with no TLS apart), with no secret in it, and no
+// value of the config's `listen.host` or of the store's address.
+//
+// Its health: `GET /health`, with no token, for a load balancer's check
+// (`withHealth` of the server's package), from the bind to the process's
+// end. `200` with `waiting` until it serves, then `200` with `serving`;
+// `503` with `ending` from a SIGINT or SIGTERM on, or from the loss of the
+// lease on. While it waits and while it ends, each other request gets `503
+// busy` with `retry-after`. `waiting` is a good health on purpose: a deploy
+// that starts the new process, waits for its health and then stops the old
+// one, which holds the lease, would else never end. A host with a wrong
+// config, schema or stage never listens.
 //
 // What it prints: on the standard output one line, the server's address
 // (`http://<host>:<port>`, an IPv6 address in brackets), once it listens,
@@ -68,15 +89,16 @@
 // - SIGINT or SIGTERM interrupts it (`BunRuntime.runMain`), and the scope
 //   closes in reverse: `serve`'s end (from its first step no request is
 //   given to a route: `503 busy`; then each loaded chat unloaded, so each
-//   turn in flight is cut and each launch ends), the wires, the server,
-//   then the lease, released (its `until` the database's now: the process
-//   that waits for it takes it at its next try, within the lease's `wait`),
+//   turn in flight is cut and each launch ends), the wires, then the lease,
+//   released (its `until` the database's now: the process that waits for it
+//   takes it at its next try, within the lease's `wait`), then the server,
 //   then the store's pool. This is the hand-over of a rolling deploy: the
 //   new process waits for the lease, and the old one gives it back at its
 //   end. The lease is renewed while the drain runs. The drain may wait on
 //   the store (a chat's row that another holds), and so it has a bound:
 //   the lease's time from the signal, armed in the signal's handler (so
-//   also while the bind, which cannot be interrupted, holds the start).
+//   also while the bind, which cannot be interrupted, holds the start; a
+//   process that had not taken the lease then never takes it).
 //   At the bound the lease is abandoned (`Lease.abandon`): the fence
 //   refuses each write from then on; each connection of the store with a
 //   statement or a transaction in flight is ended on the server (`kill
@@ -98,26 +120,28 @@
 //   `END_MAX` the lease is abandoned as at the bound above, and the
 //   process exits with code 1 whatever is left. The watch
 //   starts when the lease is taken, and races the rest of the start (the
-//   bind, the stack, `serve`): a loss before the address is printed ends
-//   the start the same way, with no address on the standard output, and
-//   the bound starts at once, also while a step of the start (a lookup of
-//   `listen.host`) cannot be stopped.
+//   stack, `serve`): a loss before the address is printed ends the start
+//   the same way, with no address on the standard output, and the bound
+//   starts at once, also while a step of the start cannot be stopped.
 
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer"
 import * as BunRuntime from "@effect/platform-bun/BunRuntime"
 import * as BunServices from "@effect/platform-bun/BunServices"
 import { Cause, Console, Context, Effect, FileSystem, Layer, Logger, Path, Redacted, Ref, Runtime, Schema, SchemaIssue, Semaphore } from "effect"
 import { HttpServer } from "effect/http"
+import { SqlError } from "effect/sql"
 import * as net from "node:net"
 import * as os from "node:os"
+import { RULES_MAX } from "@everchat/core/head"
 import { Chats, type Pick } from "@everchat/core/store"
+import { connectFault } from "@everchat/mariadb/client"
 import { type Config as StoreConfig, Credentials, CredentialsFailed, decodeConfig, fieldPath } from "@everchat/mariadb/config"
 import { Lease, LeaseLost, TIMING } from "@everchat/mariadb/lease"
-import { chatsFromConfig } from "@everchat/mariadb/store"
+import { checkedFromConfig } from "@everchat/mariadb/store"
 import { TABLES } from "@everchat/mariadb/tables"
 import { openaiLayer } from "@everchat/openai"
 import { address, Gateway, GatewayError } from "@everchat/openai/gateway"
-import { serve, serverOptions } from "@everchat/server"
+import { type Health, serve, serverOptions, withHealth } from "@everchat/server"
 import { hostedStack, LIMITS, WORKER } from "@everchat/stack"
 
 // The version of the entry, in each launch's row.
@@ -131,7 +155,7 @@ export const COMPACTOR: Pick = { vendor: "openai", model: "gpt-6-luna", effort: 
 export const END_MAX = 10_000
 
 // The line on the standard error while another process holds the lease.
-export const WAITING = "everchat host: another process holds the lease: this one waits for it, and serves nothing before"
+export const WAITING = "everchat host: another process holds the lease: this one waits for it, and answers only GET /health before"
 
 // The variables of the environment that it reads, and deletes.
 export const USER_VARIABLE = "EVERCHAT_MARIADB_USER"
@@ -162,6 +186,7 @@ export interface Hosted {
   readonly store: StoreConfig
   readonly listen: { readonly host: string; readonly port: number }
   readonly origins: ReadonlyArray<string>
+  readonly instructions?: string | undefined
 }
 
 // A host's name as DNS has it: labels of letters, digits and `-`, not at a
@@ -184,7 +209,10 @@ const HostedSchema = Schema.Struct({
     host: Schema.String.check(Schema.makeFilter((host) => (isListenHost(host) ? undefined : "Expected a host's name or an IP address"))),
     port: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 65_535 }, { message: "Expected a whole number from 0 to 65,535" }))
   }),
-  origins: Schema.Array(Schema.String).check(Schema.isMaxLength(ORIGINS_MAX, { message: `Expected at most ${ORIGINS_MAX} origins` }))
+  origins: Schema.Array(Schema.String).check(Schema.isMaxLength(ORIGINS_MAX, { message: `Expected at most ${ORIGINS_MAX} origins` })),
+  instructions: Schema.optionalKey(
+    Schema.String.check(Schema.makeFilter((text) => (Buffer.byteLength(text) <= RULES_MAX ? undefined : `Expected a text of at most ${RULES_MAX} bytes`)))
+  )
 })
 
 const format = SchemaIssue.makeFormatterStandardSchemaV1({
@@ -211,7 +239,8 @@ export const decodeHosted = (input: unknown): Effect.Effect<Hosted, HostRefused>
     const store = yield* decodeConfig(decoded.value.store, ["store"]).pipe(
       Effect.mapError((refused) => new HostRefused({ reason: "the config is refused: " + refused.faults.join("; ") }))
     )
-    return { store, listen: decoded.value.listen, origins: decoded.value.origins }
+    const { instructions, listen, origins } = decoded.value
+    return instructions === undefined ? { store, listen, origins } : { store, listen, origins, instructions }
   })
 
 // The value of a variable, deleted from the environment; none when it is
@@ -326,7 +355,12 @@ export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never
     // may wait on the store (a chat's row that another holds), while the
     // lease, renewed until the release, keeps the next process waiting. So
     // the drain has the lease's time at most; then `abandon`, and code 1.
-    const signalled = () => seams.limit((config.store.lease ?? TIMING).time, last)
+    // From that moment on the health is not good either.
+    let health: Health = "waiting"
+    const signalled = () => {
+      health = "ending"
+      seams.limit((config.store.lease ?? TIMING).time, last)
+    }
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         process.once("SIGINT", signalled)
@@ -341,39 +375,48 @@ export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never
     const secret = yield* secretFromEnv()
     const gateway = yield* gatewayFromEnv()
     const texts = yield* schemaTexts
-    const store = yield* Layer.build(chatsFromConfig(config.store, texts, Console.error(WAITING)).pipe(Layer.provide(credentialsFromEnv())))
+    const checked = yield* checkedFromConfig(config.store, texts).pipe(Effect.provide(credentialsFromEnv()))
+    // The port opens once the config, the schema and the stage are right,
+    // and before the lease: a host that waits answers its health, and a
+    // host that can never serve answers nothing. Its scope is around the
+    // lease's: at the end the lease is released while the port still
+    // answers `503`, so no open connection holds the next process back.
+    const server = yield* Layer.build(seams.server(config.listen)).pipe(
+      Effect.catchCause((cause) =>
+        Effect.fail(new HostRefused({ reason: `the server could not listen at listen.host, port ${config.listen.port} (${listenFault(Cause.squash(cause))})` }))
+      )
+    )
+    const http = yield* withHealth(Context.get(server, HttpServer.HttpServer), config.origins, () => health)
+    const store = yield* checked.take(Console.error(WAITING))
     abandon = Context.get(store, Lease).abandon
     // From here the lease is held, and its loss may come at any time: in
-    // the bind (a lookup of the host's name may take long), in the build
-    // of the stack, or while the host serves. So the start and the watch
-    // race: the first to end ends the other. At the loss the line comes at
-    // once, then the bound on the end, then the failure, which closes the
-    // scope; the address is printed only when no loss came before it (one
-    // lock for both lines, so neither comes between the other's check and
-    // its print).
+    // the build of the stack, or while the host serves. So the start and
+    // the watch race: the first to end ends the other. At the loss the
+    // health turns and the line comes at once, then the bound on the end,
+    // then the failure, which closes the scope; the address is printed only
+    // when no loss came before it (one lock for both lines, so neither comes
+    // between the other's check and its print).
     const lines = yield* Semaphore.make(1)
     const gone = yield* Ref.make(false)
     const serving = Effect.gen(function*() {
-      const server = yield* Layer.build(seams.server(config.listen)).pipe(
-        Effect.catchCause((cause) =>
-          Effect.fail(new HostRefused({ reason: `the server could not listen at listen.host, port ${config.listen.port} (${listenFault(Cause.squash(cause))})` }))
-        )
-      )
-      const port = (Context.get(server, HttpServer.HttpServer).address as { readonly port: number }).port
+      const port = (http.address as { readonly port: number }).port
       const wire = openaiLayer.pipe(Layer.provide(Layer.succeed(Gateway, gateway)))
-      const stack = yield* hostedStack({ compactor: COMPACTOR, hub: LIMITS.hub, wire, worker: WORKER })
+      const stack = yield* hostedStack({ compactor: COMPACTOR, hub: LIMITS.hub, rules: config.instructions, wire, worker: WORKER })
       yield* Layer.build(
         serve({ stack, launch: { pid: process.pid, host: os.hostname(), cwd: process.cwd(), version: VERSION }, secret, origins: config.origins, limits: LIMITS }).pipe(
           Layer.provide(Layer.succeed(Chats, Context.get(store, Chats))),
-          Layer.provide(Layer.succeedContext(server))
+          Layer.provide(Layer.succeed(HttpServer.HttpServer, http))
         )
       )
+      // A signal or a loss that came before keeps its `ending`.
+      if (health === "waiting") health = "serving"
       // The address alone on the standard output, for a script.
       yield* lines.withPermit(Effect.flatMap(Ref.get(gone), (lost) => (lost ? Effect.void : Console.log(addressOf(config.listen.host, port)))))
       return yield* Effect.never
     })
     const watch = Effect.gen(function*() {
       const lost = yield* Effect.flip(Context.get(store, Lease).lost)
+      health = "ending"
       yield* lines.withPermit(Ref.set(gone, true).pipe(Effect.andThen(Console.error("everchat host: " + lost.message))))
       yield* Effect.sync(() => seams.limit(END_MAX, last))
       return yield* lost
@@ -382,9 +425,11 @@ export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never
   })).pipe(Effect.provide(STDERR))
 
 // The reason of a failed start, as one line or more: the error's message,
+// or, for the driver's error, its code and what it says (`connectFault`);
 // never a defect's stack.
 const reason = (cause: Cause.Cause<unknown>): string => {
   const error = Cause.squash(cause)
+  if (SqlError.isSqlError(error)) return connectFault(error)
   return error instanceof Error ? error.message : String(error)
 }
 

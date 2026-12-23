@@ -53,7 +53,8 @@
 // channel's `cannotGive`, one line of Effect's log with the event's number,
 // its type and its size in bytes (no text of it), and the read goes on after
 // it. A store's fault in the listener's read after a loss is the same for the
-// events that it could not read.
+// events that it could not read, but that a store which was not reached ends
+// the clients as `busy` (`reasonOf`), here and in the read of an unload.
 //
 // The timer: a fiber of the loader's scope (not of the loaded chat's, which
 // it closes). It sleeps until `unload` ms after the last work (the later of
@@ -88,7 +89,7 @@
 
 import { Clock, Context, Deferred, Effect, Exit, Fiber, Layer, PubSub, Schema, Scope, Semaphore } from "effect"
 import { Memory } from "@everchat/core/memory"
-import { Chats, type Event, type LaunchLive, type NoChat, type Store, StoreError } from "@everchat/core/store"
+import { Chats, type Event, type LaunchLive, type NoChat, type Store, StoreError, unreached } from "@everchat/core/store"
 import { Turns } from "@everchat/core/turn"
 import type { Channel, Registry } from "./channel.ts"
 import { type Entry, EntryTooLarge, fit, page, type PageLimits, type TurnEvent } from "./fit.ts"
@@ -152,6 +153,11 @@ const tooLarge = (channel: Channel<LoadedChat>, fault: EntryTooLarge, limits: Pa
     Effect.logWarning(`event ${fault.n} (${fault.type}) is ${fault.bytes} bytes, over the limit entry of ${limits.entry}: it is not given`),
     channel.cannotGive(fault.n)
   )
+
+// Why a client ends for events that the store did not give: `busy` when the
+// store was not reached, so that the client soon connects again, else
+// `internal`.
+const reasonOf = (fault: StoreError) => (unreached(fault) ? "busy" : "internal")
 
 // Reads the events after `after` with `read`, a page at a time, up to the
 // number `upTo` (or to the store's end), and gives each. An event that
@@ -266,7 +272,7 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
               // The clients that joined may miss events: each ends.
               yield* Effect.logWarning(`the read of an unload failed in the store's ${fault.op}: the clients that joined end`)
               for (const client of channel.clients) {
-                if (client.joined) yield* channel.removeClient(client, "internal")
+                if (client.joined) yield* channel.removeClient(client, reasonOf(fault))
               }
             }))
         )
@@ -346,7 +352,7 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
             Effect.catchTag("StoreError", (fault) =>
               Effect.andThen(
                 Effect.logWarning(`the read after a loss, up to event ${event.n - 1}, failed in the store's ${fault.op}`),
-                channel.cannotGive(event.n - 1)
+                channel.cannotGive(event.n - 1, reasonOf(fault))
               ))
           )
         }

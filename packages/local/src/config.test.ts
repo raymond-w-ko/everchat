@@ -4,12 +4,13 @@
 
 import { expect, test } from "bun:test"
 import * as BunServices from "@effect/platform-bun/BunServices"
+import { RULES_MAX } from "@everchat/core/head"
 import { zone, ZONE_MAX } from "@everchat/wakeups/time"
 import { DateTime, Effect, Exit, FileSystem, Result, Stream } from "effect"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { ConfigFault, FILE, NONE, picks, read, RULES_IO, RULES_MAX, rulesOf, type RulesIo, type Settings, type StdioServer, WAKEUPS } from "./config.ts"
+import { ConfigFault, FILE, NONE, picks, read, RULES_IO, rulesOf, type RulesIo, type Settings, type StdioServer, WAKEUPS } from "./config.ts"
 import { KEY_VARIABLE } from "./gateway.ts"
 
 const home = () => fs.mkdtempSync(path.join(os.tmpdir(), "everchat-config-"))

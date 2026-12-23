@@ -44,7 +44,8 @@
 //
 // Its ends: the function never fails; it gives how it ended, joined or
 // ended with the reason. `ReadsBusy` ends the client as `busy`;
-// `EntryTooLarge` and `StoreError` end it as `internal`, with one warning of
+// `EntryTooLarge` and `StoreError` end it as `internal`, or as `busy` when
+// the store was not reached, with one warning of
 // Effect's log that names the event's number, its type and its size in
 // bytes, or the store's operation, and no text of an event. A client that
 // ended by another path (it went away, a give ended it as `slow`) stops the
@@ -53,7 +54,7 @@
 // leaves the client as it is: the caller removes it.
 
 import { Clock, Deferred, Effect, Exit, Schema } from "effect"
-import type { Event, StoreError } from "@everchat/core/store"
+import { type Event, type StoreError, unreached } from "@everchat/core/store"
 import type { Channel, Client, Reason } from "./channel.ts"
 import { type EntryTooLarge, page } from "./fit.ts"
 import type { Limits } from "./limits.ts"
@@ -201,9 +202,11 @@ export const firstRead = <L>(input: FirstRead<L>): Effect.Effect<ReadEnd> => {
               `a first read met event ${fault.n} (${fault.type}) of ${fault.bytes} bytes, over the limit entry: the client ends as internal`
             )
             return yield* end("internal")
-          case "StoreError":
-            yield* Effect.logWarning(`a first read's call of the store failed (${fault.op}): the client ends as internal`)
-            return yield* end("internal")
+          case "StoreError": {
+            const reason = unreached(fault) ? "busy" : "internal"
+            yield* Effect.logWarning(`a first read's call of the store failed (${fault.op}): the client ends as ${reason}`)
+            return yield* end(reason)
+          }
         }
       }
       const got = result.success

@@ -15,6 +15,7 @@ import { Base64Url } from "effect/encoding"
 import { HttpEffect, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { type Jwk, Jws } from "effect/jose"
 import { TestClock } from "effect/testing"
+import * as SqlError from "effect/sql/SqlError"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -1708,12 +1709,15 @@ test("R6's token: a chat outside the token, B's chat with a token of A (named or
   expect((await Effect.runPromise(found!.reads.chat)).uuid).toBe(A1)
 })
 
-test("R6's token: a fault of the store gives `internal` with its log line", async () => {
-  const broken: typeof Chats.Service = { ...sqlChats, reads: () => Effect.fail(new StoreError({ op: "reads", cause: new Error("headervalue1234") })) }
-  const gate = gateOf({}, broken)
-  lines.length = 0
-  expect(refusalOf(await checkToken(gate, TOKEN, A1))).toBe("internal")
-  expect(parsed().map((line) => line.annotations)).toEqual([{ route: "R6", status: 500, error: "internal", fault: "StoreError" }])
+test("R6's token: a fault of the store gives `internal`, or `busy` when the store was not reached, with its log line", async () => {
+  const gone = new SqlError.SqlError({ reason: new SqlError.ConnectionError({ cause: new Error("headervalue1234") }) })
+  for (const [cause, status, error] of [[new Error("headervalue1234"), 500, "internal"], [gone, 503, "busy"]] as const) {
+    const broken: typeof Chats.Service = { ...sqlChats, reads: () => Effect.fail(new StoreError({ op: "reads", cause })) }
+    const gate = gateOf({}, broken)
+    lines.length = 0
+    expect(refusalOf(await checkToken(gate, TOKEN, A1))).toBe(error)
+    expect(parsed().map((line) => line.annotations)).toEqual([{ route: "R6", status, error, fault: "StoreError" }])
+  }
 })
 
 // A whole number of a query (lead, ec-hmsqu, ruling 6)

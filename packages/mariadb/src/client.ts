@@ -25,11 +25,17 @@
 //
 // The pool holds at most `pool` connections (10 with none). The layer's
 // build runs the driver's `select 1` once: a server that does not answer
-// fails the build with the driver's `SqlError` (its reason a
-// `ConnectionError`, or an `AuthenticationError` for a wrong password), not
-// a defect, and the pool is closed with the layer's scope. The password
+// fails the build with the driver's `SqlError` (its reason an
+// `AuthenticationError` for a wrong password, an `AuthorizationError` for a
+// schema with no right, a `ConnectionError` for no answer in time, else an
+// `UnknownError` whose cause has the code), not a defect, and the pool is closed with the layer's scope. The password
 // goes to the driver only, as its `Redacted` value: it is in no error's
 // text.
+//
+// `connectFault(error)` says why a build failed, in one line for the
+// administrator who starts a host: what to look at, by the config's field,
+// and the error's code. The code alone tells the faults apart; the driver's
+// text goes nowhere, since it names the user and the address.
 //
 // What it is not: no setting of the session (the store's: R13), and no SQL
 // of its own: the store is `./store` (`@everchat/sqlite/sql`, with
@@ -134,6 +140,51 @@ export const driverConfig = (options: Options): MysqlClient.MysqlClientConfig =>
       }
     }
   }
+}
+
+// What each code of an error at the start says to an administrator. The
+// codes are the server's names (mysql2 gives each error of the server its
+// name), mysql2's own and the platform's.
+const FAULTS: Readonly<Record<string, string>> = {
+  ER_ACCESS_DENIED_ERROR: "the server refused the user or the password",
+  ER_DBACCESS_DENIED_ERROR: "the user has no right on the schema that the config names, or the schema is not there",
+  ER_BAD_DB_ERROR: "the schema that the config names is not there",
+  ER_TABLEACCESS_DENIED_ERROR: "the user has not each right that the store needs (schema/mariadb-admin/grants.sql)",
+  ER_CON_COUNT_ERROR: "the server has no connection left",
+  ER_USER_LIMIT_REACHED: "the user has no connection left",
+  ER_TOO_MANY_USER_CONNECTIONS: "the user has no connection left",
+  HANDSHAKE_NO_SSL_SUPPORT: "the server offers no TLS",
+  ERR_BORINGSSL: "the file of server.tls.ca holds no certificate that can be read",
+  ECONNREFUSED: "nothing listens at the server's address",
+  ENOTFOUND: "the server's host has no address",
+  ENOENT: "the file of server.socket is not there",
+  ETIMEDOUT: "the server does not answer",
+  PROTOCOL_CONNECTION_LOST: "the server closed the connection"
+}
+
+// The driver gives every failed TLS handshake this code. The platform's
+// error of a certificate that does not name the host holds that
+// certificate; no other does.
+const TLS_FAULT = "HANDSHAKE_SSL_ERROR"
+
+// Why the store could not be reached, or a statement of the start failed:
+// one line with the error's code, and none of the driver's text.
+export const connectFault = (error: SqlError.SqlError): string => {
+  const cause: unknown = error.reason.cause
+  const found: { readonly code?: unknown; readonly errno?: unknown } = typeof cause === "object" && cause !== null ? cause : {}
+  const code = typeof found.code === "string" && /^[A-Z][A-Z0-9_]{1,60}$/.test(found.code)
+    ? found.code
+    : typeof found.errno === "number"
+    ? `errno ${found.errno}`
+    : undefined
+  // The reason's own text is Effect's or this module's, never the driver's.
+  if (code === undefined) return `the store on MariaDB: ${error.reason.message}`
+  const what = code === TLS_FAULT
+    ? "cert" in found
+      ? "the server's certificate does not name server.host"
+      : "the server's certificate could not be verified: no authority of server.tls.ca (or of the system's list) signed it, or its time is over"
+    : FAULTS[code] ?? error.reason.message
+  return `the store on MariaDB: ${what} (${code})`
 }
 
 // The layer of the driver's client over the server: `MysqlClient` and

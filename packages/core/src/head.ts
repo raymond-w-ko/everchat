@@ -26,9 +26,10 @@
 // The person sets two fields of it, and nothing more (packages/core/AGENTS.md,
 // "One system prompt for every kind of request"): a name, which replaces
 // "EverChat" in the fixed text (prompt.ts, `named`), and the person's own
-// rules (a file that the config names), which go at its end. The fixed text
-// cannot be replaced. With neither, the head has the bytes of a head with
-// no field.
+// rules (a file that the config names), which go at its end. A deployment
+// gives its chats their rules the same way (`instructions`, the config of
+// packages/host). The fixed text cannot be replaced. With neither, the head
+// has the bytes of a head with no field.
 
 import { renderDeclarations } from "./codemode/declarations.ts"
 import type { CodemodeJsonSchema, CodemodeTool } from "./codemode/types.ts"
@@ -39,6 +40,10 @@ import type { Head } from "./request.ts"
 // (the config file of packages/local): the package exports this module,
 // and not prompt.ts.
 export { NAME, NAME_MAX, nameFault } from "./prompt.ts"
+
+// The most bytes of UTF-8 of the rules, for each host that takes them (the
+// file of the local program, the config of the hosted entry).
+export const RULES_MAX = 32_768
 
 // The name of the one tool.
 export const TOOL = "run"

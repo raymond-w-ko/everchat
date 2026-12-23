@@ -33,8 +33,8 @@
 // a `content-length` of 0 has none, and a read of a body that fails (one
 // that stops in its middle) is `400 bad_request`, with no chat made;
 // `Chats.make` of the local tenant with a new UUID, which this route makes,
-// and the pick. A store's failure is `500
-// internal`, and it has counted.
+// and the pick. A store's failure is `503 busy` when the store was not
+// reached, else `500 internal` (http.ts, `faulted`), and it has counted.
 //
 // R10, in this order: the count (`newTokens` in `newTokensWindow`); the
 // body's type, as R1's (`415`); the body, at most 16,384 bytes (`413`,
@@ -66,7 +66,7 @@ import type { Chats, Pick } from "@everchat/core/store"
 import { bodyFields, isJson } from "./body.ts"
 // The page, as text (with no build step, as the inspector's).
 import html from "./client.html" with { type: "text" }
-import { type Gate, jsonAnswer, type Local, type PageRoute, Refused } from "./http.ts"
+import { faulted, type Gate, jsonAnswer, type Local, type PageRoute, Refused } from "./http.ts"
 import type { Limits } from "./limits.ts"
 import { makeToken, UUID } from "./token.ts"
 
@@ -236,7 +236,7 @@ export const pageRoutes = (local: LocalOptions, needs: PageNeeds, page: string =
         // slow, or failed in its middle.
         if (hasBody(given.request)) yield* given.body(PAGE_BODY)
         const chat = yield* chats.make(tenant, crypto.randomUUID(), pick).pipe(
-          Effect.catchTags({ ChatTaken: () => refuse("internal"), StoreError: () => refuse("internal") })
+          Effect.catchTags({ ChatTaken: () => refuse("internal"), StoreError: (error) => Effect.fail(faulted(error)) })
         )
         return jsonAnswer({ chat })
       })
@@ -250,7 +250,7 @@ export const pageRoutes = (local: LocalOptions, needs: PageNeeds, page: string =
         if (listed === undefined) return yield* refuse("bad_request")
         for (const chat of listed) {
           yield* chats.reads(tenant, chat).pipe(
-            Effect.catchTags({ NoChat: () => refuse("no_chat"), StoreError: () => refuse("internal") })
+            Effect.catchTags({ NoChat: () => refuse("no_chat"), StoreError: (error) => Effect.fail(faulted(error)) })
           )
         }
         const exp = Math.floor((yield* Clock.currentTimeMillis) / 1000) + TOKEN_LIFE

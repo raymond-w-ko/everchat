@@ -7,7 +7,8 @@ file, and says why the package is there ("Be modular").
 
 - `.` (`packages/stack/src/stack.ts`): `hostedStack(options)`, the stack
   of a host's chat as a function of a store (the hosted set of functions,
-  the bounds of one program, the cap of one answer, the hub); the caller
+  the bounds of one program, the cap of one answer, the hub, and `rules`,
+  the text of a deployment's instructions at the head's end); the caller
   gives the wire (`wire`) and the program of the sandbox's worker
   (`worker`). `WORKER`, the hosted entry's worker program, next to it;
   `LIMITS`, the host's two limits that are needed before the host is made

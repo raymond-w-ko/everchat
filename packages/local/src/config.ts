@@ -69,7 +69,7 @@
 // gateway's key. The faults of the form come first, all of them;
 // the variables and the addresses are looked at when the form is right.
 
-import { nameFault } from "@everchat/core/head"
+import { nameFault, RULES_MAX } from "@everchat/core/head"
 import { zone } from "@everchat/wakeups/time"
 import { DateTime, Effect, FileSystem, Path, Result, Schema, SchemaIssue } from "effect"
 import * as nodeFs from "node:fs"
@@ -85,10 +85,9 @@ export const LIMIT_MAX = 1_000_000
 // The most servers that the file may name.
 export const SERVERS_MAX = 16
 
-// The bounds of the rules: the most characters of the path, and the most
-// bytes of the file.
+// The most characters of the path of the rules (the most bytes of the file
+// is the core's `RULES_MAX`).
 export const RULES_PATH_MAX = 4_096
-export const RULES_MAX = 32_768
 
 // A server's name: the namespace of its functions.
 export const NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/

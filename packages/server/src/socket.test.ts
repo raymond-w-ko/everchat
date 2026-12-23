@@ -19,6 +19,7 @@ import { Clock, Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Queue, Re
 import { HttpRouter, HttpServer, HttpServerRequest } from "effect/http"
 import * as Socket from "effect/socket/Socket"
 import { TestClock } from "effect/testing"
+import * as SqlError from "effect/sql/SqlError"
 import { Ask } from "@everchat/core/ask"
 import { Cache } from "@everchat/core/cache"
 import { HOSTED, hostedLayer } from "@everchat/core/functions"
@@ -1040,8 +1041,8 @@ test("a second `say` before the first's answer gets `error` `busy` at once, and 
   )
 })
 
-test("each failure of `say` gives R1's code in an `error` frame, and the socket stays open; a fault of the store is `internal`, a held lock `busy`, an empty text `bad_request`", async () => {
-  expect(["TooMany", "MessageRefused", "NoChat", "LaunchLive", "LoadedFull", "ChatBusy", "StoreError", "StackFailed"].map(sayCode)).toEqual([
+test("each failure of `say` gives R1's code in an `error` frame, and the socket stays open; a fault of the store is `internal`, a store that was not reached `busy`, a held lock `busy`, an empty text `bad_request`", async () => {
+  expect(["TooMany", "MessageRefused", "NoChat", "LaunchLive", "LoadedFull", "ChatBusy", "StoreError", "StackFailed"].map((tag) => sayCode({ _tag: tag }))).toEqual([
     "too_many",
     "bad_request",
     "no_chat",
@@ -1051,6 +1052,8 @@ test("each failure of `say` gives R1's code in an `error` frame, and the socket 
     "internal",
     "internal"
   ])
+  const gone = new SqlError.SqlError({ reason: new SqlError.ConnectionError({ cause: new Error("gone") }) })
+  expect(sayCode(new StoreError({ op: "append", cause: gone }))).toBe("busy")
   await run((file) =>
     Effect.gen(function*() {
       const w = world()

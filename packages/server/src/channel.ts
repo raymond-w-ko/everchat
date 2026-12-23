@@ -65,8 +65,8 @@
 //   `seq` with none. A client's `given` never raises `last` above `seq`.
 // - `lowestGiven`: that lowest `given`, or none: where an unload reads.
 // - `cannotGive(n)`: an event that cannot be given; each client that
-//   joined and whose `given` is below `n` ends with `internal`, and `last`
-//   becomes `n` when that is higher.
+//   joined and whose `given` is below `n` ends with `internal`, or with
+//   the reason given, and `last` becomes `n` when that is higher.
 //
 // A give, a piece and a frame never wait: a client with no room for its
 // entry ends as `slow` in the same step. Its buffer is freed, it leaves the
@@ -440,13 +440,14 @@ export class Channel<L = unknown> {
   }
 
   // An event that cannot be given, by its number `n` (section 8, S2): each
-  // client that joined and whose `given` is below `n` ends with `internal`,
+  // client that joined and whose `given` is below `n` ends with `reason`
+  // (`busy` for events that a store which was not reached could not give),
   // and `last` is set to `n` when that is higher. Every other client that
   // joined needs nothing up to `n`, so a read goes on after it.
-  cannotGive(n: number): Effect.Effect<void> {
+  cannotGive(n: number, reason: "internal" | "busy" = "internal"): Effect.Effect<void> {
     return this.step(Effect.sync(() => {
       for (const client of this.members) {
-        if (client.joined && client.given < n) this.end(client, "internal")
+        if (client.joined && client.given < n) this.end(client, reason)
       }
       if (this.latest === null || n > this.latest) this.latest = n
     }))

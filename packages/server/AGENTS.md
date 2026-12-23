@@ -43,6 +43,10 @@ The root `AGENTS.md` holds the rules for every file.
   - `packages/server/src/newchat.ts`: R11, a new chat for the backend.
   - `packages/server/src/usage.ts`: R12, the token use of a chat for the
     backend.
+  - `packages/server/src/health.ts`: R13, the health of a host, and
+    `withHealth`, the server of a caller that listens before it can serve:
+    it answers the health, and all else with `503 busy`, until `serve`
+    serves over it.
   - `packages/server/src/rate.ts`: the one rule of the rates, a fixed window
     for each key: a chat's messages in, and a tenant's new chats.
   - `packages/server/src/body.ts`: the form of a JSON body, for each route
@@ -123,11 +127,13 @@ for its script's hash.
 The host serves the store on MariaDB with no change of its own: the
 hosted entry, `packages/host/src/main.ts` (`@everchat/host`, `just host
 <config>`), gives `serve` the `Chats` of `@everchat/mariadb`
-(`chatsFromConfig`: the start's check of the schema, the check of the
-stage's name, then the take of the lease of the deployment, whose fence is the first statement of each
-write), the stack of `@everchat/stack`, Bun's
+(`checkedFromConfig`: the start's check of the schema and the check of the
+stage's name; then the take of the lease of the deployment, whose fence is
+the first statement of each write), the stack of `@everchat/stack`, Bun's
 server with `serverOptions(limits)`, and the secret of tokens from its
 environment, which a backend that makes the tokens (`./backend`) shares.
+It listens between the checks and the take, and gives `serve` the server of
+`withHealth`: so a host that waits for the lease answers its health.
 It ends at the loss of the lease: from then on `serve`'s end gives no
 request to a route. It lives in its own package, not here, because it
 needs a store, a wire, an engine and Bun, which this package does not
@@ -135,7 +141,7 @@ import ("Its imports"; the root `AGENTS.md`, "Be modular", says why the
 package is there). The tests that need it run the entry as a process:
 `packages/host/tests/hosted.test.ts` (a keyed send, a restart and the
 replay, two tenants, two processes and the lease between them, the lease
-lost, a port that is taken),
+lost, the health, the database away, a port that is taken),
 which imports `./backend` for its tokens. This package's smoke test
 (`src/smoke.test.ts`) takes the host's stack, a development package.
 

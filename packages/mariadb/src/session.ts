@@ -37,7 +37,10 @@
 //   another `Uint8Array` as a text of the connection's character set, which
 //   the server compares under a collation. A `Buffer` in a row comes back
 //   as a plain `Uint8Array`, a copy of its bytes.
-// - The errors' classes (R23). The reason of the `SqlError` of errors 1451
+// - The errors' classes (R23). The reason of an error of a connection that
+//   was lost or could not be made (`lostConnection`), in a statement or
+//   before it, is a `ConnectionError`, which the core's `unreached` reads
+//   (a host then answers `503 busy`). The reason of the `SqlError` of errors 1451
 //   and 1452 (a refused reference) and 4025 (a failed CHECK) is a
 //   `ConstraintError`, with the driver's cause under it. Each other error
 //   keeps the driver's class, with its `errno` readable in the same place:
@@ -158,9 +161,17 @@ const ends = (error: SqlError.SqlError): boolean => {
   return typeof cause === "object" && cause !== null && "fatal" in cause && cause.fatal === true
 }
 
-// The error with the class that the store's contract reads.
+// The error with the class that the store's contract reads: a
+// `ConnectionError` for a connection that was lost or could not be made
+// (the driver gives most of them as an `UnknownError`; the core's
+// `unreached` reads the class), a `ConstraintError` for `CONSTRAINTS`. A
+// login that the server refused was reached: its class stays.
 const classed = (error: SqlError.SqlError): SqlError.SqlError => {
   const errno = errnoOf(error)
+  if (error.reason._tag === "UnknownError" && lostConnection(error)) {
+    const { cause, message, operation } = error.reason
+    return new SqlError.SqlError({ reason: new SqlError.ConnectionError({ cause, message, operation }) })
+  }
   if (errno === undefined || !CONSTRAINTS.has(errno) || error.reason._tag === "ConstraintError") return error
   const { cause, message, operation } = error.reason
   return new SqlError.SqlError({ reason: new SqlError.ConstraintError({ cause, message, operation }) })
@@ -291,7 +302,7 @@ export class Taken extends Context.Service<Taken, {
 // `ROLLBACK` when a statement of it was interrupted; its failure is left,
 // and the pool drops the broken connection.
 const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>, text: string, taken: Set<number>): SqlConnection.Acquirer =>
-  Effect.flatMap(driver.reserve, (conn) => {
+  Effect.flatMap(Effect.mapError(driver.reserve, classed), (conn) => {
     const wrapped = wrap(conn)
     const key = keyOf(conn)
     const thread = threadOf(key)

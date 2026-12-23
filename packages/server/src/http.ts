@@ -108,7 +108,7 @@
 
 import { Cause, Clock, Deferred, Effect, Exit, type Fiber, Option, type Redacted, Schema, Scope, Stream } from "effect"
 import { HttpBody, HttpServerRequest, HttpServerResponse } from "effect/http"
-import type { Chats, Reading } from "@everchat/core/store"
+import { type Chats, type Reading, unreached } from "@everchat/core/store"
 import type { Limits } from "./limits.ts"
 import { type Claims, type TokenFailed, verifyBackendToken, verifyToken } from "./token.ts"
 
@@ -154,6 +154,17 @@ export class Refused extends Schema.TaggedError<Refused>()("Refused", {
   close: Schema.optionalKey(Schema.Boolean)
 }) {}
 
+// The seconds of `retry-after` when the store was not reached: the first
+// wait of a client's own after `busy` (docs/host.md, section 3, "The order
+// and the numbers", 3), which then waits twice as long each time.
+export const STORE_RETRY = 1
+
+// The answer of a work that failed for no reason of the request: a store
+// that was not reached is `busy`, since a later try may pass; any other
+// failure is `internal`.
+export const faulted = (error: unknown): Refused =>
+  unreached(error) ? new Refused({ code: "busy", retryAfter: STORE_RETRY }) : new Refused({ code: "internal" })
+
 // A JSON answer: `value` as JSON, with its status, its content type and the
 // three headers.
 export const jsonAnswer = (value: unknown, status = 200): HttpServerResponse.HttpServerResponse =>
@@ -169,6 +180,29 @@ export const errorAnswer = (
   if (options?.retryAfter !== undefined) headers["retry-after"] = String(options.retryAfter)
   if (options?.close === true) headers["connection"] = "close"
   return HttpServerResponse.text(JSON.stringify({ error: code, message }), { status, contentType: JSON_TYPE, headers })
+}
+
+// The answer of a host that gives no request to a route: `serve` after its
+// end's mark (serve.ts), and a host that waits or has ended (health.ts). It
+// is the gate's `503 busy` with `retry-after: 1`, with its headers for the
+// origin of the request (`finish`, below): for an `Origin` that is on the
+// list, byte for byte, `access-control-allow-origin` with it and `vary:
+// origin`; for another or none, neither; never
+// `access-control-allow-credentials`. Every method gets it, an `OPTIONS`
+// too: it is no preflight. A case of serve.end.test.ts compares it with the
+// gate's own `503 busy`, header for header.
+export const busyAnswer = (request: HttpServerRequest.HttpServerRequest, origins: ReadonlyArray<string>): HttpServerResponse.HttpServerResponse => {
+  const answer = errorAnswer("busy", { retryAfter: 1 })
+  const origin = request.headers["origin"]
+  return origin !== undefined && origins.includes(origin)
+    ? HttpServerResponse.setHeaders(answer, { "access-control-allow-origin": origin, vary: "origin" })
+    : answer
+}
+
+// The path of a request's target: up to its query.
+export const pathOf = (url: string): string => {
+  const query = url.indexOf("?")
+  return query === -1 ? url : url.slice(0, query)
 }
 
 // The gate
@@ -283,17 +317,18 @@ export interface Upgrading {
 
 // A socket's token that does not pass (R6): `unauthorized` (any failure of
 // the token; the reason is only in the log), `no_chat` (a chat outside the
-// token, a chat of another tenant, a text that is no UUID), `internal` (a
-// fault of the store).
+// token, a chat of another tenant, a text that is no UUID), `busy` (the
+// store was not reached), `internal` (another fault of the store).
 export class SocketRefused extends Schema.TaggedError<SocketRefused>()("SocketRefused", {
-  code: Schema.Literals(["unauthorized", "no_chat", "internal"])
+  code: Schema.Literals(["unauthorized", "no_chat", "busy", "internal"])
 }) {}
 
 export interface Gate {
   // R1 to R5: the place, the method, the three checks, then `work`, under
   // the deadline. `chat` is the path's chat, as text (undefined: none). It
   // never fails: a `Refused` of the work gives its error answer, any other
-  // failure `500 internal`. A method that is not the route's gets the answer
+  // failure `faulted`'s (`503 busy` for a store that was not reached, else
+  // `500 internal`), here and in the members below. A method that is not the route's gets the answer
   // of `none`, after the place and before check 1.
   readonly route: <E, R>(
     route: Route,
@@ -321,7 +356,7 @@ export interface Gate {
   // the origin (R9 and R10: an `Origin` on the list only; R8: none passes
   // too), then `work`, under the deadline. No token is read. It never fails:
   // a `Refused` of the work gives its error answer, any other failure
-  // `500 internal`.
+  // `faulted`'s.
   readonly local: <E, R>(
     route: PageRoute,
     work: (local: Local) => Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>
@@ -329,7 +364,7 @@ export interface Gate {
   // R11 and R12: the place, the `Host`, the method (else the answer of
   // `none`), no `Origin`, the backend's token, then `work`, under the
   // deadline. It never fails: a `Refused` of the work gives its error answer,
-  // any other failure `500 internal`.
+  // any other failure `faulted`'s.
   readonly backend: <E, R>(
     route: BackendRoute,
     work: (backed: Backed) => Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>
@@ -544,7 +579,11 @@ export const makeGate = (options: GateOptions): Gate => {
     if (error instanceof Unauthorized) {
       return Effect.as(note({ route, status: 401, error: "unauthorized", check: error.check }), errorAnswer("unauthorized"))
     }
-    return Effect.as(note({ route, status: 500, error: "internal", fault: faultOf(cause) }), errorAnswer("internal"))
+    const { code, retryAfter } = faulted(error)
+    return Effect.as(
+      note({ route, status: ERRORS[code].status, error: code, fault: faultOf(cause) }),
+      errorAnswer(code, retryAfter === undefined ? {} : { retryAfter })
+    )
   }
 
   const route: Gate["route"] = (name, chat, work) =>
@@ -834,6 +873,8 @@ export const makeGate = (options: GateOptions): Gate => {
         Effect.catch((failure) =>
           failure._tag === "NoChat"
             ? refuse("no_chat", { status: 404, error: "no_chat" })
+            : unreached(failure)
+            ? refuse("busy", { status: 503, error: "busy", fault: failure._tag })
             : refuse("internal", { status: 500, error: "internal", fault: failure._tag })
         )
       )

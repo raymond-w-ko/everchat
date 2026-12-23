@@ -72,13 +72,14 @@ const hosted = <A, E>(
     readonly max?: number | undefined
     readonly calls?: number | undefined
     readonly deadline?: number | undefined
+    readonly rules?: string
   },
   body: (open: (tenant: string) => Effect.Effect<Chat, unknown, Scope.Scope>) => Effect.Effect<A, E, Scope.Scope>,
   file = newFile()
 ) =>
   Effect.runPromise(Effect.gen(function*() {
     const chats = Context.get(yield* Layer.build(chatsLayer(file)), Chats)
-    const stack = yield* hostedStack({ compactor: COMPACTOR, hub: options.hub ?? 1_024, max: options.max, calls: options.calls, deadline: options.deadline, wire: options.wire, worker: WORKER })
+    const stack = yield* hostedStack({ compactor: COMPACTOR, hub: options.hub ?? 1_024, max: options.max, calls: options.calls, deadline: options.deadline, rules: options.rules, wire: options.wire, worker: WORKER })
     const open = (tenant: string) =>
       Effect.gen(function*() {
         const uuid = yield* chats.make(tenant, crypto.randomUUID(), PICK)
@@ -175,6 +176,19 @@ test("the declarations of every request are HOSTED's three and no other, a turn'
   } finally {
     spawns.restore()
   }
+}, 20_000)
+
+test("the rules of the options are at the end of the head of every request, a turn's and a compaction's", async () => {
+  const wire = model()
+  await hosted({ wire: wire.layer, rules: "Answer in French." }, (open) =>
+    Effect.gen(function*() {
+      yield* say(yield* open(TENANT_A), "hello " + "and more ".repeat(80))
+      yield* until(() => wire.sent.some(isCompaction))
+    }))
+  expect(turnsOf(wire.sent).length).toBe(1)
+  const expected = JSON.stringify(head(HOSTED, "Answer in French."))
+  expect(expected).not.toBe(JSON.stringify(head(HOSTED)))
+  expect(wire.sent.filter((asked) => JSON.stringify(asked.head) !== expected)).toEqual([])
 }, 20_000)
 
 // (c)

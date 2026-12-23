@@ -651,6 +651,15 @@ test("cannotGive ends with internal each client that joined and whose given is b
   })
 })
 
+test("cannotGive with a reason ends the clients with it", async () => {
+  await run(Effect.gen(function*() {
+    const channel = yield* makeRegistry(LIMITS).hold(TENANT_A, CHAT)
+    const client = yield* joined(channel, 0)
+    yield* channel.cannotGive(1, "busy")
+    expect(client.ended).toEqual({ reason: "busy" })
+  }))
+})
+
 // The bounds of clients
 // ---------------------
 

@@ -84,7 +84,10 @@ no option does it.
   character. `nameFault` says why a name is refused; `named` and `head`
   throw for one (a defect of the host). `named(NAME)` is `PROMPT`.
 - The rules: the person's own instructions, appended at the end under
-  "# The user's instructions". A blank text is none.
+  "# The user's instructions". A blank text is none. They come from the
+  file that the local config names (`rules`), or from the hosted entry's
+  config (`instructions`), each of at most `RULES_MAX` (32,768) bytes of
+  UTF-8, which the host checks.
 
 With neither field the head keeps the bytes of a head with none (the hash
 case of `compactor.test.ts`). A host gives both at the load, so a change

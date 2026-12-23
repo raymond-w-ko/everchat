@@ -23,7 +23,8 @@
 // 3. `auth` (`token`, a text; `after`, a whole number from 0 to 2**53 - 1 or
 //    `null`): the gate's checks of the token for the path's chat
 //    (`Gate.token`): `unauthorized` closes with `4401`, `no_chat` with
-//    `4404`, `internal` with `1011`. A good one: the waiting place goes back;
+//    `4404`, `busy` (the store was not reached) with `4503`, `internal` with
+//    `1011`. A good one: the waiting place goes back;
 //    the hold of the channel; `addClient` with `after`, or 0 for `null`
 //    (`ClientRefused`: `4503`); the frame `ready`.
 // 4. The snapshot, when `after` was `null`, before the first read: with no
@@ -69,11 +70,12 @@
 import { Clock, Deferred, Effect, Exit, Fiber, Option, Scope } from "effect"
 import { HttpServerResponse } from "effect/http"
 import { CloseEvent, type Socket } from "effect/socket/Socket"
+import { unreached } from "@everchat/core/store"
 import type { Channel, Client, Reason } from "./channel.ts"
 import { utf8 } from "./fit.ts"
 import { cutSnapshot } from "./history.ts"
 import type { Host } from "./host.ts"
-import { type Authorized, ERRORS, type ErrorCode, type Gate, type Upgrading } from "./http.ts"
+import { type Authorized, ERRORS, type ErrorCode, faulted, type Gate, type Upgrading } from "./http.ts"
 import type { LoadedChat } from "./loaded.ts"
 import { firstRead } from "./reads.ts"
 
@@ -155,8 +157,8 @@ export const frameOf = (text: string): Frame | undefined => {
 
 // The code of a failure of `Host.count` or `Host.say`, as R1 gives it
 // (post.ts).
-export const sayCode = (tag: string): ErrorCode => {
-  switch (tag) {
+export const sayCode = (error: { readonly _tag: string }): ErrorCode => {
+  switch (error._tag) {
     case "TooMany":
       return "too_many"
     case "MessageRefused":
@@ -169,7 +171,7 @@ export const sayCode = (tag: string): ErrorCode => {
     case "ChatBusy":
       return "busy"
     default:
-      return "internal"
+      return faulted(error).code
   }
 }
 
@@ -281,10 +283,12 @@ const session = (
                 )
                 yield* channel.removeClient(own, "internal")
                 return false
-              case "StoreError":
-                yield* Effect.logWarning(`the socket's snapshot's call of the store failed (${fault.op}): the socket ends as internal`)
-                yield* channel.removeClient(own, "internal")
+              case "StoreError": {
+                const reason = unreached(fault) ? "busy" : "internal"
+                yield* Effect.logWarning(`the socket's snapshot's call of the store failed (${fault.op}): the socket ends as ${reason}`)
+                yield* channel.removeClient(own, reason)
                 return false
+              }
             }
           }
           if (put.success === "given") return true
@@ -349,7 +353,7 @@ const session = (
         saying = true
         yield* fork(Effect.gen(function*() {
           const sent = yield* Effect.result(host.say(tenant, chat, frame.text, frame.key))
-          if (sent._tag === "Failure") return yield* answer(errorFrame(frame.id, sayCode(sent.failure._tag)))
+          if (sent._tag === "Failure") return yield* answer(errorFrame(frame.id, sayCode(sent.failure)))
           const first = sent.success.messages[0]
           const last = sent.success.messages[sent.success.messages.length - 1]
           if (first === undefined || last === undefined) return yield* answer(errorFrame(frame.id, "internal"))

@@ -42,7 +42,9 @@
 // There is no shell, no function of
 // the files and no work directory, and the output limit is `noFileLayer`:
 // a long result is shortened and names `result(id)`, and no file is
-// written. A program that calls `shell`, `read`, `write` or `edit` gets the
+// written. The head has the caller's `rules` too, at its end: the text of a
+// deployment's instructions, the same for each chat (none: the head of
+// `HOSTED` alone). A program that calls `shell`, `read`, `write` or `edit` gets the
 // sandbox's error for a name that is not there, and nothing runs.
 //
 // The hub. The turn loop's hub has the capacity `hub` (`Turns.layer`'s
@@ -124,6 +126,9 @@ export const LIMITS = { hub: 1_024, store: 5_000 }
 export interface HostedOptions<E> {
   readonly compactor: Pick // the compactor's model
   readonly hub: number // the turn loop's hub's capacity, from 1 to 65,536
+  // The instructions of the deployment for all its chats: the rules of the
+  // head (the core's head.ts), as the terminal's; none when not given.
+  readonly rules?: string | undefined
   readonly max?: number | undefined // the cap of one answer in tokens (MAX)
   readonly deadline?: number | undefined // the deadline of one program in ms (DEADLINE)
   readonly calls?: number | undefined // the count of the calls of one program (CALLS)
@@ -172,7 +177,7 @@ export const hostedStack = <E>(options: HostedOptions<E>): Effect.Effect<HostedS
     // sandbox, and the head made from them, for the turns and the
     // compactions.
     const declarations: ReadonlyArray<Declaration> = HOSTED
-    const made = head(declarations)
+    const made = head(declarations, options.rules)
     return (store) => {
       const base = Diagnostics.layer.pipe(Layer.provideMerge(Layer.succeed(Store, store)))
       const inner = Ask.layer.pipe(Layer.provide(Layer.merge(Cache.layer, wire)))

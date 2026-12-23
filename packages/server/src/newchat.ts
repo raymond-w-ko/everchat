@@ -21,7 +21,8 @@
 // already, of this tenant and with this pick, so a backend that lost an
 // answer asks again. `ChatTaken` is `409 chat_taken`: another chat has the
 // UUID, another tenant's or this one's with another pick, and the answer
-// does not say which. A fault of the store is `500 internal`.
+// does not say which. A fault of the store is `503 busy` when it was not
+// reached, else `500 internal` (the gate's).
 //
 // The host does not ask whether the vendor has the pick's model: a chat with
 // a wrong one is made, and its first turn fails.

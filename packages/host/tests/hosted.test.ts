@@ -69,14 +69,30 @@
 //   connection) and writes nothing; its launch stays open (its end is
 //   refused). Then root ends that lease, and a second host takes it
 //   (epoch 3), closes the first launch as a crash, and serves the chat.
-// - The lease lost in the bind: the entry with its bind held
-//   (`tests/held.ts`); root gives the lease to another owner while it is
-//   held; the loss line and the start of the bound on the end come before
-//   the bind is let go, and then the host exits with code 1 and prints no
-//   address.
+// - The lease lost in the start: the entry with its start held
+//   (`tests/held.ts`), first in the bind, where no lease is taken yet, then
+//   after the take; root gives the lease to another owner while it is held
+//   there; the loss line, the start of the bound on the end and a health of
+//   503 come before the start is let go, and then the host exits with code
+//   1 and prints no address.
 // - SIGTERM in the bind: the start of the bound comes at the signal, while
 //   the bind is still held; the bind let go, the host ends with code 130,
-//   and its lease is released.
+//   and never takes the lease.
+// - Health: a host that waits for the lease answers `GET /health` with 200
+//   and `waiting`, and all else with 503 and `retry-after`; it serves once
+//   the first host ended; another that waits ends at a SIGTERM with no take
+//   of the lease. (The drain's case has the health of 503 at a SIGTERM.)
+// - A wrong stage or schema with a port that is taken: the line is the
+//   stage's or the schema's, so the host never came to its bind.
+// - The instructions of the config in the head of a chat's requests, as the
+//   fake vendor gets them; another text after a restart; none.
+// - The database away (the host reaches it by a way that the case cuts):
+//   each route 503 busy with `retry-after`, the health 200; back again, the
+//   host goes on.
+// - A store that a host cannot use at its start: seven faults, over TCP and
+//   TLS and by a socket, each with its own line and with no user, password
+//   or address in it; and the same place over TLS with nothing wrong, which
+//   serves. The certificates are made in the case (`tests/certs.ts`).
 // - The stage: a host whose config names another stage than the database,
 //   or a database that names none, exits with code 1 and one line, and does
 //   not take the lease; after the administrator's update of the name, the
@@ -89,7 +105,7 @@
 //   same lease.
 // - A port that is taken: the host exits with code 1 and one line that
 //   names the field `listen.host` and the platform's code, and no host;
-//   its lease is released.
+//   it never takes the lease.
 //
 // No case sleeps a fixed time: a host's start is awaited on its standard
 // output (its first line, or the stream's end), its end on its process and
@@ -106,6 +122,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { Context, Effect, Exit, Layer, Redacted, Scope } from "effect"
 import { SqlClient } from "effect/sql"
 import * as fs from "node:fs"
+import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import { Chats, type Pick } from "@everchat/core/store"
@@ -116,12 +133,13 @@ import { chatsLayerNoDatabase } from "@everchat/mariadb/store"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "@everchat/mariadb/testing"
 import { make, STAGE } from "@everchat/mariadb/testing/schema"
 import { makeBackendToken, makeToken } from "@everchat/server/backend"
+import { authority } from "./certs.ts"
 
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
 const SLOW = 4 * WAIT_MAX
 
-// The entry, by its path, and the entry with its bind held.
+// The entry, by its path, and the entry with its start held.
 const ENTRY = path.join(import.meta.dir, "../src/main.ts")
 const HELD_ENTRY = path.join(import.meta.dir, "held.ts")
 
@@ -143,7 +161,7 @@ const UNFENCED = Layer.succeed(Lease, Lease.of({ owner: "cases", epoch: 0, fence
 const LEASE = { time: 3_000, renew: 500, wait: 100 }
 
 // The line of a host that waits for the lease.
-const WAITING = "everchat host: another process holds the lease: this one waits for it, and serves nothing before\n"
+const WAITING = "everchat host: another process holds the lease: this one waits for it, and answers only GET /health before\n"
 
 // The line of a host whose lease of epoch `epoch` is lost, by each way of
 // seeing it.
@@ -182,12 +200,16 @@ const reply = (said: string) => [
 const HELD = ["the held message", "the deleted chat's message", "the deleted tenant's message"]
 const vendor = () => {
   const holds = new Map(HELD.map((said) => [`the answer to ${said}`, { arrived: Promise.withResolvers<void>(), released: Promise.withResolvers<void>(), came: false }]))
+  // Each request's chat (`X-Session-ID`) and body, in their order.
+  const asked: Array<{ chat: string | null; body: string }> = []
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     idleTimeout: 0,
     fetch: async (request) => {
-      const said = answerTo(await request.text())
+      const body = await request.text()
+      asked.push({ chat: request.headers.get("x-session-id"), body })
+      const said = answerTo(body)
       const hold = holds.get(said)
       if (hold !== undefined && !hold.came) {
         hold.came = true
@@ -202,7 +224,7 @@ const vendor = () => {
     if (hold === undefined) throw new Error(`${said} is not held`)
     return { arrived: hold.arrived.promise, release: () => hold.released.resolve() }
   }
-  return { address: "http://127.0.0.1:" + server.port, stop: () => server.stop(true), held }
+  return { address: "http://127.0.0.1:" + server.port, stop: () => server.stop(true), held, asked }
 }
 
 const open: Array<() => unknown> = []
@@ -217,6 +239,65 @@ const within = <A>(promise: Promise<A>, ms: number): Promise<A | "late"> => {
     timer = setTimeout(() => resolve("late"), ms)
   })
   return Promise.race([promise, late]).finally(() => clearTimeout(timer))
+}
+
+// A way to the socket file `to`, at `at` (a port of this machine, or
+// another socket file): `cut` closes it and each of its connections, as a
+// server that is gone, and `mend` opens it again at the same place. So a
+// server with no TCP port gets one, and a store is away while its server
+// runs.
+const bridge = async (to: string, at: { host: string; port: number } | { path: string }) => {
+  const live = new Set<net.Socket>()
+  const listen = () => {
+    const server = net.createServer((near) => {
+      const far = net.connect(to)
+      for (const [one, other] of [[near, far], [far, near]] as const) {
+        live.add(one)
+        one.pipe(other)
+        one.on("error", () => other.destroy())
+        one.on("close", () => {
+          live.delete(one)
+          other.destroy()
+        })
+      }
+    })
+    return new Promise<net.Server>((resolve, reject) => {
+      server.once("error", reject)
+      server.listen(at, () => resolve(server))
+    })
+  }
+  let server = await listen()
+  const cut = async () => {
+    const closed = new Promise((resolve) => server.close(resolve))
+    for (const one of live) one.destroy()
+    await closed
+  }
+  open.push(() => (server.listening ? cut() : undefined))
+  return {
+    port: (server.address() as net.AddressInfo).port,
+    cut,
+    mend: async () => {
+      server = await listen()
+    }
+  }
+}
+
+// A port that a host's config can name before the host listens, so that a
+// case asks a host that waits: on an address of this machine that nothing
+// else of the tests uses.
+const NAMED_HOST = "127.0.0.2"
+const freePort = async () => {
+  const server = net.createServer()
+  await new Promise<void>((resolve) => server.listen(0, NAMED_HOST, resolve))
+  const { port } = server.address() as net.AddressInfo
+  await new Promise((resolve) => server.close(resolve))
+  return port
+}
+
+// What a host answers to `GET /health`, with no token.
+const healthOf = async (address: string) => {
+  const got = await fetch(address + "/health")
+  return [got.status, await got.json()]
 }
 
 // A stream's text as it comes: `seen(want)` gives the text once it holds
@@ -258,7 +339,8 @@ for (const server of PATHS) {
     let started: Server | undefined
     let fake: ReturnType<typeof vendor> | undefined
     beforeAll(async () => {
-      started = await start(server, fs.mkdtempSync(path.join(os.tmpdir(), "db-")))
+      // `--skip-ssl`: 11.8 makes a certificate of its own else.
+      started = await start(server, fs.mkdtempSync(path.join(os.tmpdir(), "db-")), ["--skip-ssl"])
       fake = vendor()
     }, SLOW)
     afterAll(async () => {
@@ -283,6 +365,16 @@ for (const server of PATHS) {
         origins: [ORIGIN]
       }))
       return { name, root, config }
+    }
+
+    // Another config file of the place, `name`: the place's own with
+    // `change` made in it.
+    const changed = (at: Place, name: string, change: (config: Record<string, any>) => void) => {
+      const config = JSON.parse(fs.readFileSync(at.config, "utf8"))
+      change(config)
+      const file = path.join(at.root, name + ".json")
+      fs.writeFileSync(file, JSON.stringify(config))
+      return file
     }
     type Place = Awaited<ReturnType<typeof place>>
 
@@ -336,7 +428,7 @@ for (const server of PATHS) {
       // The first line of the standard output, or all of it at its end:
       // the entry prints one line there, or none.
       const ready = out.seen("\n").then((first) => {
-        const address = /^http:\/\/127\.0\.0\.1:\d+\n$/.test(first) ? first.trim() : undefined
+        const address = /^http:\/\/127\.0\.0\.[12]:\d+\n$/.test(first) ? first.trim() : undefined
         return { proc, out: first, err: err.all, told: err.seen, exited: proc.exited, address, api: address + "/v1/chats/" }
       })
       return { proc, told: err.seen, ready }
@@ -787,6 +879,8 @@ for (const server of PATHS) {
       a.proc.kill("SIGTERM")
       const exiting = within(a.exited, 6_000)
       await until("A's drain's wait for the chat's row", () => running(USER, CHAT_LOCK))
+      // From the signal on A's health is not good, while it still renews.
+      expect(await healthOf(a.address!)).toEqual([503, { status: "ending" }])
       expect(await exiting).toBe(1)
       // A ended its statement on the server (its connection, with the
       // fence's shared lock) and released the lease: B takes it while root
@@ -894,16 +988,25 @@ for (const server of PATHS) {
       expect(await launchesOf(at)).toEqual(["1 crash", "2 exit"])
     }, SLOW)
 
-    test("the lease lost in the bind: the loss line and the bound on the end come at once, while the bind is held; then code 1, and no address", async () => {
+    test("the lease lost in the start: it is taken after the bind; the loss line, the bound on the end and a bad health come at once, while the start is held; then code 1, and no address", async () => {
       const at = await place()
       const held = launch(at, at.config, HELD_ENTRY)
-      // The lease is taken before the bind, so it is held here.
       expect(await within(held.err.seen("held: the bind is held\n"), 15_000)).toBe("held: the bind is held\n")
+      // The bind comes before the take, so no lease is held here.
+      expect(await leaseOf(at)).toBe("0 ended")
+      held.proc.stdin.write("\n")
+      await held.proc.stdin.flush()
+      const text = await within(held.err.seen("held: the start is held at http://127.0.0.1:"), 15_000)
+      const start = /^held: the bind is held\nheld: the start is held at (http:\/\/127\.0\.0\.1:\d+)\n$/.exec(text)
+      if (start === null) throw new Error(`the start is not held: ${text}`)
+      expect(await leaseOf(at)).toBe("1 live")
+      expect(await healthOf(start[1]!)).toEqual([200, { status: "waiting" }])
       await one().query(`use ${at.name}; update everchat_lease set owner = 'another', epoch = epoch + 1, until = ${NOW} + 60000 where id = 1`)
-      // The loss line and the bound's start, while the bind is still held.
-      const told = "held: the bind is held\n" + lostLine(1, "a renew found it taken or ended") + "held: the limit started\n"
+      // The loss line and the bound's start, while the start is still held.
+      const told = text + lostLine(1, "a renew found it taken or ended") + "held: the limit started\n"
       expect(await within(held.err.seen("held: the limit started\n"), 15_000)).toBe(told)
-      // The bind let go: the start ends there, with no address.
+      expect(await healthOf(start[1]!)).toEqual([503, { status: "ending" }])
+      // The start let go: it ends there, with no address.
       held.proc.stdin.end()
       expect(await within(held.proc.exited, 15_000)).toBe(1)
       expect(await held.out.all).toBe("")
@@ -911,7 +1014,7 @@ for (const server of PATHS) {
       expect(await launchesOf(at)).toEqual([""])
     }, SLOW)
 
-    test("SIGTERM in the bind: the bound starts at the signal, while the bind is held; the bind let go, the host ends (130) and its lease is released", async () => {
+    test("SIGTERM in the bind: the bound starts at the signal, while the bind is held; the bind let go, the host ends (130) and never takes the lease", async () => {
       const at = await place()
       const held = launch(at, at.config, HELD_ENTRY)
       expect(await within(held.err.seen("held: the bind is held\n"), 15_000)).toBe("held: the bind is held\n")
@@ -922,7 +1025,194 @@ for (const server of PATHS) {
       expect(await within(held.proc.exited, 15_000)).toBe(130)
       expect(await held.out.all).toBe("")
       expect(await held.err.all).toBe(told)
-      expect(await leaseOf(at)).toBe("1 ended")
+      expect(await leaseOf(at)).toBe("0 ended")
+    }, SLOW)
+
+    test("health: a host that waits for the lease answers GET /health with 200 and `waiting`, with no token, and every other request 503 with retry-after; it serves once it holds the lease; a SIGTERM while it waits ends it, and it never takes the lease", async () => {
+      const at = await place()
+      const tenant = crypto.randomUUID()
+      const [chat] = await chatsOf(at, tenant, 1)
+      const auth = await token(tenant, [chat!])
+      const a = await host(at)
+      expect(await healthOf(a.address!)).toEqual([200, { status: "serving" }])
+
+      const waiter = async (name: string) => {
+        const port = await freePort()
+        const config = changed(at, name, (config) => {
+          config.listen = { host: NAMED_HOST, port }
+        })
+        const waits = begin(at, config)
+        expect(await within(waits.told(WAITING), 15_000)).toBe(WAITING)
+        return { ...waits, address: `http://${NAMED_HOST}:${port}` }
+      }
+      const b = await waiter("b")
+      expect(await healthOf(b.address)).toEqual([200, { status: "waiting" }])
+      for (const [method, route] of [["POST", `/v1/chats/${chat}/messages`], ["GET", `/v1/chats/${chat}/events?after=0`], ["POST", "/v1/chats"], ["POST", "/health"], ["GET", "/"]] as const) {
+        const got = await fetch(b.address + route, { method, headers: { authorization: "Bearer " + auth, origin: ORIGIN } })
+        expect([route, got.status, got.headers.get("retry-after"), ((await got.json()) as { error: string }).error]).toEqual([route, 503, "1", "busy"])
+      }
+
+      // Another that waits, stopped: the lease stays A's.
+      const c = await waiter("c")
+      c.proc.kill("SIGTERM")
+      expect(await within(c.proc.exited, 15_000)).toBe(130)
+      expect((await c.ready).address).toBe(undefined)
+      expect(await leaseOf(at)).toBe("1 live")
+
+      expect(await stop(a, "SIGTERM")).toBe(130)
+      const served = await within(b.ready, 15_000)
+      if (served === "late") throw new Error("B did not take the lease")
+      expect(served.address).toBe(b.address)
+      expect(await healthOf(b.address)).toEqual([200, { status: "serving" }])
+      expect((await send(served, chat!, auth, "the first message", "key-1")).status).toBe(200)
+      await ended(served, chat!, auth, 1)
+      expect(await stop(served, "SIGTERM")).toBe(130)
+      expect(await leaseOf(at)).toBe("2 ended")
+    }, SLOW)
+
+    test("a host with a wrong schema or a wrong stage never opens its port: it ends with that line also where its port is taken", async () => {
+      const at = await place()
+      const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("taken") })
+      open.push(() => taken.stop(true))
+      const wrong = changed(at, "wrong", (config) => {
+        config.listen.port = taken.port
+        config.store.stage = "acme_qa"
+      })
+      expect((await refused(await host(at, wrong))).err).toStartWith("everchat host: the database is of the stage acme_dev, ")
+      const right = changed(at, "right", (config) => {
+        config.listen.port = taken.port
+      })
+      await one().query(`use ${at.name}; alter table everchat_view add column extra int`)
+      const got = await refused(await host(at, right))
+      expect({ code: got.code, out: got.out }).toEqual({ code: 1, out: "" })
+      expect(got.err).toContain("everchat_view")
+      expect(got.err).not.toContain("EADDRINUSE")
+      expect(await leaseOf(at)).toBe("0 ended")
+    }, SLOW)
+
+    test("the instructions of the config go into the head of each chat's requests; a changed text holds after a restart, from the chat's next load; with none there is no such section", async () => {
+      const at = await place()
+      const tenant = crypto.randomUUID()
+      const [chat] = await chatsOf(at, tenant, 1)
+      const auth = await token(tenant, [chat!])
+      const TITLE = "# The user's instructions"
+      const written = (text: string) => JSON.stringify(text).slice(1, -1)
+      // A run of the host with `instructions`, one turn, and the last
+      // request of the chat.
+      const turn = async (name: string, instructions: string | undefined, text: string, key: string, after: number) => {
+        const h = await host(at, changed(at, name, (config) => {
+          if (instructions !== undefined) config.instructions = instructions
+        }))
+        expect((await send(h, chat!, auth, text, key)).status).toBe(200)
+        await ended(h, chat!, auth, after)
+        expect(await stop(h, "SIGTERM")).toBe(130)
+        const bodies = fake!.asked.filter((one) => one.chat === chat).map((one) => one.body)
+        return bodies.at(-1)!
+      }
+      const first = await turn("one", "Answer in French.\nBe \"brief\".", "hello from A", "key-1", 1)
+      expect(first).toContain(written(`\n${TITLE}\n\nAnswer in French.\nBe "brief".\n`))
+      const second = await turn("two", "Answer in Dutch.", "hello from B", "key-2", 5)
+      expect(second).toContain(written(`\n${TITLE}\n\nAnswer in Dutch.\n`))
+      expect(second).not.toContain("Answer in French")
+      const third = await turn("three", undefined, "the first message", "key-3", 9)
+      expect(third).not.toContain(TITLE)
+    }, SLOW)
+
+    test("the database away while the host serves: each route answers 503 busy with retry-after, the health stays 200, and the host goes on once the database is back", async () => {
+      // A long lease: this one outlives the time that the database is away.
+      const at = await place({ time: 60_000, renew: 500, wait: 100 })
+      const tenant = crypto.randomUUID()
+      const [chat, unread] = await chatsOf(at, tenant, 2)
+      const auth = await token(tenant, [chat!, unread!])
+      const own = "Bearer " + await Effect.runPromise(Effect.orDie(makeBackendToken(Redacted.make(SECRET), { tenant, exp: Math.floor(Date.now() / 1000) + 300 })))
+      const way = path.join(at.root, "way")
+      const database = await bridge(one().socket, { path: way })
+      const h = await host(at, changed(at, "way", (config) => {
+        config.store.server.socket = way
+      }))
+      expect((await send(h, chat!, auth, "the first message", "key-1")).status).toBe(200)
+      await ended(h, chat!, auth, 1)
+
+      await database.cut()
+      const answers = async (route: string, init: RequestInit) => {
+        const got = await fetch(h.address + route, init)
+        return [route, got.status, got.headers.get("retry-after"), ((await got.json()) as { error: string }).error]
+      }
+      const read = { headers: { authorization: "Bearer " + auth } }
+      const post = (text: unknown, authorization: string, more = {}) => ({
+        method: "POST",
+        headers: { authorization, "content-type": "application/json", ...more },
+        body: JSON.stringify(text)
+      })
+      for (
+        const [route, init] of [
+          [`/v1/chats/${chat}/messages`, post({ text: "the second message" }, "Bearer " + auth, { "idempotency-key": "key-2" })],
+          [`/v1/chats/${unread}/messages`, post({ text: "the second message" }, "Bearer " + auth, { "idempotency-key": "key-2" })],
+          [`/v1/chats/${unread}/messages?from=0&to=100`, read],
+          [`/v1/chats/${unread}/events?after=0&limit=100&wait=0`, read],
+          ["/v1/chats", post({ chat: crypto.randomUUID(), pick: PICK }, own)],
+          [`/v1/chats/${chat}/usage?after=0`, { headers: { authorization: own } }]
+        ] as const
+      ) {
+        expect(await answers(route, init)).toEqual([route, 503, "1", "busy"])
+      }
+      expect(await healthOf(h.address!)).toEqual([200, { status: "serving" }])
+
+      await database.mend()
+      expect(await send(h, chat!, auth, "the second message", "key-2")).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
+      await ended(h, chat!, auth, 5)
+      expect(await stop(h, "SIGTERM")).toBe(130)
+    }, SLOW)
+
+    test("a store that a host cannot use at its start: each fault has its own line, by the error's code, and none names the user, the password or the address", async () => {
+      const at = await place()
+      const [right, other] = [authority("an authority"), authority("another authority")]
+      const file = (name: string, text: string) => {
+        const where = path.join(at.root, name)
+        fs.writeFileSync(where, text)
+        return where
+      }
+      const pair = right.server("localhost")
+      // A server with TLS and with the place's schema's user, reached at a
+      // port of the bridge; the file's own server offers no TLS.
+      const secured = await start(server, fs.mkdtempSync(path.join(os.tmpdir(), "tls-")), [`--ssl-cert=${file("cert.pem", pair.cert)}`, `--ssl-key=${file("key.pem", pair.key)}`])
+      open.push(() => secured.stop())
+      await make(secured, at.name)
+      const withTls = (await bridge(secured.socket, { host: "127.0.0.1", port: 0 })).port
+      const noTls = (await bridge(one().socket, { host: "127.0.0.1", port: 0 })).port
+      const gone = await bridge(one().socket, { host: "127.0.0.1", port: 0 })
+      await gone.cut()
+      const ca = file("ca.pem", right.ca)
+      const tcp = (change: Record<string, unknown> = {}) => ({ host: "localhost", port: withTls, tls: { ca }, ...change })
+
+      // The user and the password are of the environment, so a wrong one
+      // is made on the server.
+      const line = async (name: string, server: unknown, schema = at.name) => {
+        const got = await refused(await host(at, changed(at, name, (config) => {
+          config.store.server = server
+          config.store.schema = schema
+        })))
+        for (const hidden of [USER + "'", PASSWORD, "localhost", "127.0.0.1", String(withTls), at.root]) expect(got.err).not.toContain(hidden)
+        expect({ code: got.code, out: got.out }).toEqual({ code: 1, out: "" })
+        return got.err
+      }
+      const told = (what: string) => `everchat host: the store on MariaDB: ${what}\n`
+      expect(await line("ca", tcp({ tls: { ca: file("other.pem", other.ca) } }))).toBe(
+        told("the server's certificate could not be verified: no authority of server.tls.ca (or of the system's list) signed it, or its time is over (HANDSHAKE_SSL_ERROR)")
+      )
+      expect(await line("name", tcp({ host: "127.0.0.1" }))).toBe(told("the server's certificate does not name server.host (HANDSHAKE_SSL_ERROR)"))
+      expect(await line("notls", tcp({ port: noTls }))).toBe(told("the server offers no TLS (HANDSHAKE_NO_SSL_SUPPORT)"))
+      expect(await line("closed", tcp({ port: gone.port }))).toBe(told("nothing listens at the server's address (ECONNREFUSED)"))
+      expect(await line("socket", { socket: path.join(at.root, "none") })).toBe(told("the file of server.socket is not there (ENOENT)"))
+      expect(await line("schema", tcp(), "acme_none")).toBe(told("the user has no right on the schema that the config names, or the schema is not there (ER_DBACCESS_DENIED_ERROR)"))
+      // With each right, the same place serves over TLS.
+      const serves = await host(at, changed(at, "serves", (config) => {
+        config.store.server = tcp()
+      }))
+      expect(serves.address !== undefined).toBe(true)
+      expect(await stop(serves, "SIGTERM")).toBe(130)
+      await secured.query(`set password for '${USER}'@'%' = password('another-password')`)
+      expect(await line("password", tcp())).toBe(told("the server refused the user or the password (ER_ACCESS_DENIED_ERROR)"))
     }, SLOW)
 
     test("the stage: a host whose config names another stage than the database, or a database that names none, exits with code 1 and one line, with no address, before it takes the lease; once the administrator has changed the name it serves", async () => {
@@ -1046,7 +1336,7 @@ for (const server of PATHS) {
       await deletion({ file: "deletetenant.sql", variable: "@everchat_tenant", said: "the deleted tenant's message", whole: true, first: "the reply", prints: (uuid) => `deleted the tenant ${uuid} and all its chats` })
     }, SLOW)
 
-    test("a port that is taken: the host exits with code 1 and one line that names listen.host and the platform's code, and not the host; its lease is released", async () => {
+    test("a port that is taken: the host exits with code 1 and one line that names listen.host and the platform's code, and not the host; it never takes the lease", async () => {
       const at = await place()
       const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("taken") })
       open.push(() => taken.stop(true))
@@ -1058,7 +1348,7 @@ for (const server of PATHS) {
       }))
       const got = await refused(await host(at, config))
       expect(got).toEqual({ code: 1, out: "", err: `everchat host: the server could not listen at listen.host, port ${taken.port} (EADDRINUSE)\n` })
-      expect(await leaseOf(at)).toBe("1 ended")
+      expect(await leaseOf(at)).toBe("0 ended")
     }, SLOW)
   })
 }

@@ -112,6 +112,7 @@ interface HostedOptions<E> {
   readonly max?: number | undefined // the cap of one answer in tokens (MAX: 16,384)
   readonly deadline?: number | undefined // the deadline of one program in ms (DEADLINE: 600,000)
   readonly calls?: number | undefined // the count of the calls of one program (CALLS: 256)
+  readonly rules?: string | undefined // the deployment's instructions, at the head's end (none)
   // For the tests: the wires in place of the gateway's. Built one time, as that one is.
   readonly wire?: Layer.Layer<VendorWire, E> | undefined
 }
@@ -594,9 +595,12 @@ same JSON shapes (section 4) and the same event numbers. The routes:
 | R7 | `OPTIONS` on R1 to R5 | the preflight of a browser on another origin |
 | R11 | `POST /v1/chats` | a new chat; for the backend only |
 | R12 | `GET /v1/chats/{chat}/usage?after={n}&limit={k}` | the token use of a chat; for the backend only |
+| R13 | `GET /health` | the health of a host, for a load balancer; no token |
 
 `{chat}` is the chat's UUID, as text. The local command adds R8 to R10 under its start
-value (section 7), and does not serve R11 and R12. R11 and R12 are the backend's: they
+value (section 7), and does not serve R11, R12 and R13. R13 is no route of `serve`: the
+hosted entry's server answers it before the gate ("R13: the health", below), so nothing
+below on places, checks and deadlines holds for it. R11 and R12 are the backend's: they
 take the backend's token (section 6) and no access token, and R1 to R6 take no backend's
 token ("The backend's routes", below). No route takes a token in its address, ever (lead, ec-mxcl, decision
 4); no route lists chats; there is no listener for all chats [Q41]; and the host sends to
@@ -991,9 +995,10 @@ upgrade. `serve`'s `503 busy` after its end began ("Admission", 12) has the orig
 headers as the gate's answers have them: for an `Origin` that is on the list, byte for
 byte, `access-control-allow-origin` with it and `vary: origin`; for another `Origin` or
 none, neither; never `access-control-allow-credentials`. An `OPTIONS` gets that answer
-too: it is no preflight (`packages/server/src/serve.ts:249-262`, `busyAnswer`; lead, ec-ajj5m,
-1). In a hosted deployment the list is the backend's web origins; locally it is the
-host's own origin (section 7). R11 and R12 refuse any `Origin`, one on the list too, and
+too: it is no preflight (`packages/server/src/http.ts`, `busyAnswer`; lead, ec-ajj5m,
+1). A host that listens and does not serve yet gives the same answer (R13). In a hosted
+deployment the list is the backend's web origins; locally it is the host's own origin
+(section 7). R11 and R12 refuse any `Origin`, one on the list too, and
 no answer of theirs has an `access-control-` header.
 
 ### R1: a message in
@@ -1016,8 +1021,8 @@ no answer of theirs has an `access-control-` header.
   loaded chats as its limit, with `retry-after: 5`; or as many requests in flight as its
   limit, or the message waited 10 s for its channel's lock, or the deadline of 20 s of
   the work under the lock cut that work, or the request passed its 30 s with no byte
-  sent: each with `retry-after: 1`), `500 internal`. Past its 30 s with bytes sent, the
-  connection closes ("Admission", 10). Work under the lock that ended with success is
+  sent, or the store was not reached (section 4, "An error"): each with
+  `retry-after: 1`), `500 internal`. Past its 30 s with bytes sent, the connection closes ("Admission", 10). Work under the lock that ended with success is
   answered with its success, also past the `lock` deadline; `503 busy` is for work that
   the deadline cut (lead, ec-y11ev, 2; ec-p9osd). The request's own deadline, its 30 s
   (`request`, "Admission", 10; `packages/server/src/http.ts:451-457`, `within`), is another
@@ -1041,7 +1046,8 @@ no answer of theirs has an `access-control-` header.
 - Errors: `400` (a `last` that is not a whole number in its range), `401`, `403`, `404`,
   `500 internal` (the snapshot's other fields alone pass `page`: section 4, "The
   snapshot"; U1a), `503 busy` (requests in flight, or its read waited 30 s for a place of
-  `reads`, or the request passed its 30 s with no byte sent: with `retry-after: 1`). Past
+  `reads`, or the request passed its 30 s with no byte sent, or the store was not reached:
+  with `retry-after: 1`). Past
   its 30 s with bytes sent, the connection closes.
 
 ### R3: older messages
@@ -1097,8 +1103,8 @@ no answer of theirs has an `access-control-` header.
   `data: {"type":"close","reason":"<reason>"}`, and then closes it. The reasons: `token`
   (its token's `exp` passed), `slow` (its buffer was full, or its first read found no room
   for a page 30 s after its last page), `busy` (its first read waited 30 s for a place of
-  `reads`), `stop` (the host stops), `internal` (a read met an event written under larger
-  limits, which it cannot give: section 8, "The checks at start", S2; lead, ec-349x0, S2a).
+  `reads`, or the store was not reached), `stop` (the host stops), `internal` (a read met
+  an event written under larger limits, which it cannot give: section 8, "The checks at start", S2; lead, ec-349x0, S2a).
 - Errors before the stream starts are those of the checks, of the clients' limits, of the
   places and of the deadline (lead, ec-5njke, 3): `400`, `401`, `403`, `404`, `500`,
   `503 busy` (the chat or the host holds as many clients as its limit; or, with
@@ -1217,7 +1223,7 @@ The host closes the socket with:
 | `4400` | `bad_frame` | every fault of a frame's form or time: a frame that is not one of the client's frames above; an `auth` without `after`; before `ready`, any frame but the first `auth`, a `say` too; a second `auth`, at any time (T2, T4) |
 | `1009` | `too_large` | a frame over 8 KiB before `ready`, or over 512 KiB after it. A frame over Bun's `maxPayloadLength` (it is `body`, 512 KiB) Bun closes at its header, with `1009` and its own reason text ("Received too big message"), not `too_large`: the code is the page's, the reason is Bun's (ec-81998) |
 | `4408` | `slow` | its buffer was full (a give, or a `said` or an `error` that found no room), or its first read found no room for a page 30 s after its last page, or its snapshot found no room for `page` bytes 30 s after it became a client (U2). For a socket the host's buffer is not the slow bound: Effect's Bun writer moves each text into Bun's send buffer at once. The server's `websocket` options `closeOnBackpressureLimit: true` and `backpressureLimit` = `bufferBytes` end a socket that falls behind, with `1006` and no close frame, so such a client gets no `4408`; `4408` stays for the host's own bounds: a frame of the host that finds no room, the 30 s of `room` (lead, ec-fhomd, 8; `packages/server/src/serve.ts:168-182`, `serverOptions`) |
-| `4503` | `busy` | after a good `auth`: the chat or the host holds as many clients as its limit, or its first read or its snapshot's read waited 30 s for a place of `reads` (U3) |
+| `4503` | `busy` | after a good `auth`: the chat or the host holds as many clients as its limit, or its first read or its snapshot's read waited 30 s for a place of `reads` (U3); or the store was not reached |
 | `1011` | `internal` | a read met an event written under larger limits, which it cannot give (section 8, "The checks at start", S2; lead, ec-349x0, S2a), or the snapshot's other fields alone pass `page` (section 4, "The snapshot"; U1a) |
 | `1001` | `stop` | the host stops: a client's socket by its `stop`; a socket that is not a client yet (before its `auth`, or in its token's check) by the end of the HTTP server, not by the host: `serve` interrupts its request, and the socket's reader's finalizer, Effect's Bun server's, closes it with `1001` and no reason text (`ws.close`, `BunHttpServer.ts`, `closeCode`, platform-bun 4.1.2). The reason `stop` is the host's, for a socket that is a client; for the other, the code is the page's and there is no reason (ec-81998; ec-fhomd; review ec-8iqms) |
 
@@ -1329,7 +1335,7 @@ request (30 s; "Admission", 10) holds for both. Neither route loads a chat.
 - The write is one transaction. On MariaDB its first statement is the lease's fence, as in
   every write (`packages/mariadb/AGENTS.md`): a host that lost the lease makes no chat.
 - Errors: `400`, `401`, `403`, `408 timeout`, `409 chat_taken`, `413`, `415`, `429`,
-  `503 busy`, `500 internal` (the store failed).
+  `503 busy` (the store was not reached, too), `500 internal` (the store failed).
 
 ### R12: the token use of a chat
 
@@ -1388,6 +1394,30 @@ of a turn, and each compaction, which costs too.
 - `404 no_chat`: the token's tenant has no chat with this UUID. Another tenant's chat gets
   the same answer.
 - Errors: `400`, `401`, `403`, `404`, `500`, `503 busy`.
+
+### R13: the health
+
+`GET /health` (`packages/server/src/health.ts`), for the check of a load balancer. It
+takes no token and any query, and it reads nothing of the store. `everchat serve` does not
+serve it.
+
+| Status | Body | When |
+| --- | --- | --- |
+| `200` | `{"status":"waiting"}` | the host listens and does not serve yet: another process holds the lease of the deployment |
+| `200` | `{"status":"serving"}` | it holds the lease and serves its routes |
+| `503` | `{"status":"ending"}` | from SIGINT or SIGTERM on, or from the loss of the lease on, to the process's end |
+
+- The hosted entry opens its port after the checks of its config, its schema and its stage
+  and before it takes the lease (`packages/host/AGENTS.md`). So a host that can never serve
+  answers nothing, and a host that waits is healthy: a rolling deploy starts the new
+  process, waits for its health, and only then stops the old one, which holds the lease.
+- A host that waits, or whose routes have ended, answers every other request, of any path
+  and method, with `503 busy` and `retry-after: 1` ("Origins", `busyAnswer`). So a load
+  balancer that already sends it requests loses none for good: the client tries again.
+- It takes no place ("Admission", 3) and writes no line of the log: it answers at any load.
+- It does not say whether the database answers. A host whose database is away for a moment
+  gives `503 busy` on its routes (section 4, "An error") and goes on by itself; a check that
+  stopped it would only add a restart.
 
 ## 4. The JSON shapes
 
@@ -1500,6 +1530,16 @@ and no text.
 `error` is one of: `bad_request`, `unauthorized`, `forbidden_origin`, `no_chat`,
 `chat_elsewhere`, `chat_taken`, `timeout`, `too_large`, `unsupported_type`, `too_many`,
 `busy`, `internal`.
+
+**A store that was not reached** (`unreached`, `packages/core/src/store.ts`; `faulted`,
+`packages/server/src/http.ts`). When a request fails because the host has no connection to
+its database (it could not be made, or it was lost), the answer is `503 busy` with
+`retry-after: 1` on every route, R4's `close` has the reason `busy`, R6 closes with
+`4503`, and a `say` on R6 gets an `error` frame with `busy`: a later try may pass, and
+the client waits and tries again by itself (section 3, "The order and the numbers", 3).
+As for each `503`, a message whose connection was lost in its commit may be in the log: a
+client sends it again with the same key. Each other failure of the store stays `internal`.
+
 `message` is a sentence for a person. It never holds a token, a secret, the text of a
 message, or why a token failed. `internal` says only that the host failed; its cause goes
 to the diagnostics.
@@ -1850,7 +1890,7 @@ two routes for the page alone (lead, ec-mxcl, decision 5):
   `hasBody`). A body over the bound gets `413 too_large`, and one that comes too slowly
   `408 timeout`. A body whose read fails, in its middle or at once, gets `400
   bad_request` with the connection closed, and no chat is made; it counts in the rate,
-  as below. A store's failure is `500 internal`.
+  as below. A store's failure is `500 internal`, or `503 busy` when it was not reached.
 - **R10**, in this order: the count; the body's type, as R1's (`application/json`, and at
   most the parameter `charset=utf-8`; else `415 unsupported_type`); the body, at most
   16,384 bytes (`PAGE_BODY`) in at most `bodyRead` (`413`, `408`); its form: UTF-8 JSON,
@@ -1859,9 +1899,10 @@ two routes for the page alone (lead, ec-mxcl, decision 5):
   `Chats.reads` for the local tenant, in the list's order: a chat that is not the local
   tenant's gets `404 no_chat`, and no token is made; then the token, with the host's
   secret, the local tenant, the chats and `exp` `TOKEN_LIFE` (600 s) from Effect's
-  `Clock`, in whole seconds. A store's failure is `500 internal`.
-- **The backend's routes.** The command does not serve R11 and R12 (section 3, "The
-  backend's routes"): each is no route, `404`. No backend has the command's secret, and
+  `Clock`, in whole seconds. A store's failure is `500 internal`, or `503 busy` when it was
+  not reached.
+- **The backend's routes and the health.** The command does not serve R11, R12 and R13
+  (section 3): each is no route, `404`. No backend has the command's secret, and
   the page has R9 for a new chat. To work on a backend, run the hosted entry
   (`packages/host/AGENTS.md`).
 - **The rates.** R9 at most 10 in a minute and R10 at most 60 in a minute, for the host, by

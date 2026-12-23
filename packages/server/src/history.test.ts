@@ -9,6 +9,7 @@ import { afterAll, expect, test } from "bun:test"
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Redacted, Scope } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { TestClock } from "effect/testing"
+import * as SqlError from "effect/sql/SqlError"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -404,25 +405,31 @@ test("with the places full, R2 and R3 wait for a place and get 503 busy with ret
   }))
 })
 
-test("a fault of the store in the handler's read gets 500 internal, and the place goes back", async () => {
+test("a fault of the store in the handler's read gets 500 internal, or 503 busy when the store was not reached, and the place goes back", async () => {
   // A `Chats` whose chat's reads fail with a typed fault of the store.
-  const fault = new StoreError({ op: "messages", cause: new Error("the disk failed") })
+  let fault = new StoreError({ op: "messages", cause: new Error("the disk failed") })
   const failing: typeof Chats.Service = {
     ...chats,
     reads: (tenant, chat) =>
       Effect.map(chats.reads(tenant, chat), (reads): Reading => ({
         ...reads,
-        snapshot: () => Effect.fail(fault),
-        messages: () => Effect.fail(fault)
+        snapshot: () => Effect.suspend(() => Effect.fail(fault)),
+        messages: () => Effect.suspend(() => Effect.fail(fault))
       }))
   }
   const limits = limitsOf()
   const gate = makeGate({ secret: SECRET, origins: [], limits, chats: failing })
   const places = makeReads(limits)
-  for (const [route, query] of [[snapshotRoute(gate, places, limits), ""], [messagesRoute(gate, places, limits), "?from=0&to=5"]] as const) {
+  const routes = [[snapshotRoute(gate, places, limits), ""], [messagesRoute(gate, places, limits), "?from=0&to=5"]] as const
+  for (const [route, query] of routes) {
     const answer = await call(get(route, A120, query))
     expect(answer.status).toBe(500)
     expect(answer.text).toBe(errorText("internal"))
+  }
+  fault = new StoreError({ op: "messages", cause: new SqlError.SqlError({ reason: new SqlError.ConnectionError({ cause: new Error("gone") }) }) })
+  for (const [route, query] of routes) {
+    const answer = await call(get(route, A120, query))
+    expect([answer.status, answer.text, answer.headers["retry-after"]]).toEqual([503, errorText("busy"), "1"])
   }
   expect(places.taken()).toBe(0)
 })

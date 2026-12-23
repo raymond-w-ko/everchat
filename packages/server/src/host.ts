@@ -38,7 +38,8 @@
 //    the log. So a message that is in the log is never answered
 //    `ChatBusy`. The loader's errors pass typed: `NoChat`,
 //    `LaunchLive` (`409 chat_elsewhere`), `LoadedFull` (`503`,
-//    `retry-after: 5`), `StoreError` and `StackFailed` (`500 internal`,
+//    `retry-after: 5`), `StoreError` and `StackFailed` (`503`,
+//    `retry-after: 1`, when the store was not reached, else `500 internal`,
 //    with one line of Effect's log that names the store's operation, and
 //    no text of a message). After a work that failed in the store before
 //    its deadline, and the unload, the host asks once more whether the chat

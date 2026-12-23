@@ -37,7 +37,8 @@
 // at or above the largest message.
 //
 // The answers of a failure: `ReadsBusy` gets `503 busy` with
-// `retry-after: 1`; a fault of the store `500 internal` (the gate's);
+// `retry-after: 1`; a fault of the store the gate's answer (`503 busy` when it was not
+// reached, else `500 internal`);
 // `SnapshotTooLarge` `500 internal`, with one warning of Effect's log that
 // has the size in bytes and no text.
 

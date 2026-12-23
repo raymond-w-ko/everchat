@@ -24,8 +24,9 @@
 // `400 bad_request`; `NoChat` `404 no_chat`, the gate's own answer;
 // `LaunchLive` `409 chat_elsewhere`; `LoadedFull` `503 busy` with
 // `retry-after: 5`; `ChatBusy` `503 busy` with `retry-after: 1`;
-// `StoreError` and `StackFailed` `500 internal` (the host logs the store's
-// operation). No answer and no log line of this file holds the message's
+// `StoreError` and `StackFailed` `503 busy` with `retry-after: 1` when the
+// store was not reached, else `500 internal` (http.ts, `faulted`; the host
+// logs the store's operation). No answer and no log line of this file holds the message's
 // text or the key.
 //
 // A client that ends its request: the gate's fiber is interrupted, the host
@@ -35,7 +36,7 @@
 import { Effect } from "effect"
 import { bodyFields, isJson } from "./body.ts"
 import { Host } from "./host.ts"
-import { type Found, type Gate, jsonAnswer, Refused } from "./http.ts"
+import { faulted, type Found, type Gate, jsonAnswer, Refused } from "./http.ts"
 
 // A key: 1 to `most` bytes of visible ASCII.
 const keyIsValid = (key: string, most: number): boolean => key.length >= 1 && key.length <= most && /^[\x21-\x7e]+$/.test(key)
@@ -66,8 +67,8 @@ export const messageWork = (gate: Gate, host: typeof Host.Service) => (found: Fo
         LaunchLive: () => refuse("chat_elsewhere"),
         LoadedFull: () => refuse("busy", 5),
         ChatBusy: () => refuse("busy", 1),
-        StoreError: () => refuse("internal"),
-        StackFailed: () => refuse("internal")
+        StoreError: (error) => Effect.fail(faulted(error)),
+        StackFailed: (error) => Effect.fail(faulted(error))
       })
     )
     const first = sent.messages[0]

@@ -119,7 +119,8 @@ flowchart LR
 
 One hosted process at a time may write. It holds a lease, one row in the
 database, and each write checks it first. In a rolling deploy, the next
-process waits for the lease and then takes over. The same row names the
+process waits for the lease and then takes over. While it waits, it answers
+a load balancer's health check and nothing else. The same row names the
 stage of the database, and a host of another stage refuses to start on it.
 
 ## The packages

@@ -51,8 +51,9 @@
 //
 // The ends (ruling 7). The client ends in the channel: `slow` (a give with no
 // room; or its first read found no room for a page `room` ms after its last
-// page), `busy` (its first read waited `readsWait` for a place), `internal`
-// (an event that the fit cannot give), `stop` (the host's layer ends), or
+// page), `busy` (its first read waited `readsWait` for a place, or did not reach
+// the store), `internal` (an event that the fit cannot give, or another
+// fault of the store), `stop` (the host's layer ends), or
 // `token` (a timer at the claims' `exp`, at Effect's `Clock`). The writer
 // then writes the last frame, `event: close` with
 // `data: {"type":"close","reason":"<reason>"}`, outside the buffer, and the

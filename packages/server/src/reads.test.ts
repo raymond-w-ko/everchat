@@ -8,6 +8,7 @@
 import { expect, test } from "bun:test"
 import { Deferred, Effect, Exit, Fiber, Logger } from "effect"
 import { TestClock } from "effect/testing"
+import * as SqlError from "effect/sql/SqlError"
 import { type Event, Store, StoreError } from "@everchat/core/store"
 import { newFile, options } from "@everchat/local/testing"
 import { storeLayer } from "@everchat/sqlite/bun"
@@ -500,15 +501,18 @@ test("an event over entry that cannot be cut ends the client as internal; the lo
   }))
 })
 
-test("a fault of the store ends the client as internal; the log line names the store's operation, and no text", async () => {
+test("a fault of the store ends the client as internal, and a store that was not reached as busy; the log line names the store's operation, and no text", async () => {
   await run(Effect.gen(function*() {
-    const places = makeReads(PLACES)
-    const { channel, client } = yield* clientOf(LIMITS)
-    const read = () => Effect.fail(new StoreError({ op: "eventsAfter", cause: new Error("a private row") }))
-    const { value, lines } = yield* logged(firstRead({ channel, client, read, places, limits: LIMITS }))
-    expect(value).toEqual({ _tag: "Ended", reason: "internal" })
-    expect({ ended: client.ended, taken: places.taken() }).toEqual({ ended: { reason: "internal" }, taken: 0 })
-    expect(lines).toEqual(["Warn: a first read's call of the store failed (eventsAfter): the client ends as internal"])
+    const cause = new Error("a private row")
+    for (const [fault, reason] of [[cause, "internal"], [new SqlError.SqlError({ reason: new SqlError.ConnectionError({ cause }) }), "busy"]] as const) {
+      const places = makeReads(PLACES)
+      const { channel, client } = yield* clientOf(LIMITS)
+      const read = () => Effect.fail(new StoreError({ op: "eventsAfter", cause: fault }))
+      const { value, lines } = yield* logged(firstRead({ channel, client, read, places, limits: LIMITS }))
+      expect(value).toEqual({ _tag: "Ended", reason })
+      expect({ ended: client.ended, taken: places.taken() }).toEqual({ ended: { reason }, taken: 0 })
+      expect(lines).toEqual([`Warn: a first read's call of the store failed (eventsAfter): the client ends as ${reason}`])
+    }
   }))
 })
 

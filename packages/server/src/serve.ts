@@ -57,6 +57,7 @@
 // | `OPTIONS` on the paths of R1 to R5 | R7, the gate's `preflight` |
 // | `POST /v1/chats` (with no `local`) | R11, `newChatRoute` (newchat.ts) |
 // | `GET /v1/chats/{chat}/usage` (with no `local`) | R12, `usageRoute` (usage.ts) |
+// | `GET /health` (over `withHealth`'s server only) | R13, answered before this layer (health.ts) |
 // | `GET /<start>/` (with `local`) | R8, the page (page.ts) |
 // | `POST /<start>/chats` (with `local`) | R9, a new chat (page.ts) |
 // | `POST /<start>/token` (with `local`) | R10, a token (page.ts) |
@@ -146,7 +147,7 @@ import { HttpBody, HttpServer, HttpServerRequest, HttpServerResponse } from "eff
 import { Chats } from "@everchat/core/store"
 import { messagesRoute, snapshotRoute } from "./history.ts"
 import { Host, type HostOptions, type SecretTooShort } from "./host.ts"
-import { errorAnswer, type Gate, makeGate } from "./http.ts"
+import { busyAnswer, type Gate, makeGate, pathOf } from "./http.ts"
 import { DEFAULTS, type Limits, type LimitsRefused } from "./limits.ts"
 import { type LocalOptions, type LocalRefused, type PageFind, pageRoutes } from "./page.ts"
 import { newChatRoute } from "./newchat.ts"
@@ -202,12 +203,6 @@ const PATH = /^\/v1\/chats\/([^/]+)(?:\/(messages|events|socket|usage))?$/
 // R11's path.
 const NEW_CHAT = "/v1/chats"
 
-// The path of a request's target: up to its query.
-const pathOf = (url: string) => {
-  const query = url.indexOf("?")
-  return query === -1 ? url : url.slice(0, query)
-}
-
 // A `q` of zero, as RFC 9110 writes a weight: `0`, then at most three
 // zeros after a dot.
 const ZERO = /^0(?:\.0{0,3})?$/
@@ -256,21 +251,6 @@ export const wantsStream = (accept: string | undefined): boolean =>
       return at !== -1 && parameter.slice(0, at).trim().toLowerCase() === "q" && ZERO.test(parameter.slice(at + 1).trim())
     })
   })
-
-// The answer after the end's mark: the gate's `503 busy` with
-// `retry-after: 1`, with its headers for the origin of the request (http.ts,
-// `finish`): for an `Origin` that is on the list, byte for byte,
-// `access-control-allow-origin` with it and `vary: origin`; for another or
-// none, neither; never `access-control-allow-credentials`. Every method
-// gets it, an `OPTIONS` too: it is no preflight. A case of serve.end.test.ts
-// compares it with the gate's own `503 busy`, header for header.
-const busyAnswer = (request: HttpServerRequest.HttpServerRequest, origins: ReadonlyArray<string>) => {
-  const answer = errorAnswer("busy", { retryAfter: 1 })
-  const origin = request.headers["origin"]
-  return origin !== undefined && origins.includes(origin)
-    ? HttpServerResponse.setHeaders(answer, { "access-control-allow-origin": origin, vary: "origin" })
-    : answer
-}
 
 // The handler of all routes for one request; with `page`, the page's routes
 // first (R8 to R10), else the backend's too (R11 and R12).

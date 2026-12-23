@@ -12,16 +12,20 @@ every file, and says why the package is there ("Be modular").
   <config>`); not in the executable `everchat`. Its head comment says its
   config, its environment, its start, what it prints, and its end. Its
   tests: `src/main.test.ts` (no server), and `tests/hosted.test.ts`.
-- `packages/host/tests/held.ts`: the entry (its `run`) with its bind held
-  until its standard input gives a line or ends, and with no interruption
-  of that wait (as a lookup of a host's name), for the case of the lease
-  lost in the bind; it says on the standard error when the bind is held
+- `packages/host/tests/held.ts`: the entry (its `run`) with its start held
+  in the bind, and again after the take of the lease, each until its
+  standard input gives a line or ends, and with no interruption of that
+  wait (as a lookup of a host's name), for the cases of a signal and of the
+  lease lost in the start; it says on the standard error when each is held
   and when the bound on the end starts (`Seams` of `main.ts`).
+- `packages/host/tests/certs.ts`: a certificate authority and its server
+  certificates for the cases over TLS, made in the process, so that no key
+  is in the repository and no `openssl` is needed.
 - `packages/host/tests/hosted.test.ts`: the hosted entry end to end, as a
   process, on a private MariaDB server: a keyed send, a restart and the
   replay with two tenants, each event's text its own tenant's; two
   processes on one schema (the second waits for the lease, says so once,
-  and serves nothing; after a SIGKILL of the first it takes the lease and
+  and gives no request to a route; after a SIGKILL of the first it takes the lease and
   closes the dead launch as a crash); a host paused (SIGSTOP) past its
   lease with a turn in flight (a second takes it at epoch 2 and writes;
   the first resumes, writes nothing more, its unload included, and exits
@@ -32,15 +36,24 @@ every file, and says why the package is there ("Be modular").
   drain at SIGTERM that waits on the store (root holds the chat's row: at
   the bound, the lease's time, the first ends its statement on the
   server, releases the lease and exits with code 1, and the second takes
-  the lease within 2 s while root still holds the row); a SIGTERM in the
+  the lease within 2 s while root still holds the row; the first's health
+  is 503 from the signal on); a SIGTERM in the
   bind (`tests/held.ts`: the bound starts at the signal, while the bind
-  is held; then code 130 and the lease released); a host stopped
+  is held; then code 130, and the lease never taken); a host stopped
   inside a write (SIGSTOP after its fence: the server ends its idle
   transaction, the second takes the lease while the first is stopped, and
   the first's message is not in the log); the lease lost
   (root gives it to another owner: the first says so and exits with code
   1, a send after that line is refused and writes nothing, a second
-  takes it); the lease lost in the bind (`tests/held.ts`); another stage in
+  takes it); the lease lost in the start, after the bind and the take
+  (`tests/held.ts`); the health of a host that waits (200, and 503 with
+  `retry-after` for all else), that serves, and that ends; a wrong stage or
+  schema where the port is taken (its own line, so the host never came to
+  its bind); the instructions in the requests that the vendor gets, changed
+  over a restart, and none; the database away while the host serves (503
+  busy on each route, the health 200, then the host goes on); each fault of
+  a store that a host cannot use at its start, over TCP with TLS and by a
+  socket, by its line; another stage in
   the database than the config's, or none (code 1 and one line, the lease
   not taken; after the administrator's update the host serves); a backend with
   the secret and HTTP only (it makes the chats of two new tenants while the
@@ -49,7 +62,7 @@ every file, and says why the package is there ("Be modular").
   a tenant, deleted by the administrator while the host has the chat loaded,
   with a turn in flight and a socket open (`no_chat` and `404`, no row comes
   back, the other chats go on); a port that is
-  taken (the lease released). The orders come from signals and from rows
+  taken (the lease never taken). The orders come from signals and from rows
   that root holds, not from timers; the fake vendor holds one answer
   until the case lets it go. A turn's end is awaited by R5's `wait`, with
   no fixed sleep. It
@@ -63,7 +76,7 @@ every file, and says why the package is there ("Be modular").
 It may import the core, `server`, `mariadb`, `openai`, `stack`, `effect`
 and `@effect/platform-bun`; not `local` and not `wakeups`
 (`tools/graph.ts`, the row of `@everchat/host`). Of the built-in modules
-its files take `node:net` (the check of an IP address) and `node:os` (the
+its sources take `node:net` (the check of an IP address) and `node:os` (the
 host's name of a launch). Its tests import no other package of the
 workspace as a development package. No package imports `host`, so a change
 of it reaches only its own tests; and `local` reaches neither `host` nor
@@ -73,12 +86,35 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
 
 - Its config file (JSON, `Schema`, no field more): `store` (the config of
   `@everchat/mariadb/config`, with the required `stage`, the name that the
-  database must have: `packages/mariadb/AGENTS.md`, "The stage"), `listen` (`host`, `port`) and `origins`.
+  database must have: `packages/mariadb/AGENTS.md`, "The stage"), `listen`
+  (`host`, `port`), `origins`, and `instructions`, optional.
   `listen.host` is a host's name (labels of letters, digits and `-`, as
   DNS has them) or an IP address, IPv6 with no zone, and nothing else:
   no user, no password, no port, no scheme, no path. A fault names the
   field, never the value; a name that is not plain is quoted, escaped and
   cut (`fieldPath` of `@everchat/mariadb/config`).
+- `instructions` is a text of the deployment's own instructions for all
+  its chats, at most 32,768 bytes of UTF-8 (`RULES_MAX` of
+  `@everchat/core/head`). It takes the way of the local program's `rules`
+  (`hostedStack`'s `rules`, then `head`), so it stands at the end of the
+  system prompt of each turn and each compaction, under the title "# The
+  user's instructions" (`packages/core/AGENTS.md`). With none, or a blank
+  one, the head is as with no field. The config is read once: a change
+  takes a restart, and holds from each chat's next load.
+- Its start, in this order: the config, the environment, the schema's
+  files, the store's checks (the schema, the stage), the bind, the lease,
+  the stack, the routes. So a host with a wrong config, schema or stage
+  never listens, and a host that waits for the lease does.
+- Its health, for a load balancer's check: `GET /health`, with no token
+  (`docs/host.md`, "R13: the health"). `200` and `{"status":"waiting"}`
+  from the bind until it serves, `200` and `serving` then, `503` and
+  `ending` from a SIGINT or SIGTERM or the loss of the lease to the
+  process's end. A host that waits, or ends, answers every other request
+  with `503 busy` and `retry-after: 1`. `waiting` is `200` so that a
+  rolling deploy, which stops the old process once the new one is healthy,
+  comes to its end. The health does not ask the database: a host whose
+  database is away for a moment answers its requests with `503 busy`
+  (`docs/host.md`, "An error"), and no check should stop it for that.
 - Its environment, each variable deleted once read:
   `EVERCHAT_MARIADB_USER`, `EVERCHAT_MARIADB_PASSWORD` (the store's
   `Credentials`, until AWS Secrets Manager), `EVERCHAT_HOST_SECRET` (the
@@ -91,14 +127,21 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   a failed start (code 1) or its diagnostics on the standard error. A
   failure to listen names the field `listen.host`, the port and the
   platform's code (such as `EADDRINUSE`), never the host or the platform's
-  message. A second process on the same schema waits for the lease
+  message. A store that it cannot use at the start gives the line of
+  `connectFault` (`packages/mariadb/AGENTS.md`, `./client`): what is wrong
+  and the error's code, never the driver's text, the user or the address.
+  A second process on the same schema waits for the lease
   (`@everchat/mariadb/lease`): it prints `everchat host: another process
-  holds the lease: this one waits for it, and serves nothing before` once,
-  and does not listen before it holds the lease.
+  holds the lease: this one waits for it, and answers only GET /health
+  before` once; its address it prints when it serves.
+- It listens before it holds the lease, so two processes of one machine
+  with the same `listen` do not hand over: the second ends at once with
+  `EADDRINUSE`. A rolling deploy gives each its own address or port.
 - Its end: SIGINT or SIGTERM (code 130): the scope closes, `serve`'s end
   unloads each chat while the lease is still renewed, then the lease is
   released (`until` the database's now), so a process that waits takes it
-  at its next try. That is the hand-over of a rolling deploy. The drain
+  at its next try; then the server closes, which answers `503` until
+  then. That is the hand-over of a rolling deploy. The drain
   may wait on the store (a chat's row that another holds), so it has a
   bound, the lease's time from the signal, armed in the signal's handler
   (also while the bind, which cannot be interrupted, holds the start). At
@@ -116,7 +159,7 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   answer cannot hold it longer than `END_MAX` (10 s). From the loss on,
   the fence refuses each write, the unload's too, with no statement. The
   watch of the loss starts when the lease is taken, and races the rest of
-  the start (the bind, the stack, `serve`): a loss before the address is
+  the start (the stack, `serve`): a loss before the address is
   printed gives the same line, no address, the bound at once, and code 1.
 
 ## Its check

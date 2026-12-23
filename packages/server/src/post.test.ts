@@ -10,6 +10,7 @@ import { expect, test } from "bun:test"
 import { Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Logger, Redacted, Scope, Semaphore } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { TestClock } from "effect/testing"
+import * as SqlError from "effect/sql/SqlError"
 import { Ask } from "@everchat/core/ask"
 import { Cache } from "@everchat/core/cache"
 import { HOSTED, hostedLayer } from "@everchat/core/functions"
@@ -50,7 +51,8 @@ interface World {
   answer: (asked: Asked, n: number) => Reply
   run: (program: string) => Effect.Effect<{ output: string; failed: boolean }>
   after: Effect.Effect<void> | undefined
-  fail: boolean
+  // The next `append` fails, by a fault or by a database not reached.
+  fail: false | "fault" | "gone"
   gone: boolean
   appends: number
 }
@@ -90,8 +92,10 @@ const wrap = (real: typeof Chats.Service, w: World) =>
           change.messages.length === 0 ? store.commit(change) : Effect.gen(function*() {
             w.appends += 1
             if (w.fail) {
+              const cause = new Error("the test's fault with SECRET-TEXT")
+              const gone = w.fail === "gone"
               w.fail = false
-              return yield* new StoreError({ op: "append", cause: new Error("the test's fault with SECRET-TEXT") })
+              return yield* new StoreError({ op: "append", cause: gone ? new SqlError.SqlError({ reason: new SqlError.ConnectionError({ cause }) }) : cause })
             }
             const written = yield* store.commit(change)
             const after = w.after
@@ -514,16 +518,21 @@ test("a message that waits past lockWait gets 503 with retry-after 1 and logs no
     }))
 })
 
-test("a fault of the store gets 500 internal, with no text of the fault or of the message in the answer or the log", async () => {
+test("a fault of the store gets 500 internal, and a store that was not reached 503 busy with retry-after, with no text of the fault or of the message in the answer or the log", async () => {
   await run(() =>
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
       const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
-      w.fail = true
       lines.length = 0
-      const answer = yield* seen(yield* b.post(chat, { body: json({ text: "MESSAGE-TEXT" }), headers: { "idempotency-key": "KEY-TEXT" } }))
-      expect([answer.status, answer.text]).toEqual([500, errorText("internal")])
+      const post = Effect.gen(function*() {
+        const answer = yield* seen(yield* b.post(chat, { body: json({ text: "MESSAGE-TEXT" }), headers: { "idempotency-key": "KEY-TEXT" } }))
+        return [answer.status, answer.text, answer.headers["retry-after"]]
+      })
+      w.fail = "fault"
+      expect(yield* post).toEqual([500, errorText("internal"), undefined])
+      w.fail = "gone"
+      expect(yield* post).toEqual([503, errorText("busy"), "1"])
       const all = lines.join("\n")
       for (const secret of ["SECRET-TEXT", "MESSAGE-TEXT", "KEY-TEXT"]) expect(all).not.toContain(secret)
       yield* b.close

@@ -73,6 +73,16 @@ test("a key that is not plain is quoted, escaped and cut in a refusal: no line b
   expect(refusal).not.toContain("\n")
 })
 
+test("the instructions: a text of at most 32,768 bytes of UTF-8, or none; a refusal names the field and holds nothing of the text", () => {
+  for (const instructions of ["", "Answer in French.", "x".repeat(32_768), "é".repeat(16_384)]) {
+    expect(Effect.runSync(decodeHosted({ ...HOSTED, instructions })).instructions).toBe(instructions)
+  }
+  for (const wrong of ["x".repeat(32_769), "é".repeat(16_385)]) {
+    expect(outcome(decodeHosted({ ...HOSTED, instructions: wrong }))).toBe("the config is refused: instructions: Expected a text of at most 32768 bytes")
+  }
+  expect(outcome(decodeHosted({ ...HOSTED, instructions: null }))).toBe("the config is refused: instructions: Expected string")
+})
+
 test("listen.host: a host's name as DNS has it, an IPv4 address or an IPv6 address with no zone, and nothing else; a refusal names the field and never the value", () => {
   for (const host of ["localhost", "app.acme.test", "a-1.b2", "x".repeat(63), ["a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61)].join("."), "127.0.0.1", "0.0.0.0", "::", "::1", "2001:db8::7", "::ffff:192.0.2.1"]) {
     expect({ host, ok: isListenHost(host) }).toEqual({ host, ok: true })
@@ -193,8 +203,7 @@ test("the process refuses to start, with code 1 and one line on the standard err
   const gatewayKey = "gk-" + crypto.randomUUID()
   const env = { [USER_VARIABLE]: "everchat", [PASSWORD_VARIABLE]: password, [SECRET_VARIABLE]: secret, [URL_VARIABLE]: "http://127.0.0.1:9", [KEY_VARIABLE]: gatewayKey }
   const got = await run([config], env)
-  expect({ code: got.code, out: got.out, lines: got.err.trimEnd().split("\n").length }).toEqual({ code: 1, out: "", lines: 1 })
-  expect(got.err).toStartWith("everchat host: ")
+  expect(got).toEqual({ code: 1, out: "", err: "everchat host: the store on MariaDB: the file of server.socket is not there (ENOENT)\n" })
   for (const value of [password, secret, gatewayKey]) expect(got.err).not.toContain(value)
   // With no gateway: refused before the store, with no value.
   const none = await run([config], { [USER_VARIABLE]: "everchat", [PASSWORD_VARIABLE]: password, [SECRET_VARIABLE]: secret })

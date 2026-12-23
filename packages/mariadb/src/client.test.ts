@@ -19,7 +19,7 @@ import net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import { type Server, serverPaths, start, VARIABLE, WAIT_MAX } from "../tests/server.ts"
-import { client, driverConfig, type Options, POOL, TLS_MIN } from "./client.ts"
+import { client, connectFault, driverConfig, type Options, POOL, TLS_MIN } from "./client.ts"
 
 // A socket's path in a new directory, which no file has.
 const nowhere = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), "everchat-mariadb-")), "mysqld.sock")
@@ -84,6 +84,42 @@ const recorded = async (body: () => Promise<unknown>) => {
   }
   return calls
 }
+
+// The errors as the driver gives them (a private MariaDB showed the fields);
+// the real ones, from a host's start: packages/host/tests/hosted.test.ts.
+test("connectFault: a line for each fault by the error's code, with none of the driver's text; a code that is no plain word gives the error's number, or the reason's own message", () => {
+  const TEXT = "Access denied for user 'acme_reader'@'10.0.0.7' (using password: YES)"
+  const line = (fields: Record<string, unknown>, reason: "UnknownError" | "ConnectionError" | "AuthenticationError" = "UnknownError") =>
+    connectFault(new SqlError.SqlError({ reason: new SqlError[reason]({ cause: Object.assign(new Error(TEXT), fields), message: "MysqlClient: Failed to connect", operation: "connect" }) }))
+  const lines = [
+    line({ code: "HANDSHAKE_SSL_ERROR", fatal: true }),
+    line({ code: "HANDSHAKE_SSL_ERROR", fatal: true, cert: {}, host: "db.acme.test", reason: TEXT }),
+    line({ code: "ER_ACCESS_DENIED_ERROR", errno: 1045 }, "AuthenticationError"),
+    line({ code: "ER_DBACCESS_DENIED_ERROR", errno: 1044 }),
+    line({ code: "ECONNREFUSED", fatal: true }, "ConnectionError"),
+    line({ code: "HANDSHAKE_NO_SSL_SUPPORT", fatal: true }),
+    line({ code: "ENOTFOUND", hostname: "db.acme.test" }),
+    line({ code: "ERR_BORINGSSL" }),
+    line({ code: "ER_LOCK_WAIT_TIMEOUT", errno: 1205 }),
+    line({ code: TEXT, errno: 1999 }),
+    line({ code: TEXT }),
+    line({})
+  ]
+  expect(lines).toEqual([
+    "the store on MariaDB: the server's certificate could not be verified: no authority of server.tls.ca (or of the system's list) signed it, or its time is over (HANDSHAKE_SSL_ERROR)",
+    "the store on MariaDB: the server's certificate does not name server.host (HANDSHAKE_SSL_ERROR)",
+    "the store on MariaDB: the server refused the user or the password (ER_ACCESS_DENIED_ERROR)",
+    "the store on MariaDB: the user has no right on the schema that the config names, or the schema is not there (ER_DBACCESS_DENIED_ERROR)",
+    "the store on MariaDB: nothing listens at the server's address (ECONNREFUSED)",
+    "the store on MariaDB: the server offers no TLS (HANDSHAKE_NO_SSL_SUPPORT)",
+    "the store on MariaDB: the server's host has no address (ENOTFOUND)",
+    "the store on MariaDB: the file of server.tls.ca holds no certificate that can be read (ERR_BORINGSSL)",
+    "the store on MariaDB: MysqlClient: Failed to connect (ER_LOCK_WAIT_TIMEOUT)",
+    "the store on MariaDB: MysqlClient: Failed to connect (errno 1999)",
+    "the store on MariaDB: MysqlClient: Failed to connect",
+    "the store on MariaDB: MysqlClient: Failed to connect"
+  ])
+})
 
 test("a socket's path that is not absolute (empty, spaces, relative) fails the build with SqlError before the driver chooses a transport: no call to connect", async () => {
   const password = "pw-" + crypto.randomUUID()

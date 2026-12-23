@@ -43,6 +43,13 @@ the rules for every file.
   TCP to `localhost`, with no TLS). The layer's build runs the driver's
   `select 1`, so a server that does not answer fails it with the driver's
   `SqlError`, not a defect. The password is in no text of that error.
+  `connectFault(error)` is one line for the administrator who starts a
+  host, from that error's code alone: a wrong certificate authority, a
+  certificate that does not name the host, a refused user or password, no
+  right on the schema, a port that is closed and a server with no TLS each
+  have their own, with the config's field. The driver's text is in none of
+  them (it names the user and the address); a code with no line of its own
+  is given with the reason's message.
 - `./config` (`packages/mariadb/src/config.ts`): the config of the store
   ("The config and the credentials"): `decodeConfig(input, at?)`, its
   decode with `Schema`, its type `Config` and its error `ConfigRefused`
@@ -75,16 +82,18 @@ the rules for every file.
 - `./store` (`packages/mariadb/src/mariadb.ts`): the store on MariaDB ("The
   store on MariaDB"): `mariadbDialect(lease)`, MariaDB's `Dialect` of the
   shared store (`@everchat/sqlite/sql`) with the lease of the process;
-  `chatsLayer(options, texts, stage, holding)`, the product's layer of the tags
-  `Chats` and `Lease` (a host ends at the lease's loss): the driver's
-  client, the store's client, then at its build the start's check of the
-  schema against `texts` (`WrongSchema`), then the check that the database
-  names the stage `stage` (`WrongStage`), then the take of the lease on a
-  client of its own, one connection (`LeaseMissing` with no row), with the
-  times and the line of the wait of `holding` (`Holding`);
-  `chatsFromConfig(config, texts, waiting)`, the same from a `Config` (its
-  `lease`), with `Credentials` and `FileSystem` (the authorities' file;
-  `CaUnreadable`); and `chatsLayerNoDatabase`, `Chats` over the `SqlClient`
+  `checkedStore(options, texts, stage, timing)`, the product's, in two
+  steps. The first is the effect itself: the driver's client, the store's
+  client, the start's check of the schema against `texts` (`WrongSchema`),
+  then the check that the database names the stage `stage` (`WrongStage`,
+  or `LeaseMissing` with no row). It gives a `Checked`, whose `take(waiting)`
+  is the second: the take of the lease on a client of its own, one
+  connection, with `waiting` for the line of the wait; then `Chats` and
+  `Lease` (a host ends at the lease's loss). A host opens its port between
+  the two. `checkedFromConfig(config, texts)`, the same from a `Config`
+  (its `lease` for the times), with `Credentials` and `FileSystem` (the
+  authorities' file; `CaUnreadable`); `chatsLayer(options, texts, stage)`,
+  the two steps as one layer, for the tests; and `chatsLayerNoDatabase`, `Chats` over the `SqlClient`
   and the `Lease` in the context, with no check, for the tests and the
   comparison. No layer of `Store` or `Reads` for one chat
   of a file: MariaDB serves only through `Chats`.
@@ -385,7 +394,7 @@ layer holds what MariaDB's driver does otherwise. Its rules:
   `sql_quote_show_create = 1`, `time_zone = '+00:00'`, autocommit on, and
   the isolation READ COMMITTED. It holds for every connection of a full
   pool, for one that the pool makes later (after one was lost), and inside
-  a transaction. With `idle` (the store's layer of `chatsLayer` gives the
+  a transaction. With `idle` (`checkedStore` gives the store's client the
   lease's `idleOf`), `idle_transaction_timeout` too: the server ends a
   connection whose transaction waits that long with no statement, and
   rolls it back, so a process that stopped inside a write holds its locks
@@ -427,7 +436,11 @@ layer holds what MariaDB's driver does otherwise. Its rules:
   cause stays under it, with its `errno` and its text (`errnoOf`). Error
   1062 (a duplicate key) keeps the driver's `UniqueViolation`, the class
   that SQLite's driver gives a UNIQUE refusal, so the two stores fail
-  alike, its `errno` readable in the same place. Errors 1213
+  alike, its `errno` readable in the same place. A connection that was
+  lost or could not be made (`lostConnection`), in a statement or before
+  one, is a `ConnectionError`, which the driver gives as an `UnknownError`
+  in most cases: `unreached` of `@everchat/core/store` reads the class, and
+  a host then answers `503 busy` and not `500`. Errors 1213
   (`DeadlockError`), 1205 (`LockTimeoutError`) and each other keep the
   driver's class, their `errno` readable in the same place.
 - **The end of a transaction (R18).** A write of the store is flat: its
@@ -606,10 +619,10 @@ user"): `Credentials.fixed` gives fixed ones (the tests'); the hosted entry
 reads two variables of its environment (`packages/host/src/main.ts`)
 until the implementation over AWS Secrets Manager, a later task's.
 
-`chatsFromConfig(config, texts)` (`./store`) is the store's layer of a
-config: the credentials, the authorities' file (read by `FileSystem`;
+`checkedFromConfig(config, texts)` (`./store`) is the store of a config:
+the credentials, the authorities' file (read by `FileSystem`;
 `CaUnreadable` names the field and the platform's reason), then
-`chatsLayer`.
+`checkedStore`.
 
 ## The stage
 
@@ -730,7 +743,7 @@ each rule):
   this owner. No row matched: another process holds it (with no row at
   all, `LeaseMissing`: the seed was not run). The take is tried every
   `wait` until it passes; `waiting` (the host's line) runs once, at the
-  first that does not. The process serves nothing before. A take that
+  first that does not. The process gives no request to a route before. A take that
   meets a lock's wait past the server's bound or a deadlock (1205, 1213),
   or a connection lost or not made (`lostConnection`: 2013, a reset, a
   server that restarts), is tried again.
@@ -763,7 +776,7 @@ each rule):
   refuses each write from then on (`released`, which is no loss).
 - **abandon** (`Lease.abandon`), for a process that must end before its
   drain did (the host's bound): the fence refuses at once (`released`);
-  then `stop`, which `chatsLayer` gives: each connection of the store's
+  then `stop`, which `checkedStore` gives: each connection of the store's
   pool that is taken now (`Taken`) is ended on the server by `kill
   connection <id>`, from the lease's own connection (the store's user may
   end its own); so a statement that waits there for
@@ -921,7 +934,7 @@ server, as the store's user, with a fake vendor on this machine, over HTTP
 
 - two tenants, a keyed send into each, a restart and the replay, each
   chat's events and its own reply, and no read across tenants;
-- two processes: a second waits for the lease and serves nothing while
+- two processes: a second waits for the lease and serves no route while
   the first serves; after the first is killed (SIGKILL) the second takes
   it, and closes the dead launch as a crash;
 - a host paused (SIGSTOP) past its lease with a turn in flight: a second
@@ -933,15 +946,20 @@ server, as the store's user, with a fake vendor on this machine, over HTTP
   a drain that waits on the store ends at its bound (the lease's time):
   the first ends its statement on the server and releases the lease, and
   the second takes it while the chat's row is still held; a SIGTERM in
-  the bind starts the bound at once;
+  the bind starts the bound at once, and the lease is never taken;
 - a host stopped inside a write: the server ends its idle transaction,
   and the second takes the lease while the first is still stopped;
-- the lease lost (root gives it to another owner, and in the bind): the
+- the lease lost (root gives it to another owner, and in the start): the
   first host exits with code 1 and the line of `LeaseLost`;
 - another stage in the database, or none: code 1 and one line, with no
   take of the lease;
 - a chat and a tenant deleted by the administrator while the host serves
   them;
+- the health of a host that waits, serves and ends;
+- the instructions of the config in the vendor's requests;
+- the database away while the host serves: `503 busy`, then it goes on;
+- each fault of a store that a host cannot use at its start, over TCP with
+  TLS and by a socket: its own line (`connectFault`);
 - a port that is taken: code 1, and a line with no host.
 
 It runs in the MariaDB tier (`mariadb_more` of the `justfile`), on the
@@ -953,8 +971,7 @@ servers of the depth. `just land` runs it with that tier, and alone
 
 The server build never changes the schema: an administrator applies the
 files. What keeps a build from work on a schema that is not its own is
-`check(texts)` (`src/check.ts`), which the product's layer of the store
-(`chatsLayer`) runs at its build, before the check of the stage and the
+`check(texts)` (`src/check.ts`), which `checkedStore` runs first, before the check of the stage and the
 lease: an effect that needs `effect`'s `SqlClient`, ends with nothing when
 the schema that the client's connection uses is the files', and fails with
 `WrongSchema` when it is not. Another failure of a statement is the
