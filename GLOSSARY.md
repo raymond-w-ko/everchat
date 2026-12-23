@@ -20,7 +20,7 @@ instead.
 | chat | noun | The one exchange between a person and EverChat. It never ends. A database can hold many chats, and a tenant has many chats. The local file holds one tenant and one chat: the chat of its home. Inside, a chat has an integer id; outside, a UUID. |
 | person | noun | The human who uses EverChat. The factory calls its one person the operator. In the hosted use, EverChat knows no persons: the backend decides who talks to which chat, and one person can have many chats at one time. |
 | EverChat | noun | The program, and the agent that the person talks to. In the log, its messages have the kind `asst`. |
-| log | noun | All the messages of the chat, in the order they came, kept for ever. Table `msg`. A message in the log never changes and is never deleted. The table named `log` is not the log: it holds the diagnostics. |
+| log | noun | All the messages of the chat, in the order they came. Table `msg`. A message in the log never changes, and EverChat never deletes one. An administrator can delete a whole chat. The table named `log` is not the log: it holds the diagnostics. |
 | message | noun | One entry of the log. It has an id in its chat (0, 1, 2, ...) that never changes and is never used again in that chat. Every chat has a message 0. |
 | page | noun | One message of a text that is too long for one message. The text is logged as pages in a row, of at most 30,000 characters each. Each page has its own id. |
 | kind | noun | The type of a message. It says who or what wrote it. The model reads each message as `<kind>: <text>`. See the table below. |
@@ -215,10 +215,18 @@ instead.
 | tenant | noun | A separate company that uses a hosted deployment, possibly a competitor of another tenant. It has many chats. Table `tenant`; its key is the tenant's UUIDv4, 16 bytes from outside (`VARBINARY(16)` with a check of 16 bytes on MariaDB, a `blob` of 16 bytes on SQLite). In a process, only code keeps tenants apart. In the database, a reference from a row of one chat to a row of another is refused. The store moves no row to another chat and no chat to another tenant, and on MariaDB the grants refuse such an update. |
 | hosted chat | noun | A chat of a tenant. It shares a process with the chats of other tenants. It has no `shell`, no file functions, and no hooks. |
 | deployment | noun | One run of EverChat for many tenants: its config, its database user, its schema, and one active process. A tenant that needs full isolation gets a deployment of its own. |
+| administrator | noun | The person who sets up a deployment's database: its schema, its user, the user's rights and its stage. The host never has the administrator's rights. |
+| delete | verb | Said of a chat or a tenant: an administrator removes it with all its rows. Backups keep their copies. EverChat itself never deletes a message. |
+| instructions | noun | A text in the config of a deployment that tells the model how to act in all its chats. |
+| container image | noun | The packaged host, as a deployment runs it. Not an image, which is a picture. |
+| login | noun | The user name and password with which the host connects to the database. |
+| rotation | noun | A change of the login's password while the host runs. |
+| health | noun | What the host tells a load balancer about itself: `waiting` for the lease, `serving`, or `ending`. |
 | backend | noun | The service of a hosted deployment, outside EverChat, that knows the persons. It makes the chats, has the secret of the deployment, and makes access tokens for browsers. |
 | client | noun | A program that connects to EverChat to use chats: a browser page, or the backend. It gets a snapshot of a chat and then its events. |
 | reference client | noun | The small web page in the repository that uses only the public interface, for development only. It is not a product. |
 | access token | noun | What a connection shows to EverChat. The backend signs it with the secret of the deployment; it names one tenant, its chats, and an end time. Not a token that a vendor counts. |
+| backend's token | noun | What the backend shows to EverChat to make a chat or to read its usage. It is signed with the secret of the deployment, names one tenant, and lasts at most 10 minutes. It opens no chat. |
 | event | noun | What a chat reports to its clients, with the next event number of the chat: `accepted` (a message of the person is in the log), `start` (a turn starts), `call` (a program starts), `message` (a whole message is in the log), or `end` (a turn ends). Each event has a row of the table `event`. Events have an exact order inside one chat and none between chats. A piece rides the same stream of the turn loop, and it is not an event: it has no number and no row, and it is best effort. |
 | event number | noun | The number of an event in its chat: 1, 2, 3, with no gaps, in the order of the events. The chat's counter (`seq`) holds the last one: an event gets the counter plus 1, and sets the counter to it, in the transaction of what it reports. A client continues after the last number that it has, on any way. |
 | event stream | noun | A `GET` of the events of a chat after a number, which stays open and gives each event when it occurs (Server-Sent Events). It is the HTTP fallback for a WebSocket. |
