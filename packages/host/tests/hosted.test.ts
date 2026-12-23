@@ -1465,6 +1465,17 @@ for (const server of PATHS) {
       open.push(() => one().query(`set password for '${USER}'@'%' = password('${PASSWORD}')`))
       await one().query(`set password for '${USER}'@'%' = password('another-password')`)
       expect(await line("password", tcp())).toBe(told("the server refused the user or the password (ER_ACCESS_DENIED_ERROR)"))
+      await one().query(`set password for '${USER}'@'%' = password('${PASSWORD}')`)
+      // A server that takes the connection and says nothing, as a frozen one.
+      const silent = net.createServer(() => {})
+      open.push(() => silent.close())
+      await new Promise<void>((listening) => silent.listen(0, "127.0.0.1", listening))
+      expect(await line("silent", tcp({ port: (silent.address() as net.AddressInfo).port }))).toBe(told("the server does not answer (no answer in time)"))
+      open.push(() => one().query("set global read_only = 0"))
+      await one().query("set global read_only = 1")
+      expect(await line("replica", tcp())).toBe(
+        told("the server is read-only, as a replica is: the config must name the server that takes the writes (ER_OPTION_PREVENTS_STATEMENT)")
+      )
     }, SLOW)
 
     test("the stage: a host whose config names another stage than the database, or a database that names none, exits with code 1 and one line, with no address, before it takes the lease; once the administrator has changed the name it serves", async () => {

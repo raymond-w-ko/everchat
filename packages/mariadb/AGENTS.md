@@ -50,8 +50,9 @@ the rules for every file.
   `connectFault(error)` is one line for the administrator who starts a
   host, from that error's code alone: a wrong certificate authority, a
   certificate that does not name the host, a refused user or password, no
-  right on the schema, a port that is closed and a server with no TLS each
-  have their own, with the config's field. The driver's text is in none of
+  right on the schema, a port that is closed, a server with no TLS, a name
+  that cannot be looked up for now, a server that does not answer and one
+  that is read-only each have their own. The driver's text is in none of
   them (it names the user and the address); a code with no line of its own
   is given with the reason's message.
 - `./config` (`packages/mariadb/src/config.ts`): the config of the store

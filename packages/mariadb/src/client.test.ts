@@ -89,8 +89,8 @@ const recorded = async (body: () => Promise<unknown>) => {
 // the real ones, from a host's start: packages/host/tests/hosted.test.ts.
 test("connectFault: a line for each fault by the error's code, with none of the driver's text; a code that is no plain word gives the error's number, or the reason's own message", () => {
   const TEXT = "Access denied for user 'acme_reader'@'10.0.0.7' (using password: YES)"
-  const line = (fields: Record<string, unknown>, reason: "UnknownError" | "ConnectionError" | "AuthenticationError" = "UnknownError") =>
-    connectFault(new SqlError.SqlError({ reason: new SqlError[reason]({ cause: Object.assign(new Error(TEXT), fields), message: "MysqlClient: Failed to connect", operation: "connect" }) }))
+  const line = (fields: Record<string, unknown>, reason: "UnknownError" | "ConnectionError" | "AuthenticationError" = "UnknownError", message = "MysqlClient: Failed to connect") =>
+    connectFault(new SqlError.SqlError({ reason: new SqlError[reason]({ cause: Object.assign(new Error(TEXT), fields), message, operation: "connect" }) }))
   const lines = [
     line({ code: "HANDSHAKE_SSL_ERROR", fatal: true }),
     line({ code: "HANDSHAKE_SSL_ERROR", fatal: true, cert: {}, host: "db.acme.test", reason: TEXT }),
@@ -99,6 +99,9 @@ test("connectFault: a line for each fault by the error's code, with none of the 
     line({ code: "ECONNREFUSED", fatal: true }, "ConnectionError"),
     line({ code: "HANDSHAKE_NO_SSL_SUPPORT", fatal: true }),
     line({ code: "ENOTFOUND", hostname: "db.acme.test" }),
+    line({ code: "EAI_AGAIN", hostname: "db.acme.test" }),
+    line({ code: "ER_OPTION_PREVENTS_STATEMENT", errno: 1290 }),
+    line({}, "ConnectionError", "MysqlClient: Connection timeout"),
     line({ code: "ERR_BORINGSSL" }),
     line({ code: "ER_LOCK_WAIT_TIMEOUT", errno: 1205 }),
     line({ code: TEXT, errno: 1999 }),
@@ -113,6 +116,9 @@ test("connectFault: a line for each fault by the error's code, with none of the 
     "the store on MariaDB: nothing listens at the server's address (ECONNREFUSED)",
     "the store on MariaDB: the server offers no TLS (HANDSHAKE_NO_SSL_SUPPORT)",
     "the store on MariaDB: the server's host has no address (ENOTFOUND)",
+    "the store on MariaDB: the name of the server's host could not be looked up for now: the name service does not answer (EAI_AGAIN)",
+    "the store on MariaDB: the server is read-only, as a replica is: the config must name the server that takes the writes (ER_OPTION_PREVENTS_STATEMENT)",
+    "the store on MariaDB: the server does not answer (no answer in time)",
     "the store on MariaDB: the file of server.tls.ca holds no certificate that can be read (ERR_BORINGSSL)",
     "the store on MariaDB: MysqlClient: Failed to connect (ER_LOCK_WAIT_TIMEOUT)",
     "the store on MariaDB: MysqlClient: Failed to connect (errno 1999)",

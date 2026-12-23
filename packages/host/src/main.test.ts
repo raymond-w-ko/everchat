@@ -233,6 +233,27 @@ test("the guide of a deployment (docs/deploy.md): its example of the config deco
   expect(order.map((table) => "everchat_" + table)).toEqual([...TABLES])
 })
 
+test("the guide of a deployment: no example gives a secret in a command's arguments or in the task's plain variables, the example of the image mounts the config's tls.ca, and the load balancer's idle time is between the longest silence and the host's own", () => {
+  const guide = fs.readFileSync(path.join(import.meta.dir, "../../../docs/deploy.md"), "utf8")
+  const shell = [...guide.matchAll(/```sh\n([\s\S]*?)```/g)].map((block) => block[1]!)
+  expect(shell.length).toBeGreaterThan(5)
+  for (const block of shell) {
+    expect(block).not.toMatch(/(-e|--execute)[ =]"[^"]*identified by/)
+    expect(block).not.toMatch(/--header "authorization/i)
+    expect(block).not.toMatch(/--password=|--env EVERCHAT_(?!HOST_CONFIG)/)
+  }
+  const [config, task] = [...guide.matchAll(/```json\n([\s\S]*?)```/g)].map((block) => JSON.parse(block[1]!))
+  const names = (list: ReadonlyArray<{ readonly name: string }>) => list.map((one) => one.name).sort()
+  expect(names(task.environment)).toEqual([CONFIG_VARIABLE])
+  expect(names(task.secrets)).toEqual(["EVERCHAT_GATEWAY_KEY", "EVERCHAT_GATEWAY_URL", "EVERCHAT_HOST_SECRET"])
+  expect(shell.find((block) => block.startsWith("docker run"))).toContain(`ca.pem:${config.store.server.tls.ca}:ro"`)
+  const idle = Number(/\| idle timeout \| (\d+) s/.exec(guide)![1])
+  // R5's silence, and the host's idle limit: docs/host.md, section 3, "The
+  // longest silence".
+  expect(idle).toBeGreaterThan(95)
+  expect(idle).toBeLessThan(188)
+})
+
 // The entry as a process, with `args`: its code and what it printed.
 const run = async (args: ReadonlyArray<string>, env: Record<string, string> = {}) => {
   const proc = Bun.spawn([process.execPath, path.join(import.meta.dir, "main.ts"), ...args], {

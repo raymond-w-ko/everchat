@@ -42,7 +42,10 @@ a user, a secret and a host of its own.
 
 One host at a time serves a schema. It holds the lease, a row of the database.
 A second host on the same schema waits, and takes over when the first one
-ends. So a second host is for a deploy or a standby, and never for more load.
+ends. So a second host is for a deploy, and never for more load. A host that
+waits says on its health route that it is healthy, and answers all else with
+`503`: do not leave one behind the load balancer as a standby, where it would get
+a share of the requests ([section 6](#6-the-health-and-a-rolling-deploy)).
 
 ## 2. The schema
 
@@ -50,19 +53,30 @@ The host never makes or changes a table. You apply the files of
 `schema/mariadb/everchat/`, one for each table. At each start the host compares
 the tables with its own files, and ends with the differences if there are any.
 
-The tables all start with `everchat_`. They can be in a schema of their own, or
-in one that holds other tables.
+Give the tables a schema of their own. They all start with `everchat_`, so they
+can be in a schema that holds other tables, and `skeema` leaves those alone. But
+`skeema push` also sets the default collation of the schema, to
+`utf8mb4_nopad_bin`. The tables that are there keep theirs, but each table that
+someone makes later in that schema with no collation of its own then compares
+texts by their bytes: `A` is not `a`.
+
+Every command of this page runs in a shell such as bash, in the root of the clone.
 
 **With [skeema](https://www.skeema.io/)**, which also changes them at a later
-release:
+release (tried with 1.13.2 and 1.14.2):
 
 ```sh
 export EVERCHAT_DB_HOST=db.acme.test EVERCHAT_DB_PORT=3306 EVERCHAT_DB_USER=admin
 export EVERCHAT_DB_SCHEMA=acme_dev EVERCHAT_SKEEMA_TMP=_skeema_tmp
-cd schema/mariadb
-skeema diff --password --ssl-mode=required   # shows what a push would do
-skeema push --password --ssl-mode=required   # makes the schema, if it is not there, and the tables
+(cd schema/mariadb && skeema diff --password --ssl-mode=required)   # shows what a push would do
+(cd schema/mariadb && skeema push --password --ssl-mode=required)   # makes the schema, if it is not there, and the tables
 ```
+
+`--password` asks for the administrator's password, on a terminal only. Where
+there is none, as in a pipeline, leave it out and give the password in the
+variable `MYSQL_PWD`. `--ssl-mode=required` encrypts the connection, and does not
+check the server's certificate; `skeema` has no mode that does. So run it over a
+network that you trust.
 
 **By hand**, for a new schema only. The order matters: each table is there
 before one that refers to it.
@@ -75,8 +89,10 @@ for table in tenant pick kind chat launch head turn turn_item call msg image \
 done | mariadb acme_dev
 ```
 
-Here and below, `mariadb` is the server's own client, as an administrator; give
-it your `--host`, `--user` and `--password`.
+Here and below, `mariadb` is the server's own client, as an administrator. Give it
+your `--host` and `--user`; `--password` with no value, which asks for it, or
+`MYSQL_PWD`; and over TCP `--ssl-verify-server-cert --ssl-ca=ca.pem`, which
+encrypts the connection and checks the server's certificate.
 
 ## 3. The seed, the user and its rights
 
@@ -90,13 +106,19 @@ of the stage is in a variable, with no default:
 mariadb --init-command="set @everchat_stage = 'acme_dev'" acme_dev < schema/mariadb-admin/seed.sql
 ```
 
-**The user.** The host has one, and its connections are made with TLS:
+**The user.** The host has one, and its connections are made with TLS. A secret
+in a command's arguments is there for each user of the machine to see, and stays
+in the shell's history. So the statement, with a new password, goes into a file
+that only you can read, and from there to the client:
 
 ```sh
-mariadb -e "create user 'everchat'@'%' identified by '<password>' require ssl"
+(umask 077; echo "create user 'everchat'@'%' identified by '$(openssl rand -hex 24)' require ssl;" > user.sql)
+mariadb < user.sql
 ```
 
-Leave `require ssl` out when the host connects by a socket.
+Leave `require ssl` out when the host connects by a socket. The host needs the
+password too ([section 4](#4-the-config-and-the-environment)); delete `user.sql`
+once it is there.
 
 **The rights**, on each table by its name. The host can add to the log of a
 chat, and it cannot change or delete it:
@@ -165,6 +187,11 @@ deletes it from its environment:
 | `EVERCHAT_HOST_SECRET` | the secret that signs the tokens, in hexadecimal digits, 32 bytes at least (`openssl rand -hex 32`). The backend has the same one |
 | `EVERCHAT_GATEWAY_URL`, `EVERCHAT_GATEWAY_KEY` | the address for the models, and its key |
 
+All but the user's name are secrets, the address for the models too: keep them
+where your system keeps secrets. To try the host on one machine, write them with
+an editor into a file `secrets.env`, one `NAME=value` on a line with no quotes,
+after `touch secrets.env && chmod 600 secrets.env`. No such file goes into a commit.
+
 With `login`, the secret is JSON with `username` and `password`, the form that
 RDS writes. The process finds its credentials for AWS as every program with
 AWS's SDK does; on ECS that is the task's role, not the execution role. It needs
@@ -181,24 +208,31 @@ just container-image acme/everchat-host:1
 
 The image holds Bun, the host's sources, their packages and the schema's files,
 and no config. The host is process 1 in it and runs as the user 1000. It writes
-no file, so the file system may be read-only. A file for `tls.ca` comes from a
-volume, or from an image of your own on top:
+no file, so the file system may be read-only. The image has no file for `tls.ca`.
+It comes from a volume, or from an image of your own on top, and the user 1000
+must be able to read it (`chmod 644 ca.pem`: it holds no secret):
 
 ```dockerfile
 FROM acme/everchat-host:1
 COPY ca.pem /etc/everchat/ca.pem
 ```
 
-To try it:
+To try it, with `ca.pem`, `config.json` and `secrets.env` in the directory:
 
 ```sh
 docker run --rm --read-only --publish 8080:8080 \
+  --volume "$PWD/ca.pem:/etc/everchat/ca.pem:ro" \
   --env EVERCHAT_HOST_CONFIG="$(cat config.json)" --env-file secrets.env \
   acme/everchat-host:1
 ```
 
-With no container, the same host runs from a clone, after
-`bun install --frozen-lockfile`: `just host config.json`.
+With no container, the same host runs from a clone, with a `tls.ca` that is on
+this machine:
+
+```sh
+bun install --frozen-lockfile
+(set -a; . ./secrets.env; exec just host config.json)
+```
 
 **What it prints.** On the standard output, its address, once it serves. On the
 standard error, one line with the reason when it cannot start, and its
@@ -215,11 +249,15 @@ always`, or systemd with `Restart=always` and `RestartSec=5`. An end by `SIGTERM
 gives code 130, or 1 when it had to be cut short.
 
 **When the database is away for a moment**, shorter than the lease's time, the
-host stays up. Each request gets `503` with `retry-after`, and clients try
-again. A turn that could not read or write in that moment goes on by itself: the
-host loads its chat again, at first after 1 second, then with longer pauses, 30
-seconds at the most. A chat that fails 5 times in a row with the database there
-is left until its next message, and a line of the host says so.
+host stays up. A server that is down gives each request `503` with `retry-after`,
+and clients try again. A server that is frozen, or a network that drops
+everything, gives no answer at all: a request then hangs, up to about 35 seconds,
+before its `503`.
+
+A turn that could not read or write in that moment goes on by itself, with no new
+message: the host loads its chat again, at first after 1 second, then with longer
+pauses, 30 seconds at the most. A chat that fails 5 times in a row with the
+database there is left until its next message, and a line of the host says so.
 
 ## 6. The health, and a rolling deploy
 
@@ -246,7 +284,14 @@ So in each system:
   its lease until its time runs out, and the next one waits for that;
 - let the load balancer send no request to the old host soon after the deploy
   took it out. From then on, new requests reach the host that waits, and get
-  `503` until the old one has stopped.
+  `503` until the old one has stopped. So this delay is most of the time in which
+  a deploy turns new messages away: behind HAProxy we measured 12 s with a delay
+  of 10 s, and 1 s with none, and no message lost with either. Make it 0, or a
+  few seconds;
+- let the load balancer keep a **quiet connection for more than 95 s**, the
+  longest time in which the host may send nothing to a client that waits (a long
+  poll), and for less than the 190 s after which the host closes an idle
+  connection itself. 120 s is a good value.
 
 On Kubernetes: a Deployment with `replicas: 1`, `maxSurge: 1`,
 `maxUnavailable: 0`, a readiness probe on `/health`, and
@@ -265,16 +310,16 @@ These settings are for a service on Fargate behind an Application Load Balancer.
 | container | `readonlyRootFilesystem` | true |
 | target group | target type, port | `ip`, 8080 |
 | target group | health check | path `/health`, success code 200 |
-| target group | `deregistration_delay.timeout_seconds` | 10. The default is 300 |
-| load balancer | idle timeout | 60 s, the default, or more: the host sends something on each open stream every 15 s |
+| target group | `deregistration_delay.timeout_seconds` | 0. The default is 300 |
+| load balancer | idle timeout | 120 s. The default, 60 s, cuts a long poll, which may be quiet for 95 s |
 
 **The deregistration delay.** ECS takes the old task out of the target group,
 waits for the delay, and only then sends `SIGTERM`. During the delay the new
 requests go to the new task, which still waits for the lease and answers `503`.
-So this delay is most of the time in which a new request is turned away. AWS
-advises against a very short one for services with long streams, because it cuts
-them. Here that does no harm: a client connects again and goes on after its last
-event ([host.md](host.md), "The order and the numbers").
+So this delay is most of the time in which a new request is turned away. A very
+short one cuts the old task's open streams and requests. Here that does no harm:
+a client connects again and goes on after its last event, and sends a message
+again with the same key ([host.md](host.md), "The order and the numbers").
 
 The container, in the task definition:
 
@@ -286,11 +331,11 @@ The container, in the task definition:
   "readonlyRootFilesystem": true,
   "stopTimeout": 60,
   "environment": [
-    { "name": "EVERCHAT_HOST_CONFIG", "value": "<the config, as one text>" },
-    { "name": "EVERCHAT_GATEWAY_URL", "value": "https://models.acme.test" }
+    { "name": "EVERCHAT_HOST_CONFIG", "value": "<the config, as one text>" }
   ],
   "secrets": [
     { "name": "EVERCHAT_HOST_SECRET", "valueFrom": "<ARN>" },
+    { "name": "EVERCHAT_GATEWAY_URL", "valueFrom": "<ARN>" },
     { "name": "EVERCHAT_GATEWAY_KEY", "valueFrom": "<ARN>" }
   ],
   "logConfiguration": { "logDriver": "awslogs", "options": { "...": "..." } }
@@ -298,8 +343,10 @@ The container, in the task definition:
 ```
 
 `jq -c . config.json | jq -R .` gives the config as the JSON text for `value`.
-ECS puts a value of `secrets` into the container once, at its start. Take the
-database's password by `login` instead: then it can change while the host runs.
+Whoever may read the task definition sees each value of `environment`, and of
+`secrets` only the ARN. ECS puts a value of `secrets` into the container once, at
+its start. Take the database's password by `login` instead: then it can change
+while the host runs.
 
 For RDS, `tls.ca` is Amazon's bundle of certificates for RDS, a file that you put
 into an image of your own ([section 5](#5-run-the-host)), and `server.host` is
@@ -334,10 +381,14 @@ is in whole seconds.
    the backend keeps:
 
    ```sh
-   curl --fail-with-body https://chat.acme.test/v1/chats \
-     --header "authorization: Bearer $BACKEND_TOKEN" --header "content-type: application/json" \
+   printf 'authorization: Bearer %s\n' "$BACKEND_TOKEN" |
+     curl --fail-with-body https://chat.acme.test/v1/chats \
+     --header @- --header "content-type: application/json" \
      --data '{"chat": "<UUID>", "pick": {"vendor": "openai", "model": "<model>", "effort": "medium", "speed": "slow"}}'
    ```
+
+   Here `curl` reads the token from its standard input, so that it is in no
+   command's arguments (`printf` is the shell's own).
 
    With no answer, a `500` or a `503`, send the same request again: it makes no second
    chat. The host does not check the model's name.
@@ -357,13 +408,17 @@ files first, then deploy the new host. A host checks the tables only at its
 start: the old one goes on during the change, but it would not start again. So do
 the two steps close together.
 
-**A new password for the user.**
+**A new password for the user.** Give the statement (`alter user ... identified by
+...`) to the client from a file, as in
+[section 3](#3-the-seed-the-user-and-its-rights).
 
 - With `login`: change it on the server and in the secret, one right after the
   other. The host reads the secret again when the server refuses a login, and goes
   on. Between the two changes, a request that needs a new connection gets `503`.
-- From the environment: the host needs a restart with the new one. Until then its
-  open connections go on, and each new one is refused.
+- From the environment: restart the host with the new one soon after the change.
+  Until then its open connections go on, and each new one is refused. When the
+  open ones end too, the host answers `503`, loses its lease and ends, and each
+  start with the old password ends at once.
 
 A rotation that changes between two users works too: both need the rights of
 `grants.sql`.
@@ -380,6 +435,9 @@ copy:
 ```sh
 mariadb acme_qa -e "update everchat_lease set stage = 'acme_qa' where id = 1"
 ```
+
+A copy that was made while a host ran holds that host's lease too. The first host
+on the copy then waits for it to end, at most `lease.time` (30 seconds).
 
 The user's rights are not in a copy of one schema: run `grants.sql` there too.
 

@@ -46,8 +46,10 @@
 //
 // `connectFault(error)` says why a build failed, in one line for the
 // administrator who starts a host: what to look at, by the config's field,
-// and the error's code. The code alone tells the faults apart; the driver's
-// text goes nowhere, since it names the user and the address.
+// and the error's code. The code alone tells the faults apart (a server that
+// took the connection and says nothing has none: Effect's own bound on the
+// build, 5 s, gives its own text, `TIMEOUT`); the driver's text goes nowhere,
+// since it names the user and the address.
 //
 // What it is not: no setting of the session (the store's: R13), and no SQL
 // of its own: the store is `./store` (`@everchat/sqlite/sql`, with
@@ -204,12 +206,14 @@ const FAULTS: Readonly<Record<string, string>> = {
   ER_BAD_DB_ERROR: "the schema that the config names is not there",
   ER_TABLEACCESS_DENIED_ERROR: "the user has not each right that the store needs (schema/mariadb-admin/grants.sql)",
   ER_CON_COUNT_ERROR: "the server has no connection left",
+  ER_OPTION_PREVENTS_STATEMENT: "the server is read-only, as a replica is: the config must name the server that takes the writes",
   ER_USER_LIMIT_REACHED: "the user has no connection left",
   ER_TOO_MANY_USER_CONNECTIONS: "the user has no connection left",
   HANDSHAKE_NO_SSL_SUPPORT: "the server offers no TLS",
   ERR_BORINGSSL: "the file of server.tls.ca holds no certificate that can be read",
   ECONNREFUSED: "nothing listens at the server's address",
   ENOTFOUND: "the server's host has no address",
+  EAI_AGAIN: "the name of the server's host could not be looked up for now: the name service does not answer",
   ENOENT: "the file of server.socket is not there",
   ETIMEDOUT: "the server does not answer",
   PROTOCOL_CONNECTION_LOST: "the server closed the connection"
@@ -219,6 +223,10 @@ const FAULTS: Readonly<Record<string, string>> = {
 // error of a certificate that does not name the host holds that
 // certificate; no other does.
 const TLS_FAULT = "HANDSHAKE_SSL_ERROR"
+
+// The text of `@effect/sql-mysql2` for a pool that no server answered in
+// time (5 s): its error has no code.
+const TIMEOUT = "MysqlClient: Connection timeout"
 
 // Why the store could not be reached, or a statement of the start failed:
 // one line with the error's code, and none of the driver's text.
@@ -230,6 +238,7 @@ export const connectFault = (error: SqlError.SqlError): string => {
     : typeof found.errno === "number"
     ? `errno ${found.errno}`
     : undefined
+  if (code === undefined && error.reason.message === TIMEOUT) return `the store on MariaDB: ${FAULTS["ETIMEDOUT"]} (no answer in time)`
   // The reason's own text is Effect's or this module's, never the driver's.
   if (code === undefined) return `the store on MariaDB: ${error.reason.message}`
   const what = code === TLS_FAULT
