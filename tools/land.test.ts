@@ -20,13 +20,14 @@ const member = (dir: string, dependencies: Array<string>, devDependencies: Array
 
 // The packages of today's workspace, with their `workspace:*` dependencies,
 // and a few of their entries: local, mariadb, openai and sqlite export a
-// test's file; host, the hosted entry, imports server, mariadb, openai and
-// stack, and no package imports it; local and host import stack (the stack
+// test's file; host, the hosted entry, imports server, aws, mariadb, openai
+// and stack, and no package imports it; only host imports aws; local and host import stack (the stack
 // of a host's chat), which imports neither of them, nor mariadb.
 const MEMBERS = [
+  member("aws", ["mariadb"], [], { "./credentials": "src/credentials.ts" }),
   member("codemode", ["core"], ["sqlite"], { "./thread": "src/thread.ts" }),
   member("core", [], ["local", "sqlite"], { "./memory": "src/memory.ts", "./store": "src/store.ts" }),
-  member("host", ["core", "mariadb", "openai", "server", "stack"], [], {}),
+  member("host", ["aws", "core", "mariadb", "openai", "server", "stack"], [], {}),
   member("local", ["codemode", "core", "mcp", "openai", "server", "sqlite", "stack", "wakeups"], [], { "./shell": "src/shell.ts", "./testing": "tests/help.ts" }),
   member("mariadb", ["core", "sqlite"], [], { "./store": "src/mariadb.ts", "./testing": "tests/server.ts" }),
   member("mcp", ["core"], [], { ".": "src/client.ts" }),
@@ -58,13 +59,13 @@ const withFiles = (files: Record<string, ReadonlyArray<string> | null>): Tree =>
   links: []
 })
 
-const ALL = ["packages/codemode/", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/mcp/", "packages/openai/", "packages/server/", "packages/sqlite/", "packages/stack/", "packages/wakeups/", "./tools/scratch.test.ts"]
+const ALL = ["packages/aws/", "packages/codemode/", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/mcp/", "packages/openai/", "packages/server/", "packages/sqlite/", "packages/stack/", "packages/wakeups/", "./tools/scratch.test.ts"]
 // local, and the packages that name it for its exported test's file; not
 // host, which imports the stack and not local.
 const LOCAL = ["packages/core/", "packages/local/", "packages/server/", "packages/wakeups/"]
 // The packages that the stack reaches: local (and its importers), and host.
 const STACK = ["packages/core/", "packages/host/", "packages/local/", "packages/server/", "packages/stack/", "packages/wakeups/"]
-const ALL_LINE = "changed core; importers codemode host local mariadb mcp openai server sqlite stack wakeups; tools tools/scratch.test.ts"
+const ALL_LINE = "changed core; importers aws codemode host local mariadb mcp openai server sqlite stack wakeups; tools tools/scratch.test.ts"
 // The hosted entry's end to end file, alone, when host is reached and the
 // MariaDB tier does not run.
 const HOSTED = ["alone", "packages/host/tests/hosted.test.ts"]
@@ -88,15 +89,22 @@ const TABLE: ReadonlyArray<Row> = [
     steps: [["check"]]
   },
   { name: "a doc with a space", paths: ["docs/a b.md"], line: "land: check only: docs only", steps: [["check"]] },
-  // mariadb: host imports it, and no package imports host; local and the
+  // aws: host alone imports it, so the hosted entry's file runs alone.
+  {
+    name: "aws: host imports it, and nothing else",
+    paths: ["packages/aws/src/credentials.ts"],
+    line: "land: check, test (changed aws; importers host), " + HOSTED_LINE,
+    steps: [["check"], ["test", "packages/aws/", "packages/host/"], HOSTED]
+  },
+  // mariadb: aws and host import it, and no package imports host; local and the
   // stack do not import it. So a change of mariadb reaches neither local
   // nor the executable's tier; a test of tools/ imports it. The MariaDB
   // tier runs the hosted entry's file, so it does not run alone.
   {
-    name: "mariadb, with the MariaDB tier: host imports it, and no package host, so local is not reached",
+    name: "mariadb, with the MariaDB tier: aws and host import it, and no package host, so local is not reached",
     paths: ["packages/mariadb/src/mariadb.ts"],
-    line: "land: check, test (changed mariadb; importers host; tools tools/scratch.test.ts), test-mariadb (packages/mariadb/src/mariadb.ts)",
-    steps: [["check"], ["test", "packages/host/", "packages/mariadb/", "./tools/scratch.test.ts"], ["test-mariadb"]]
+    line: "land: check, test (changed mariadb; importers aws host; tools tools/scratch.test.ts), test-mariadb (packages/mariadb/src/mariadb.ts)",
+    steps: [["check"], ["test", "packages/aws/", "packages/host/", "packages/mariadb/", "./tools/scratch.test.ts"], ["test-mariadb"]]
   },
   {
     name: "a package that local, the stack and host import: the hosted entry's file alone",
@@ -152,8 +160,8 @@ const TABLE: ReadonlyArray<Row> = [
     name: "a development package with no test's file reaches no further",
     tree: { members: MEMBERS.map((one) => (one.dir === "mcp" ? member("mcp", ["core"], ["mariadb"], { ".": "src/client.ts" }) : one)), files: FILES, links: [] },
     paths: ["packages/mariadb/src/mariadb.ts"],
-    line: "land: check, test (changed mariadb; importers host mcp; tools tools/scratch.test.ts), test-mariadb (packages/mariadb/src/mariadb.ts)",
-    steps: [["check"], ["test", "packages/host/", "packages/mariadb/", "packages/mcp/", "./tools/scratch.test.ts"], ["test-mariadb"]]
+    line: "land: check, test (changed mariadb; importers aws host mcp; tools tools/scratch.test.ts), test-mariadb (packages/mariadb/src/mariadb.ts)",
+    steps: [["check"], ["test", "packages/aws/", "packages/host/", "packages/mariadb/", "packages/mcp/", "./tools/scratch.test.ts"], ["test-mariadb"]]
   },
   {
     name: "the core: every package",
@@ -183,14 +191,14 @@ const TABLE: ReadonlyArray<Row> = [
   {
     name: "sqlite: its importers, not openai and mcp",
     paths: ["packages/sqlite/src/sql.ts"],
-    line: "land: check, test (changed sqlite; importers codemode core host local mariadb server stack wakeups; tools tools/scratch.test.ts), test-build (local reached), test-mariadb (packages/sqlite/src/sql.ts)",
-    steps: [["check"], ["test", "packages/codemode/", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/server/", "packages/sqlite/", "packages/stack/", "packages/wakeups/", "./tools/scratch.test.ts"], ["test-build"], ["test-mariadb"]]
+    line: "land: check, test (changed sqlite; importers aws codemode core host local mariadb server stack wakeups; tools tools/scratch.test.ts), test-build (local reached), test-mariadb (packages/sqlite/src/sql.ts)",
+    steps: [["check"], ["test", "packages/aws/", "packages/codemode/", "packages/core/", "packages/host/", "packages/local/", "packages/mariadb/", "packages/server/", "packages/sqlite/", "packages/stack/", "packages/wakeups/", "./tools/scratch.test.ts"], ["test-build"], ["test-mariadb"]]
   },
   {
     name: "the schema: mariadb, its importers, and the MariaDB tier",
     paths: ["schema/mariadb-admin/seed.sql", "schema/mariadb/everchat/msg.sql"],
-    line: "land: check, test (changed mariadb; importers host; tools tools/scratch.test.ts), test-mariadb (schema/mariadb-admin/seed.sql and 1 more)",
-    steps: [["check"], ["test", "packages/host/", "packages/mariadb/", "./tools/scratch.test.ts"], ["test-mariadb"]]
+    line: "land: check, test (changed mariadb; importers aws host; tools tools/scratch.test.ts), test-mariadb (schema/mariadb-admin/seed.sql and 1 more)",
+    steps: [["check"], ["test", "packages/aws/", "packages/host/", "packages/mariadb/", "./tools/scratch.test.ts"], ["test-mariadb"]]
   },
   // The hosted entry: a change of its entry, of its stack, or of the
   // server, runs its end to end file alone (it needs a MariaDB server, and
@@ -238,8 +246,8 @@ const TABLE: ReadonlyArray<Row> = [
     name: "a test of tools/ whose path holds a space runs as tools/",
     tree: withFiles({ "tools/a b.test.ts": ["@everchat/mariadb/testing"] }),
     paths: ["packages/mariadb/src/mariadb.ts"],
-    line: "land: check, test (changed mariadb; importers host; tools tools/a b.test.ts tools/scratch.test.ts), test-mariadb (packages/mariadb/src/mariadb.ts)",
-    steps: [["check"], ["test", "packages/host/", "packages/mariadb/", "tools/"], ["test-mariadb"]]
+    line: "land: check, test (changed mariadb; importers aws host; tools tools/a b.test.ts tools/scratch.test.ts), test-mariadb (packages/mariadb/src/mariadb.ts)",
+    steps: [["check"], ["test", "packages/aws/", "packages/host/", "packages/mariadb/", "tools/"], ["test-mariadb"]]
   },
   // The fallbacks: `just full`, and nothing else.
   { name: "bun.lock", paths: ["bun.lock", "packages/core/src/memory.ts"], line: "land: full: bun.lock changed", steps: [["full"]] },

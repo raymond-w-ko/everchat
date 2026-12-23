@@ -80,7 +80,7 @@
 // - the hosted entry, end to end (`just alone`, with `HOSTED_FILE`,
 //   packages/host/tests/hosted.test.ts): when `packages/host` is reached
 //   whole (a change of the entry, or of a package that it imports:
-//   `server`, `mariadb`, `openai`, `stack` (the stack of a host's chat),
+//   `server`, `mariadb`, `aws`, `openai`, `stack` (the stack of a host's chat),
 //   `codemode`, the core) and the MariaDB tier does not run; that tier runs the file too (`mariadb_more`
 //   of the `justfile`). The file needs a MariaDB server, so the unit tier
 //   only skips it.

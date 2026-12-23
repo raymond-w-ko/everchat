@@ -28,9 +28,13 @@ the rules for every file.
   so `effect`'s `SqlClient`), one pool, and its type `Options`: the server,
   either `socket` (the file's path) or `host`, `port` and `tls` (`{ ca? }`,
   the certificate authorities as PEM text, none for the system's list);
-  `user`, `password` (a `Redacted` text; none for a user with no
-  password), `schema` (none when the caller names none) and `pool` (the
-  most connections, `POOL` = 10 with none). No other option has a default:
+  the login, either `user` and `password` (a `Redacted` text; none for a
+  user with no password), or `logins` (`Logins`, "A password that
+  changes"); `schema` (none when the caller names none) and `pool` (the
+  most connections, `POOL` = 10 with none). `withLogins(logins, attempt)`
+  tries an opening of a connection again when its login was refused and
+  `logins` has another one; `loginRefused(error)` says whether it was
+  (1045). No other option has a default:
   no user, schema, path or host is in the code. `driverConfig(options)` is
   the driver's config that it builds: over TCP always TLS, verified
   (`rejectUnauthorized`, `verifyIdentity`: mysql2 checks the host's name
@@ -56,6 +60,10 @@ the rules for every file.
   (each fault a field's path and what is wrong); `Credentials`, the
   interface of the user and the password, with `Credentials.fixed`, and its
   error `CredentialsFailed`.
+- `packages/mariadb/src/logins.ts` (no entry): `makeLogins(credentials)`,
+  the login that each new connection takes, read again when the server
+  refuses it ("A password that changes"), and `fixedLogin`; its constants
+  `PAUSE` and `READ_MAX`.
 - `./lease` (`packages/mariadb/src/lease.ts`): the lease of the deployment
   ("The lease"): the tag `Lease` (`owner`, `epoch`, `fence(sql)`, `lost`,
   `abandon`), `statements(sql, time)`, the take, the renew and the release
@@ -69,7 +77,7 @@ the rules for every file.
   store's client ("The store's client"): the layer of `effect`'s
   `SqlClient` alone, over `client(options)` with the same `Options`, through
   which every statement of the store goes, and the tag `Taken` (`threads`,
-  the server's ids of its connections taken now); `sessionOver(idle)`, the
+  the server's ids of its connections taken now); `sessionOver(logins, idle)`, the
   same over the driver's client in the context; each with `idle`, an
   optional bound in seconds on an idle transaction. It sets each connection's
   session, sends bytes as bytes and gives the errors the store's classes.
@@ -143,7 +151,8 @@ the rules for every file.
   of the start's check `packages/mariadb/src/check.test.ts`, and those of
   the store's client `packages/mariadb/src/session.test.ts`, and those of
   the store `packages/mariadb/src/mariadb.test.ts`; the config's
-  `packages/mariadb/src/config.test.ts`, the lease's and its fence's
+  `packages/mariadb/src/config.test.ts`, the logins'
+  `packages/mariadb/src/logins.test.ts`, the lease's and its fence's
   `packages/mariadb/src/lease.test.ts`, and the user's rights
   `packages/mariadb/src/grants.test.ts`. The store's contract
   runs on MariaDB in `packages/mariadb/src/store.test.ts` (the store's
@@ -161,8 +170,9 @@ Each of these is a later bead of the plan of the store on MariaDB
   driver's client (`./client`) sets nothing of the session; the store's
   client (`./session`) sets it, and holds no SQL of the store and no
   dialect.
-- No implementation of `Credentials` that reads AWS Secrets Manager (a
-  later task's): the hosted entry reads the environment in its place.
+- No implementation of `Credentials` but the fixed one: `@everchat/aws` has
+  the one that reads AWS Secrets Manager, and the hosted entry the one that
+  reads its environment.
 
 ## Its imports
 
@@ -170,14 +180,17 @@ The package's code imports `effect`, `@effect/sql-mysql2`, `@everchat/core`
 and the shared store (`@everchat/sqlite/sql`), and nothing else: no other
 file of sqlite (not its layers over a file, not its driver), nothing of
 local, openai, codemode, the server, mcp or wakeups, and no module of Bun
-or of Node. `tools/graph.ts` holds it:
+or of Node but `node:net`. `tools/graph.ts` holds it:
 
-- The package's files (not its tests) may import no built-in module.
+- The package's files (not its tests) may import one built-in module,
+  `node:net`: `./client` opens the driver's sockets itself, so that each
+  connection takes the login of now.
 - They may reach only `packages/core/` and `packages/sqlite/src/sql.ts`,
   besides the package's own files.
 - The rows of the core, sqlite, codemode, server, mcp, wakeups, stack and
-  local there forbid `packages/mariadb/`, so only `@everchat/host` may import the
-  package today: its hosted entry, `packages/host/src/main.ts`. The
+  local there forbid `packages/mariadb/`, so only `@everchat/host` (its
+  hosted entry, `packages/host/src/main.ts`) and `@everchat/aws` (the
+  config's file alone) may import the package today. The
   package's tests import no other package of the workspace but the core and
   sqlite.
 
@@ -185,7 +198,8 @@ The type program `packages/mariadb/tsconfig.json` checks its sources and
 its tests with the Bun types. The driver's declarations need Node's types,
 and the store will send an id as a `Buffer`. So the package has no guard
 with no types: the list of built-ins of `tools/graph.ts`, which gives the
-package's files none, is what refuses a module of Bun or of Node there. Its
+package's files `node:net` alone, is what refuses another module of Bun or
+of Node there. Its
 tests may import any of them.
 
 The driver, `@effect/sql-mysql2` 4.1.2 (MIT), brings 11 packages into
@@ -439,7 +453,9 @@ layer holds what MariaDB's driver does otherwise. Its rules:
   alike, its `errno` readable in the same place. A connection that was
   lost or could not be made (`lostConnection`), in a statement or before
   one, is a `ConnectionError`, which the driver gives as an `UnknownError`
-  in most cases: `unreached` of `@everchat/core/store` reads the class, and
+  in most cases, and so is a login that the server refused (1045, the
+  driver's `AuthenticationError`): the credentials are read again, so a
+  later try may pass. `unreached` of `@everchat/core/store` reads the class, and
   a host then answers `503 busy` and not `500`. Errors 1213
   (`DeadlockError`), 1205 (`LockTimeoutError`) and each other keep the
   driver's class, their `errno` readable in the same place.
@@ -613,16 +629,71 @@ break adds no line where the fault is printed. The server's name is checked agai
 deployment names its server by the name of its certificate, not by an
 address.
 
-`Credentials` is the interface of the user and the password (`get`, read
-once, at the build of the store's layer), as the design says ("One database
-user"): `Credentials.fixed` gives fixed ones (the tests'); the hosted entry
-reads two variables of its environment (`packages/host/src/main.ts`)
-until the implementation over AWS Secrets Manager, a later task's.
+`Credentials` is the interface of the user and the password (`get`, which
+reads them as they are now), as the design says ("One database user"). The
+hosted entry has two: a secret of AWS Secrets Manager (`@everchat/aws`), or
+two variables of its environment (`packages/host/src/main.ts`).
+`Credentials.fixed` gives fixed ones (the tests').
 
 `checkedFromConfig(config, texts)` (`./store`) is the store of a config:
 the credentials, the authorities' file (read by `FileSystem`;
 `CaUnreadable` names the field and the platform's reason), then
 `checkedStore`.
+
+## A password that changes
+
+A deployment may give the store's user a new password while the host runs
+(a rotation). The server asks for a password only when a connection opens,
+so the open ones stay, and each new one needs the new password.
+
+- **One login for the process** (`src/logins.ts`, whose head says each
+  rule). The store's pool and the lease's own client share one `Logins`,
+  read from `Credentials` at the start. The driver's config names no user
+  and no password: mysql2's option `stream`, the function that opens a
+  connection's socket, writes the login of now into that connection's
+  config (`src/client.ts`, `opened`). So the pool stays the same one with
+  the same bound, and the driver's one-off connections (`KILL QUERY`) take
+  the new login too.
+- **A login that the server refuses** (1045) makes the store read the
+  credentials again. With another login, the connection is tried again at
+  once. Many connections refused at one time read them once.
+- **A password that stays wrong.** After a read that gives the same login,
+  or that fails, a new connection is refused on this machine, with the
+  same error and no request to the server, but one for each `PAUSE` (2 s),
+  whose refusal reads the credentials again. A read ends after `READ_MAX`
+  (10 s) at the latest. An open connection goes on.
+  A login that the server never took, at a start, is not read again: the
+  start ends with its one line.
+- **What a caller sees.** A connection that could not be made: the host
+  answers `503 busy` and a client tries again, and the lease's renew is
+  tried again until the lease's time ends. So the lease lives through a
+  rotation, also when its connection ends in it. It is lost when its
+  connection ends and the credentials do not give the right password
+  before the lease's time (30 s by default) is over: the host then exits
+  with code 1.
+- **What it says.** One line for each read again, on the loggers of the
+  process and not of a chat (a chat's go to the store), with neither the
+  user nor the password.
+
+Its limits:
+
+- The driver ends an interrupted statement over a connection of its own,
+  and drops that connection's error. When it is the first new connection
+  after a rotation, it is refused: the driver then waits up to 5 s,
+  destroys the statement's connection, and the statement runs to its end
+  on the server. The next new connection of the pool learns the new login.
+- A rotation that takes turns between two users works for the login. Each
+  of the two needs the rights of `grants.sql`, and neither may end a
+  connection of the other: a statement that began before the change and is
+  interrupted after it is not ended on the server, as above.
+- A start in the seconds of a rotation in which the server has the new
+  password and the secret the old one ends with code 1, as with a wrong
+  password: the deployment starts the host again.
+
+The cases: `src/logins.test.ts` (the counts of the reads and of the logins,
+as the server counts them; no text holds a password), and the hosted
+entry's (`packages/host/tests/hosted.test.ts`: the change under a turn in
+flight).
 
 ## The stage
 

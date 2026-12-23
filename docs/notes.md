@@ -107,3 +107,14 @@ gives the fact, what to do, and the file or command that shows it.
    costs the host the lease (a probe with a lease of 3 s; the default is
    30 s). To see the first: `packages/mariadb/src/tenant.test.ts`, the case
    "deletechat.sql with its delete done and not yet committed".
+13. mysql2 (3.24.6) fixes a pool's config when the pool is made, but its
+   option `stream`, when it is a function, is called for each new
+   connection with that connection's own config, and the driver reads the
+   config's `user` and `password` only later, at the handshake. So the
+   function can give each connection the login of now, with one pool. The
+   connection of a `KILL QUERY` goes through it too, and its error is
+   dropped by `@effect/sql-mysql2`. After a refused login the pool at once
+   opens a connection for the next caller in its queue, so a wrong password
+   makes a login for each caller unless something holds them back. To see
+   it: `packages/mariadb/src/client.ts` (`opened`) and
+   `packages/mariadb/src/logins.test.ts`.

@@ -159,9 +159,10 @@ test("a server over TCP: the driver's config has its host and port and TLS that 
     host: "db.acme.test",
     port: 3307,
     max: 7,
-    pool: { ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: TLS_MIN } }
+    pool: { stream: expect.any(Function), ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: TLS_MIN } }
   })
   expect(driverConfig({ ...login, host: "db.acme.test", port: 3307, tls: { ca: "-----BEGIN CERTIFICATE-----" } }).poolConfig).toEqual({
+    stream: expect.any(Function),
     ssl: { ca: "-----BEGIN CERTIFICATE-----", rejectUnauthorized: true, verifyIdentity: true, minVersion: TLS_MIN }
   })
   const socket = driverConfig({ ...login, socket: "/run/s.sock" })
@@ -169,7 +170,7 @@ test("a server over TCP: the driver's config has its host and port and TLS that 
     host: undefined,
     port: undefined,
     max: POOL,
-    pool: { socketPath: "/run/s.sock" }
+    pool: { stream: expect.any(Function), socketPath: "/run/s.sock" }
   })
 })
 

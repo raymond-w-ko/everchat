@@ -29,6 +29,13 @@
 //               any free port
 //     origins   the origins of the clients' pages, as `serve` takes them
 //               (`HostOptions.origins`), at most 64
+//     login     optional: where the store's user and password come from.
+//               With none, from the environment (below). `{ aws: { secret,
+//               region } }`: from AWS Secrets Manager, the secret of this
+//               name or ARN, in `region` (optional: none, the one that
+//               AWS's own environment gives); `@everchat/aws` says the
+//               secret's form and who may read it. Only then does the
+//               process load the SDK of AWS
 //     instructions
 //               optional: a text of the deployment's own instructions for
 //               all its chats, at most 32,768 bytes of UTF-8 (`RULES_MAX`).
@@ -42,9 +49,8 @@
 // - The environment, read once at the start, each variable then deleted
 //   from it (so that no child of the process, the sandbox's worker too,
 //   gets it): `EVERCHAT_MARIADB_USER` and `EVERCHAT_MARIADB_PASSWORD`, the
-//   store's user and password (`Credentials`; the design's first
-//   implementation reads AWS Secrets Manager, a later task's: this one
-//   stands in for it); `EVERCHAT_HOST_SECRET`, the host's secret of
+//   store's user and password, needed when the config has no `login`, and
+//   not used when it has one; `EVERCHAT_HOST_SECRET`, the host's secret of
 //   tokens, as hexadecimal digits, 32 bytes at least, which the backend
 //   that makes the tokens shares (`@everchat/server/backend`); and
 //   `EVERCHAT_GATEWAY_URL` and `EVERCHAT_GATEWAY_KEY`, the address and the
@@ -53,6 +59,12 @@
 //   the gateway (packages/local/src/gateway.ts): both variables are needed.
 // - The schema's files: `schema/mariadb/everchat/<table>.sql` of the
 //   repository, read once at the start, for the start's check.
+//
+// The password may change while the host runs, when it comes from a secret:
+// the store reads the login again when the server refuses it, for its pool
+// and for the lease (`packages/mariadb/src/logins.ts`), and its lines about
+// that are on the standard error. A login of the environment is the same at
+// each read: a new one takes a restart.
 //
 // Its start, in this order: the config; the secret; the gateway; the
 // schema's files; the store's checks (`checkedFromConfig`: the client, the
@@ -186,7 +198,13 @@ export interface Hosted {
   readonly store: StoreConfig
   readonly listen: { readonly host: string; readonly port: number }
   readonly origins: ReadonlyArray<string>
+  readonly login?: LoginSource | undefined
   readonly instructions?: string | undefined
+}
+
+// Where the store's login comes from, when not from the environment.
+export interface LoginSource {
+  readonly aws: { readonly secret: string; readonly region?: string | undefined }
 }
 
 // A host's name as DNS has it: labels of letters, digits and `-`, not at a
@@ -203,6 +221,14 @@ export const isListenHost = (host: string): boolean =>
 // brackets.
 export const addressOf = (host: string, port: number): string => `http://${net.isIPv6(host) ? `[${host}]` : host}:${port}`
 
+// The secret's name or ARN (AWS's own bound of its length), and a region.
+const LoginSchema = Schema.Struct({
+  aws: Schema.Struct({
+    secret: Schema.String.check(Schema.makeFilter((id) => (/^[\x21-\x7e]{1,2048}$/.test(id) ? undefined : "Expected a secret's name or ARN: 1 to 2,048 characters, no space"))),
+    region: Schema.optionalKey(Schema.String.check(Schema.makeFilter((name) => (/^[a-z0-9-]{1,64}$/.test(name) ? undefined : "Expected a region's name"))))
+  })
+})
+
 const HostedSchema = Schema.Struct({
   store: Schema.Unknown,
   listen: Schema.Struct({
@@ -210,6 +236,7 @@ const HostedSchema = Schema.Struct({
     port: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 65_535 }, { message: "Expected a whole number from 0 to 65,535" }))
   }),
   origins: Schema.Array(Schema.String).check(Schema.isMaxLength(ORIGINS_MAX, { message: `Expected at most ${ORIGINS_MAX} origins` })),
+  login: Schema.optionalKey(LoginSchema),
   instructions: Schema.optionalKey(
     Schema.String.check(Schema.makeFilter((text) => (Buffer.byteLength(text) <= RULES_MAX ? undefined : `Expected a text of at most ${RULES_MAX} bytes`)))
   )
@@ -239,8 +266,8 @@ export const decodeHosted = (input: unknown): Effect.Effect<Hosted, HostRefused>
     const store = yield* decodeConfig(decoded.value.store, ["store"]).pipe(
       Effect.mapError((refused) => new HostRefused({ reason: "the config is refused: " + refused.faults.join("; ") }))
     )
-    const { instructions, listen, origins } = decoded.value
-    return instructions === undefined ? { store, listen, origins } : { store, listen, origins, instructions }
+    const { store: _, ...rest } = decoded.value
+    return { store, ...rest }
   })
 
 // The value of a variable, deleted from the environment; none when it is
@@ -265,6 +292,16 @@ export const credentialsFromEnv = (env: Record<string, string | undefined> = pro
       return Credentials.of({ get: Effect.succeed({ user, password: Redacted.make(password) }) })
     })
   )
+
+// The credentials of `login`, or of the environment with none. The two
+// variables are deleted either way. The SDK of AWS is loaded only here.
+export const credentialsOf = (login: LoginSource | undefined, env: Record<string, string | undefined> = process.env): Layer.Layer<Credentials, CredentialsFailed> => {
+  if (login === undefined) return credentialsFromEnv(env)
+  delete env[USER_VARIABLE]
+  delete env[PASSWORD_VARIABLE]
+  const { region, secret } = login.aws
+  return Layer.unwrap(Effect.map(Effect.promise(() => import("@everchat/aws/credentials")), ({ secretCredentials }) => secretCredentials({ id: secret, region })))
+}
 
 // The host's secret of the environment, read and deleted.
 export const secretFromEnv = (env: Record<string, string | undefined> = process.env): Effect.Effect<Redacted.Redacted<Uint8Array>, HostRefused> =>
@@ -315,15 +352,17 @@ export const LAST_MAX = 2_000
 let bounded = false
 
 // What a test may give in place of the process's own: the HTTP server
-// that listens at `listen.host` and `listen.port`, and the start of the
-// bound on the end. `SEAMS` are the process's.
+// that listens at `listen.host` and `listen.port`, the credentials of the
+// store, and the start of the bound on the end. `SEAMS` are the process's.
 export interface Seams {
   readonly server: (listen: Hosted["listen"]) => Layer.Layer<HttpServer.HttpServer, unknown>
+  readonly credentials: (login: Hosted["login"]) => Layer.Layer<Credentials, CredentialsFailed>
   readonly limit: (ms: number, last: () => Promise<void>) => void
 }
 
 export const SEAMS: Seams = {
   server: (listen) => BunHttpServer.layer({ hostname: listen.host, port: listen.port, ...serverOptions(LIMITS) }),
+  credentials: credentialsOf,
   // After `ms`, whatever is left of its end: `last` (`LAST_MAX` at most),
   // then the process exits with code 1. The timer does not hold the
   // process up.
@@ -375,7 +414,9 @@ export const hosting = (file: string, seams: Seams = SEAMS): Effect.Effect<never
     const secret = yield* secretFromEnv()
     const gateway = yield* gatewayFromEnv()
     const texts = yield* schemaTexts
-    const checked = yield* checkedFromConfig(config.store, texts).pipe(Effect.provide(credentialsFromEnv()))
+    // For the host's whole life: the store reads them again.
+    const credentials = yield* Layer.build(seams.credentials(config.login))
+    const checked = yield* checkedFromConfig(config.store, texts).pipe(Effect.provideContext(credentials))
     // The port opens once the config, the schema and the stage are right,
     // and before the lease: a host that waits answers its health, and a
     // host that can never serve answers nothing. Its scope is around the

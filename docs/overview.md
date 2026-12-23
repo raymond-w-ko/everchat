@@ -141,6 +141,8 @@ flowchart TD
   host --> stack
   host --> openai
   host --> mariadb
+  host --> aws
+  aws --> mariadb
   mariadb --> sqlite
   stack --> codemode
 ```
@@ -150,6 +152,7 @@ flowchart TD
 | `core` | the memory, the turn loop, requests, the rules |
 | `openai` | the code for OpenAI's API |
 | `sqlite`, `mariadb` | the two stores |
+| `aws` | the store's login from AWS Secrets Manager, when a deployment asks for it |
 | `codemode` | the sandbox for the model's programs |
 | `mcp` | the client of functions from outside |
 | `wakeups` | reminders and routines |

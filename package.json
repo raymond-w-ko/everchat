@@ -8,6 +8,7 @@
     "sql-escaper": "1.5.2"
   },
   "devDependencies": {
+    "@everchat/aws": "workspace:*",
     "@everchat/codemode": "workspace:*",
     "@everchat/core": "workspace:*",
     "@everchat/host": "workspace:*",

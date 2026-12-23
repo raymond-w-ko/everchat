@@ -444,7 +444,7 @@ const brief = (difference: Difference) => {
   }
 }
 
-const root = (one: Server): Options => ({ socket: one.socket, user: "root", schema: "acme_dev" })
+const root = (one: Server) => ({ socket: one.socket, user: "root", schema: "acme_dev" }) satisfies Options
 
 // What the check ends with through a client of `options`, as a value: its
 // differences and its message, nothing for a pass, or the text of another
@@ -724,7 +724,7 @@ for (const server of PATHS) {
 
     // A user with SELECT alone on the schema, its password a random value
     // that goes through the driver.
-    const selectOnly = async (one: Server): Promise<Options> => {
+    const selectOnly = async (one: Server) => {
       const password = "pw-" + crypto.randomUUID()
       await Effect.runPromise(
         Effect.gen(function*() {

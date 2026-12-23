@@ -22,8 +22,9 @@
 //   the `Lease` with it, so that a host can end at its loss (`Lease.lost`).
 //   Between the two a host opens its port.
 // - `checkedFromConfig(config, texts)`: the same from the config
-//   (`./config`): the user and the password from `Credentials`, the
-//   certificate authorities' file read by `FileSystem`, the lease's times.
+//   (`./config`): the user and the password from `Credentials`, read again
+//   when the server refuses them (`./logins`), the certificate authorities'
+//   file read by `FileSystem`, the lease's times.
 // - `chatsLayer(options, texts, stage)`: the two steps as one layer.
 // - `chatsLayerNoDatabase`: `Chats` over the `SqlClient` and the `Lease` in
 //   the context, with no check and no take: for the tests and the
@@ -90,9 +91,10 @@ import { SqlClient, type SqlError } from "effect/sql"
 import { Chats, type Pick, StoreError } from "@everchat/core/store"
 import { chatsOf, type Dialect, inserted, only } from "@everchat/sqlite/sql"
 import { check, type WrongSchema } from "./check.ts"
-import { client, type Options, POOL } from "./client.ts"
+import { client, loginsOf, type Options, POOL } from "./client.ts"
 import { type Config, Credentials, type CredentialsFailed } from "./config.ts"
 import { idleOf, Lease, type LeaseMissing, statements, takeLease, type Timing, TIMING } from "./lease.ts"
+import { makeLogins } from "./logins.ts"
 import { matched, session, sessionOver, Taken } from "./session.ts"
 import { checkStage, type WrongStage } from "./stage.ts"
 
@@ -189,7 +191,7 @@ export const checkedStore = Effect.fnUntraced(function*(
   timing: Timing = TIMING
 ): Effect.fn.Return<Checked, SqlError.SqlError | WrongSchema | WrongStage | LeaseMissing, Scope.Scope> {
   const idle = idleOf(timing.time)
-  const store = yield* Layer.build(sessionOver(idle).pipe(Layer.provide(client({ ...options, pool: options.pool ?? POOL }))))
+  const store = yield* Layer.build(sessionOver(loginsOf(options), idle).pipe(Layer.provide(client({ ...options, pool: options.pool ?? POOL }))))
   yield* Effect.provideContext(Effect.andThen(check(texts), checkStage(stage)), store)
   const sql = Context.get(store, SqlClient.SqlClient)
   const taken = Context.get(store, Taken)
@@ -229,7 +231,8 @@ export class CaUnreadable extends Schema.TaggedError<CaUnreadable>()("CaUnreadab
 
 // The checked store of a config (`./config`): `checkedStore` over its
 // server, its schema, its stage, its pool and its lease's times, with the
-// user and the password of `Credentials`, and with the text of its
+// logins of `Credentials` (`./logins`: read here, and again when the server
+// refuses one, for the pool and for the lease), and with the text of its
 // certificate authorities' file, when it names one, read by `FileSystem`.
 export const checkedFromConfig = Effect.fnUntraced(function*(
   config: Config,
@@ -239,9 +242,10 @@ export const checkedFromConfig = Effect.fnUntraced(function*(
   SqlError.SqlError | WrongSchema | WrongStage | LeaseMissing | CredentialsFailed | CaUnreadable,
   Credentials | FileSystem.FileSystem | Scope.Scope
 > {
-  const login = yield* (yield* Credentials).get
+  // One for the pool and for the lease's own connection.
+  const logins = yield* makeLogins(yield* Credentials)
   const { server } = config
-  const common = { user: login.user, password: login.password, schema: config.schema, pool: config.pool }
+  const common = { logins, schema: config.schema, pool: config.pool }
   if ("socket" in server) return yield* checkedStore({ ...common, socket: server.socket }, texts, config.stage, config.lease)
   const path = server.tls.ca
   const fs = yield* FileSystem.FileSystem

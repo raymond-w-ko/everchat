@@ -89,6 +89,13 @@
 // - The database away (the host reaches it by a way that the case cuts):
 //   each route 503 busy with `retry-after`, the health 200; back again, the
 //   host goes on.
+// - The password changes while the host serves (`tests/rotated.ts`: the
+//   entry with a login from a secret, over the tests' client in the place of
+//   AWS's SDK), with a turn in flight: root changes it and ends each
+//   connection of the host; a send before the secret has the new password
+//   gets 503 busy, and the same send passes after; the turn in flight ends;
+//   each message is in its log once; the lease stays at epoch 1; and no
+//   line of the host and no row of the schema holds either password.
 // - A store that a host cannot use at its start: seven faults, over TCP and
 //   TLS and by a socket, each with its own line and with no user, password
 //   or address in it; and the same place over TLS with nothing wrong, which
@@ -142,6 +149,8 @@ const SLOW = 4 * WAIT_MAX
 // The entry, by its path, and the entry with its start held.
 const ENTRY = path.join(import.meta.dir, "../src/main.ts")
 const HELD_ENTRY = path.join(import.meta.dir, "held.ts")
+// The entry with the tests' client of AWS Secrets Manager.
+const ROTATED_ENTRY = path.join(import.meta.dir, "rotated.ts")
 
 // The administrator's files, and the tables whose rows are of a chat.
 const ADMIN = path.join(import.meta.dir, "../../../schema/mariadb-admin")
@@ -174,7 +183,7 @@ const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
 // The fake vendor: each request gets a reply of text, in OpenAI's frames:
 // the answer to the newest of the cases' messages (`MESSAGES`) in the
 // request, so that each reply's text is known before the case runs.
-const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message"]
+const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message"]
 const answerTo = (body: string): string => {
   const newest = MESSAGES.map((said) => ({ said, at: body.lastIndexOf(said) })).filter((one) => one.at >= 0).sort((x, y) => y.at - x.at)[0]
   return newest === undefined ? "no message of the cases" : `the answer to ${newest.said}`
@@ -197,7 +206,7 @@ const reply = (said: string) => [
 // The first request whose newest message is one of `HELD` is held:
 // `held(said).arrived` resolves when it comes, and its reply is sent at
 // `held(said).release()`.
-const HELD = ["the held message", "the deleted chat's message", "the deleted tenant's message"]
+const HELD = ["the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message"]
 const vendor = () => {
   const holds = new Map(HELD.map((said) => [`the answer to ${said}`, { arrived: Promise.withResolvers<void>(), released: Promise.withResolvers<void>(), came: false }]))
   // Each request's chat (`X-Session-ID`) and body, in their order.
@@ -423,8 +432,8 @@ for (const server of PATHS) {
     // none; `told(line)`, its standard error once it holds `line`. In the
     // host, `err` is all of its standard error, at the stream's end, and
     // `exited` its code.
-    const begin = (at: Place, config = at.config) => {
-      const { proc, out, err } = launch(at, config, ENTRY)
+    const begin = (at: Place, config = at.config, entry = ENTRY) => {
+      const { proc, out, err } = launch(at, config, entry)
       // The first line of the standard output, or all of it at its end:
       // the entry prints one line there, or none.
       const ready = out.seen("\n").then((first) => {
@@ -433,7 +442,7 @@ for (const server of PATHS) {
       })
       return { proc, told: err.seen, ready }
     }
-    const host = (at: Place, config = at.config) => begin(at, config).ready
+    const host = (at: Place, config = at.config, entry = ENTRY) => begin(at, config, entry).ready
     type Host = Awaited<ReturnType<typeof host>>
 
     // The end of a host that did not start: its code and what it printed.
@@ -1162,6 +1171,75 @@ for (const server of PATHS) {
       expect(await send(h, chat!, auth, "the second message", "key-2")).toEqual({ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } })
       await ended(h, chat!, auth, 5)
       expect(await stop(h, "SIGTERM")).toBe(130)
+    }, SLOW)
+
+    test("the password of the store's user changes while the host serves, its connections ended, a turn in flight: a send before the secret gives the new one gets 503 busy, then all goes on under the same lease, with each message once, and neither password in a line or a row", async () => {
+      // A long lease: this one outlives the time before the secret's change.
+      const at = await place({ time: 60_000, renew: 500, wait: 100 })
+      const tenant = crypto.randomUUID()
+      const [busy, chat] = await chatsOf(at, tenant, 2)
+      const auth = await token(tenant, [busy!, chat!])
+      const change = async () => {
+        const password = "pw-" + crypto.randomUUID()
+        await one().query(`set password for '${USER}'@'%' = password('${password}')`)
+        return password
+      }
+      open.push(() => one().query(`set password for '${USER}'@'%' = password('${PASSWORD}')`))
+      const secret = path.join(at.root, "secret.json")
+      const write = (password: string) => fs.writeFileSync(secret, JSON.stringify({ engine: "mariadb", username: USER, password }))
+      const first = await change()
+      write(first)
+      const h = await host(at, changed(at, "rotated", (config) => {
+        config.login = { aws: { secret } }
+      }), ROTATED_ENTRY)
+      expect(h.address !== undefined).toBe(true)
+      expect((await send(h, chat!, auth, "the first message", "key-1")).status).toBe(200)
+      await ended(h, chat!, auth, 1)
+      expect((await send(h, busy!, auth, "the rotation's message", "key-1")).status).toBe(200)
+      expect(await within(fake!.held("the rotation's message").arrived, 15_000)).toBe(undefined)
+
+      const second = await change()
+      const ids = (await one().query(`select id from information_schema.processlist where user = '${USER}'`)).trim().split("\n")
+      expect(ids.length).toBeGreaterThan(1)
+      await one().query(ids.map((id) => `kill connection ${id}`).join("; "))
+      expect(await send(h, chat!, auth, "the second message", "key-2")).toMatchObject({ status: 503, body: { error: "busy" } })
+      expect(await healthOf(h.address!)).toEqual([200, { status: "serving" }])
+      write(second)
+      const passed: Array<unknown> = []
+      await until("the send with the new password", async () => {
+        const got = await send(h, chat!, auth, "the second message", "key-2")
+        if (got.status !== 503) passed.push(got)
+        return got.status !== 503
+      })
+      expect(passed).toEqual([{ status: 200, body: { n: 5, first: 2, last: 2, repeat: false } }])
+      fake!.held("the rotation's message").release()
+      await ended(h, busy!, auth, 1)
+      await ended(h, chat!, auth, 5)
+      expect(await messages(h, busy!, auth)).toEqual([
+        { i: 0, kind: "user", text: "the rotation's message" },
+        { i: 1, kind: "asst", text: "the answer to the rotation's message" }
+      ])
+      expect(await messages(h, chat!, auth)).toEqual([
+        { i: 0, kind: "user", text: "the first message" },
+        { i: 1, kind: "asst", text: "the answer to the first message" },
+        { i: 2, kind: "user", text: "the second message" },
+        { i: 3, kind: "asst", text: "the answer to the second message" }
+      ])
+      expect(await leaseOf(at)).toBe("1 live")
+      expect(await stop(h, "SIGTERM")).toBe(130)
+      expect(await leaseOf(at)).toBe("1 ended")
+
+      const err = await h.err
+      expect(err).toContain("gave another one")
+      const rows = await one().query(`use ${at.name}; ${TABLES.map((table) => `select * from ${table.name};`).join("\n")}`)
+      // The rows are there to look at: a message's text is among them.
+      expect(rows).toContain("the answer to the rotation's message")
+      for (const hidden of [first, second]) {
+        expect(h.out + err).not.toContain(hidden)
+        expect(rows).not.toContain(hidden)
+      }
+      // One read at the start, then at most one in 2 s: no storm.
+      expect(fs.readFileSync(secret + ".reads", "utf8").trim().split("\n").length).toBeLessThanOrEqual(5)
     }, SLOW)
 
     test("a store that a host cannot use at its start: each fault has its own line, by the error's code, and none names the user, the password or the address", async () => {

@@ -112,6 +112,11 @@ Where the research recommends something else, this document holds:
 | `cloudflare` | the Durable Object of a chat | `workerd` |
 | `wakeups` | reminders and routines, optional | none |
 
+  Three more came with the hosted entry: `host`, the entry itself (Bun); `stack`, the
+  stack of a host's chat, which `local` and `host` share (none); and `aws`, the login of
+  the store from AWS Secrets Manager (Bun), the one package that imports the SDK of AWS,
+  which only `host` imports [operator, 2026-12-23, ec-13].
+
 - **Two checks keep the boundaries: the imports of each package, and its manifest. The
   core has no runtime API, with one exception: `createHash` from `node:crypto`. The tests
   of the core use `node:test`.** [Q45] Reason: only an import walker saw a relative import
@@ -165,10 +170,13 @@ Where the research recommends something else, this document holds:
   (`packages/mariadb/AGENTS.md`, "The deletion of a chat or a tenant"). Evidence:
   `docs/research/mysql.md`, "B. Keys and the tenant" (B3).
 - **One database user, `everchat`, with a name from the config. No migration user (the
-  schema: Q55). The user and the password come through one interface; the first
-  implementation reads AWS Secrets Manager. No RDS Proxy.** [Q36, Q47] Reason: a migration
+  schema: Q55). The user and the password come through one interface, from the environment
+  or from AWS Secrets Manager (the package `aws`), and are read again when the server
+  refuses them, so a password can change while the host runs. No RDS Proxy.** [Q36, Q47;
+  the rotation: operator, 2026-12-23, ec-13] Reason: a migration
   user does not fit a schema that `skeema` manages; the names differ between deployments;
-  one interface lets other ways (a function, a file, an SDK) come later; one process holds
+  one interface lets other ways (a function, a file) come later, and a deployment outside
+  AWS needs nothing of AWS; one process holds
   a small pool, so it needs no proxy. Evidence: `docs/research/store.md`, "D. Database
   credentials on AWS"; `docs/research/mariadb.md`, "B. Rights".
 - **The product's backups of the schema include the chats. A copy into a different stage

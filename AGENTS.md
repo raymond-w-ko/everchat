@@ -46,7 +46,7 @@ guide doesn't cover, search through the source code in `node_modules/effect/src`
 ## Layout
 
 The new code is a Bun workspace (`"workspaces"` in the root `package.json`)
-with eleven packages, each in `packages/<name>/` with its own `package.json`.
+with twelve packages, each in `packages/<name>/` with its own `package.json`.
 A package's entries are the keys of its `exports` (see "Be modular").
 Each package's own matter, its entries too, is in its `AGENTS.md`:
 
@@ -61,14 +61,15 @@ Each package's own matter, its entries too, is in its `AGENTS.md`:
 - `packages/wakeups/AGENTS.md`: `@everchat/wakeups`, the wake-ups by time: reminders and routines.
 - `packages/host/AGENTS.md`: `@everchat/host`, the hosted entry: the host on the store on MariaDB.
 - `packages/stack/AGENTS.md`: `@everchat/stack`, the stack of a host's chat, which `local` and `host` share.
+- `packages/aws/AGENTS.md`: `@everchat/aws`, the store's login from AWS Secrets Manager.
 - `packages/<name>/src/x.test.ts`: the tests of one module sit next to it
   (`x.ts`), in its package. A test goes with the code that it tests.
 
-Today eleven of them exist: `@everchat/core`, `@everchat/openai`,
+Today twelve of them exist: `@everchat/core`, `@everchat/openai`,
 `@everchat/sqlite`, `@everchat/mariadb`, `@everchat/codemode`,
 `@everchat/local`, `@everchat/server`, `@everchat/mcp`,
-`@everchat/wakeups`, `@everchat/host` and `@everchat/stack` ("Be
-modular" has all twelve).
+`@everchat/wakeups`, `@everchat/host`, `@everchat/stack` and
+`@everchat/aws` ("Be modular" has all thirteen).
 Each of the three cut out of `local` holds less than its row says:
 `openai` has the wire for OpenAI and none for Anthropic, `sqlite` an
 entry for Bun only (`./bun`), and `codemode` two engines, `./thread`
@@ -83,7 +84,8 @@ the check of the stage's name, and then gives the take of the lease of the
 deployment, `./lease`, whose fence is the first statement of each write,
 and with it `Chats`), its config and credentials' interface
 (`./config`), and the driver's client over a socket or TCP with verified
-TLS (`./client`), with no reading of AWS Secrets Manager; the store's user's rights are
+TLS (`./client`), whose login may change while the host runs; `aws` has
+the login from AWS Secrets Manager; the store's user's rights are
 `schema/mariadb-admin/grants.sql`, and the hosted entry that serves it is
 `packages/host/src/main.ts` (`just host <config>`). `host` holds that
 entry, and `stack` the stack of a host's chat, which the entry and
@@ -115,7 +117,7 @@ The rest:
 - `docs/notes.md`: facts about the tools that cost time to find. Read it
   before you work on the store, the inspector, or their tests.
 - `tools/`: scripts outside the packages, which import them by their names
-  (the root `package.json` names all eleven); `just check` checks the types of
+  (the root `package.json` names all twelve); `just check` checks the types of
   all but `golden.ts` (`tools/tsconfig.json`). `tools/graph.ts` is a step of
   `just check` (see "Be modular"), and `tools/graph.test.ts` its tests.
   `tools/schema.ts` is the recipe `just schema`, and with `--check` a step
@@ -295,8 +297,9 @@ it. In particular, the core (the memory and the agent loop) must not depend on
 the server, the web, accounts, or billing. In the old code the chat logic
 lives in `ref/src/server.ts`, so this is a large change.
 
-The ten packages of the design (`docs/design.md`, "Packages"), and two more,
-`@everchat/host` and `@everchat/stack`, and what each may import:
+The ten packages of the design (`docs/design.md`, "Packages"), and three
+more, `@everchat/host`, `@everchat/stack` and `@everchat/aws`, and what each
+may import:
 
 | Package | Holds | May import |
 | --- | --- | --- |
@@ -310,10 +313,14 @@ The ten packages of the design (`docs/design.md`, "Packages"), and two more,
 | `@everchat/server` | HTTP and WebSocket, the provider | `core`, `openai`, `mariadb`, `codemode`, `mcp` |
 | `@everchat/cloudflare` | the Durable Object of a chat | `core`, `openai`, `sqlite`, `codemode` |
 | `@everchat/wakeups` | reminders and routines, optional | `core` |
-| `@everchat/host` | the hosted entry (the host on the store on MariaDB, a process of Bun) | `core`, `server`, `mariadb`, `openai`, `stack`, `codemode`, `mcp`, `@effect/platform-bun` |
+| `@everchat/host` | the hosted entry (the host on the store on MariaDB, a process of Bun) | `core`, `server`, `mariadb`, `aws`, `openai`, `stack`, `codemode`, `mcp`, `@effect/platform-bun` |
 | `@everchat/stack` | the stack of a host's chat, which `local` and `host` share | `core`, `codemode` |
+| `@everchat/aws` | the store's login from AWS Secrets Manager, optional | `mariadb` (its entry `./config` only), `@aws-sdk/client-secrets-manager` |
 
-`@everchat/host` and `@everchat/stack` are not of the design's ten. The
+`@everchat/host`, `@everchat/stack` and `@everchat/aws` are not of the
+design's first ten. The SDK of AWS stays in `aws`, which only `host` imports:
+the store asks for its login through an interface, so a deployment outside
+AWS needs nothing of it. The
 server's package may hold no store, no wire, no engine and no module of
 Bun or of Node (`packages/server/AGENTS.md`, "Its imports"), and the
 hosted entry needs all of them; `local` must not hold the store on
@@ -341,7 +348,8 @@ The rules that keep the boundaries:
   workspace is `"workspace:*"`. After a change of a manifest, run
   `bun install`, so that `bun.lock` and `node_modules` fit it.
 - A package enters `bun.lock` only at a version that the registry has had
-  for 14 days or more. Where a dependency's range would take a younger
+  for 14 days or more: `bun install` holds it for each new entry
+  (`minimumReleaseAge` of `bunfig.toml`). Where a dependency's range would take a younger
   version, the root `package.json` pins the newest older one in
   `overrides` (today `sql-escaper`: `packages/mariadb/AGENTS.md`, "Its
   imports").

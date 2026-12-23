@@ -3,3 +3,9 @@
 [test]
 pathIgnorePatterns = ["ref/**"]
 preload = ["./tools/tmproot.ts"]
+
+# A package enters bun.lock only at a version that the registry has had for
+# 14 days or more, in seconds (AGENTS.md, "Be modular"). `bun install` holds
+# it for a new entry; an entry that is in bun.lock stays as it is.
+[install]
+minimumReleaseAge = 1209600

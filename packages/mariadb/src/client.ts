@@ -3,11 +3,11 @@
 // The driver's client of a MariaDB server: the layer of
 // `@effect/sql-mysql2`'s `MysqlClient`, and so of `effect`'s generic
 // `SqlClient`, a pool of connections. `client(options)` names the server,
-// the user, the password (a `Redacted` text, or none for a user with no
-// password), the schema (or none: the caller then names a table with its
-// schema) and the size of the pool. No option has a default but the pool's
-// size: no user, schema, path or host is in the code; they come from the
-// caller.
+// the login (a user with a password, a `Redacted` text, or with none; or
+// `logins`, whose password can change: `./logins`), the schema (or none: the
+// caller then names a table with its schema) and the size of the pool. No
+// option has a default but the pool's size: no user, schema, path or host is
+// in the code; they come from the caller.
 //
 // The server, one of two:
 //
@@ -28,9 +28,21 @@
 // fails the build with the driver's `SqlError` (its reason an
 // `AuthenticationError` for a wrong password, an `AuthorizationError` for a
 // schema with no right, a `ConnectionError` for no answer in time, else an
-// `UnknownError` whose cause has the code), not a defect, and the pool is closed with the layer's scope. The password
-// goes to the driver only, as its `Redacted` value: it is in no error's
-// text.
+// `UnknownError` whose cause has the code), not a defect, and the pool is
+// closed with the layer's scope.
+//
+// The login. The driver's config holds one user and one password for ever,
+// and a password may change while the pool lives. So the config names
+// neither: it has mysql2's `stream`, the function that opens each
+// connection's socket and gets that connection's own config. It opens the
+// socket as mysql2 does, and writes the login of now into that config,
+// which mysql2 reads when the server has greeted it. The pool's
+// connections and the driver's one-off ones (`KILL QUERY`) all go through
+// it. While the login is refused (`Logins.next` gives none), the socket
+// that it gives is closed at once, with the server's own error of a refused
+// login (1045), and no connection is made. The build tries again when
+// `Logins.refused` says so; so does the store's client, for each
+// connection after it (`./session`). A password is in no error's text.
 //
 // `connectFault(error)` says why a build failed, in one line for the
 // administrator who starts a host: what to look at, by the config's field,
@@ -42,9 +54,11 @@
 // MariaDB's dialect).
 
 import { MysqlClient } from "@effect/sql-mysql2"
-import { Context, Effect, Layer, type Redacted } from "effect"
+import { Context, Effect, Layer, Redacted } from "effect"
 import * as Reactivity from "effect/reactivity/Reactivity"
 import { SqlClient, SqlError } from "effect/sql"
+import net from "node:net"
+import { fixedLogin, type Given, type Logins } from "./logins.ts"
 
 // The TLS of a server over TCP: the certificate authorities, as PEM text;
 // none: the system's list.
@@ -68,11 +82,11 @@ export interface Tcp {
 
 export type Server = Socket | Tcp
 
-export type Options = Server & {
-  // The user's name.
-  readonly user: string
-  // The user's password; none for a user with no password.
-  readonly password?: Redacted.Redacted | undefined
+// The login of the connections: one that does not change, or the logins of
+// the store's process, which are read again when the server refuses one.
+export type Access = Given | { readonly logins: Logins }
+
+export type Options = Server & Access & {
   // The schema that the connections use; none when the caller names none.
   readonly schema?: string | undefined
   // The most connections of the pool; none: `POOL`.
@@ -117,21 +131,60 @@ const checked = (options: Options): Effect.Effect<void, SqlError.SqlError> => {
   return Effect.void
 }
 
+// The logins of `options`.
+export const loginsOf = (options: Access): Logins => ("logins" in options ? options.logins : fixedLogin(options))
+
+// The error number of a login that the server refused.
+const REFUSED = 1045
+
+// Whether the server refused the login of a connection.
+export const loginRefused = (error: SqlError.SqlError): boolean => {
+  const cause: unknown = error.reason.cause
+  return typeof cause === "object" && cause !== null && "errno" in cause && cause.errno === REFUSED
+}
+
+// What `stream` gets of a connection that opens: its own config.
+interface Opening {
+  readonly config: {
+    user?: string | undefined
+    password?: string | undefined
+    readonly socketPath?: string | undefined
+    readonly host: string
+    readonly port: number
+  }
+}
+
+// The socket of a connection that opens, with the login of now in its
+// config (see the head). The options of the socket are mysql2's own.
+const opened = (logins: Logins) => ({ config }: Opening): net.Socket => {
+  const login = logins.next()
+  if (login === undefined) {
+    const error = new Error("the server refused this login a moment ago: it is not tried again yet")
+    return new net.Socket().destroy(Object.assign(error, { code: "ER_ACCESS_DENIED_ERROR", errno: REFUSED }))
+  }
+  config.user = login.user
+  config.password = login.password === undefined ? undefined : Redacted.value(login.password)
+  if (config.socketPath !== undefined) return net.connect(config.socketPath)
+  const socket = net.connect(config.port, config.host)
+  socket.on("connect", () => socket.setKeepAlive(true))
+  return socket.setNoDelay(true)
+}
+
 // The driver's config for `options`: a socket's path, or a host and a port
-// with verified TLS, and the pool's size.
+// with verified TLS, the pool's size, and the login of each connection.
 export const driverConfig = (options: Options): MysqlClient.MysqlClientConfig => {
   const common = {
-    username: options.user,
-    password: options.password,
     database: options.schema,
     maxConnections: options.pool ?? POOL
   }
-  if ("socket" in options) return { ...common, poolConfig: { socketPath: options.socket } }
+  const stream = opened(loginsOf(options))
+  if ("socket" in options) return { ...common, poolConfig: { stream, socketPath: options.socket } }
   return {
     ...common,
     host: options.host,
     port: options.port,
     poolConfig: {
+      stream,
       ssl: {
         ...(options.tls.ca === undefined ? {} : { ca: options.tls.ca }),
         rejectUnauthorized: true,
@@ -187,6 +240,15 @@ export const connectFault = (error: SqlError.SqlError): string => {
   return `the store on MariaDB: ${what} (${code})`
 }
 
+// `attempt`, which opens a connection, tried again while the server refuses
+// its login and `logins` has another one.
+export const withLogins = <A, R>(logins: Logins, attempt: Effect.Effect<A, SqlError.SqlError, R>): Effect.Effect<A, SqlError.SqlError, R> =>
+  Effect.suspend(() => {
+    const version = logins.version()
+    return Effect.catchIf(attempt, loginRefused, (error) =>
+      Effect.flatMap(logins.refused(version), (again) => (again ? withLogins(logins, attempt) : Effect.fail(error))))
+  })
+
 // The layer of the driver's client over the server: `MysqlClient` and
 // `SqlClient`, one pool. Its build fails with the driver's `SqlError` when
 // an option is refused (`checked`), or the server does not answer
@@ -196,7 +258,7 @@ export const client = (options: Options): Layer.Layer<MysqlClient.MysqlClient | 
     Effect.andThen(
       checked(options),
       Effect.map(
-        MysqlClient.make(driverConfig(options)),
+        withLogins(loginsOf(options), MysqlClient.make(driverConfig(options))),
         (made) => Context.make(MysqlClient.MysqlClient, made).pipe(Context.add(SqlClient.SqlClient, made))
       )
     )

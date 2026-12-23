@@ -24,7 +24,7 @@
 //   sees what committed before it (a pick that another connection made:
 //   `pickOf`). READ COMMITTED needs a binary log by rows; the start's check
 //   (`./check`) refuses a server whose `binlog_format` is STATEMENT. With
-//   `idle` (`sessionOver(idle)`, `session(options, idle)`), it runs
+//   `idle` (`sessionOver(logins, idle)`, `session(options, idle)`), it runs
 //   `sessionText(idle)`, `SESSION` and `idle_transaction_timeout`: the
 //   bound of the lease's store on a process stopped inside a write. The
 //   layer keeps the driver's connections that have run `SESSION` (by
@@ -37,15 +37,19 @@
 //   another `Uint8Array` as a text of the connection's character set, which
 //   the server compares under a collation. A `Buffer` in a row comes back
 //   as a plain `Uint8Array`, a copy of its bytes.
+// - The login. When the server refuses the login of a new connection, the
+//   acquirer asks the store's logins (`./logins`), and tries again when they
+//   have another one: a password may change while the pool lives. The first
+//   use of a connection tells them that the server took the login.
 // - The errors' classes (R23). The reason of an error of a connection that
-//   was lost or could not be made (`lostConnection`), in a statement or
-//   before it, is a `ConnectionError`, which the core's `unreached` reads
-//   (a host then answers `503 busy`). The reason of the `SqlError` of errors 1451
-//   and 1452 (a refused reference) and 4025 (a failed CHECK) is a
-//   `ConstraintError`, with the driver's cause under it. Each other error
-//   keeps the driver's class, with its `errno` readable in the same place:
-//   1062 the driver's `UniqueViolation`, as SQLite's driver gives a UNIQUE
-//   refusal; 1213 `DeadlockError`; 1205 `LockTimeoutError`.
+//   was lost or could not be made (`lostConnection`, or a login refused), in
+//   a statement or before it, is a `ConnectionError`, which the core's
+//   `unreached` reads (a host then answers `503 busy`). The reason of the
+//   `SqlError` of errors 1451 and 1452 (a refused reference) and 4025 (a
+//   failed CHECK) is a `ConstraintError`, with the driver's cause under it.
+//   Each other error keeps the driver's class, with its `errno` readable in
+//   the same place: 1062 the driver's `UniqueViolation`, as SQLite's driver
+//   gives a UNIQUE refusal; 1213 `DeadlockError`; 1205 `LockTimeoutError`.
 // - The end of a transaction. A write of the store is flat: its statements
 //   one after another, in one fiber, and none after a failure (store.ts,
 //   "One event, one transaction"). Two things the server does are put right
@@ -84,7 +88,8 @@ import { MysqlClient } from "@effect/sql-mysql2"
 import { Context, Effect, Layer, Stream } from "effect"
 import * as Reactivity from "effect/reactivity/Reactivity"
 import { SqlClient, type SqlConnection, SqlError } from "effect/sql"
-import { client, type Options } from "./client.ts"
+import { client, loginRefused, loginsOf, type Options, withLogins } from "./client.ts"
+import type { Logins } from "./logins.ts"
 
 // The session's `sql_mode`.
 export const SQL_MODE = "STRICT_ALL_TABLES,SIMULTANEOUS_ASSIGNMENT,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
@@ -165,10 +170,11 @@ const ends = (error: SqlError.SqlError): boolean => {
 // `ConnectionError` for a connection that was lost or could not be made
 // (the driver gives most of them as an `UnknownError`; the core's
 // `unreached` reads the class), a `ConstraintError` for `CONSTRAINTS`. A
-// login that the server refused was reached: its class stays.
+// login that the server refused is a connection that could not be made
+// too: the credentials are read again (`./logins`), so a later try may pass.
 const classed = (error: SqlError.SqlError): SqlError.SqlError => {
   const errno = errnoOf(error)
-  if (error.reason._tag === "UnknownError" && lostConnection(error)) {
+  if ((error.reason._tag === "UnknownError" && lostConnection(error)) || loginRefused(error)) {
     const { cause, message, operation } = error.reason
     return new SqlError.SqlError({ reason: new SqlError.ConnectionError({ cause, message, operation }) })
   }
@@ -301,10 +307,12 @@ export class Taken extends Context.Service<Taken, {
 // (the acquirer's scope, closed before the driver's release) sends a plain
 // `ROLLBACK` when a statement of it was interrupted; its failure is left,
 // and the pool drops the broken connection.
-const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>, text: string, taken: Set<number>): SqlConnection.Acquirer =>
-  Effect.flatMap(Effect.mapError(driver.reserve, classed), (conn) => {
+const acquirer = (driver: SqlClient.SqlClient, logins: Logins, set: WeakSet<object>, text: string, taken: Set<number>): SqlConnection.Acquirer =>
+  Effect.flatMap(Effect.mapError(withLogins(logins, driver.reserve), classed), (conn) => {
     const wrapped = wrap(conn)
     const key = keyOf(conn)
+    // A connection that the layer has not seen: the server took its login.
+    if (key !== undefined && !set.has(key)) logins.accepted()
     const thread = threadOf(key)
     if (thread !== undefined) taken.add(thread)
     return Effect.addFinalizer(() => Effect.sync(() => thread !== undefined && taken.delete(thread))).pipe(
@@ -322,16 +330,16 @@ const acquirer = (driver: SqlClient.SqlClient, set: WeakSet<object>, text: strin
   })
 
 // The store's client over the driver's client in the context: `SqlClient`,
-// over that one pool, and `Taken`, its connections taken now; with `idle`,
-// the bound in seconds on an idle transaction (`sessionText`), none
-// without.
-export const sessionOver = (idle?: number): Layer.Layer<SqlClient.SqlClient | Taken, never, MysqlClient.MysqlClient> => Layer.effectContext(
+// over that one pool, and `Taken`, its connections taken now; `logins`, the
+// ones that the driver's client was made with; with `idle`, the bound in
+// seconds on an idle transaction (`sessionText`), none without.
+export const sessionOver = (logins: Logins, idle?: number): Layer.Layer<SqlClient.SqlClient | Taken, never, MysqlClient.MysqlClient> => Layer.effectContext(
   Effect.gen(function*() {
     const driver = yield* MysqlClient.MysqlClient
     const taken = new Set<number>()
     const sql = yield* SqlClient.make({
       driver: "mysql2",
-      acquirer: acquirer(driver, new WeakSet(), sessionText(idle), taken),
+      acquirer: acquirer(driver, logins, new WeakSet(), sessionText(idle), taken),
       compiler: MysqlClient.makeCompiler(),
       releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
       isTransaction,
@@ -345,4 +353,4 @@ export const sessionOver = (idle?: number): Layer.Layer<SqlClient.SqlClient | Ta
 // `Taken`, with `idle` as `sessionOver`'s. Its build fails as
 // `client(options)`'s does.
 export const session = (options: Options, idle?: number): Layer.Layer<SqlClient.SqlClient | Taken, SqlError.SqlError> =>
-  sessionOver(idle).pipe(Layer.provide(client(options)))
+  sessionOver(loginsOf(options), idle).pipe(Layer.provide(client(options)))

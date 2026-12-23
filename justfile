@@ -63,7 +63,7 @@ test *args:
 
 # Check the types, one program for each package: the core alone, with no Bun
 # and no Node types (its guard); the core's tests, with the Bun types; the
-# packages openai, sqlite, mariadb, codemode, local, stack and host, their
+# packages openai, sqlite, mariadb, aws, codemode, local, stack and host, their
 # tests too, with the Bun types; the server alone, with no Bun and no Node types (its guard),
 # and the server's tests, with the Bun types; the same two for mcp, the
 # client of functions from outside, and for wakeups, the wake-ups by time;
@@ -90,6 +90,7 @@ check:
     bunx tsc --noEmit -p packages/wakeups
     bunx tsc --noEmit -p packages/wakeups/tsconfig.test.json
     bunx tsc --noEmit -p packages/mariadb
+    bunx tsc --noEmit -p packages/aws
     bunx tsc --noEmit -p packages/stack
     bunx tsc --noEmit -p packages/host
     bunx tsc --noEmit -p tools
@@ -113,7 +114,8 @@ hooks:
 
 # The hosted entry, packages/host/src/main.ts, which says the config's
 # form. Its environment gives the store's user and password
-# (EVERCHAT_MARIADB_USER, EVERCHAT_MARIADB_PASSWORD), the host's secret
+# (EVERCHAT_MARIADB_USER, EVERCHAT_MARIADB_PASSWORD) when the config names no
+# secret of AWS Secrets Manager for them, the host's secret
 # of tokens (EVERCHAT_HOST_SECRET), and the inference gateway's address and
 # key (EVERCHAT_GATEWAY_URL, EVERCHAT_GATEWAY_KEY). With the gateway's
 # address it sends real requests: a real run needs the owner's yes first

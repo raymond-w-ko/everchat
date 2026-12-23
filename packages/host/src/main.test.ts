@@ -1,16 +1,16 @@
 // Tests of the hosted entry (main.ts) with no MariaDB server: the config's
 // decode and its faults (the store's with `store.`), `listen.host` (a
 // host's name or an IP address, and nothing else), the address that it
-// prints (IPv6 in brackets), the secret, the credentials and the gateway
-// of the environment (each read once, then deleted), and the process's
-// refusals at its start (no argument, a config that is no JSON, a store
-// that is not there, a port that is taken), each with code 1 and one line
-// on the standard error that holds no secret and no value of
-// `listen.host`. The host on a MariaDB server, end to end:
+// prints (IPv6 in brackets), where the login comes from (`login`), the
+// secret, the credentials and the gateway of the environment (each read
+// once, then deleted), and the process's refusals at its start (no
+// argument, a config that is no JSON, a store that is not there, a port
+// that is taken), each with code 1 and one line on the standard error that
+// holds no secret and no value of `listen.host`. The host on a MariaDB server, end to end:
 // packages/host/tests/hosted.test.ts.
 
 import { expect, test } from "bun:test"
-import { Effect, Exit, Redacted } from "effect"
+import { Effect, Exit, Layer, Redacted } from "effect"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -18,6 +18,7 @@ import { Credentials, NAME_MAX } from "@everchat/mariadb/config"
 import {
   addressOf,
   credentialsFromEnv,
+  credentialsOf,
   decodeHosted,
   gatewayFromEnv,
   isListenHost,
@@ -54,6 +55,36 @@ test("the config decodes as it is written; a fault names its path, the store's w
   )
   expect(outcome(decodeHosted({ listen: HOSTED.listen, origins: [] }))).toBe("the config is refused: store: Missing key")
   expect(outcome(decodeHosted({ ...HOSTED, store: null }))).toBe("the config is refused: store: Expected object")
+})
+
+test("the login's source: a secret of AWS by its name or ARN, its region optional; every other form is refused, by its path and with no value", () => {
+  for (const login of [{ aws: { secret: "acme_dev/everchat" } }, { aws: { secret: "arn:aws:secretsmanager:eu-west-1:123456789012:secret:acme_dev-AbCdEf", region: "eu-west-1" } }]) {
+    expect(Effect.runSync(decodeHosted({ ...HOSTED, login }))).toEqual({ ...HOSTED, login })
+  }
+  const secret = "Expected a secret's name or ARN: 1 to 2,048 characters, no space"
+  for (
+    const [login, fault] of [
+      ["environment", "login: Expected object"],
+      [{}, "login.aws: Missing key"],
+      [{ aws: {} }, "login.aws.secret: Missing key"],
+      [{ aws: { secret: "" } }, "login.aws.secret: " + secret],
+      [{ aws: { secret: "a b" } }, "login.aws.secret: " + secret],
+      [{ aws: { secret: "a".repeat(2_049) } }, "login.aws.secret: " + secret],
+      [{ aws: { secret: "a", region: "EU West" } }, "login.aws.region: Expected a region's name"],
+      [{ aws: { secret: "a" }, password: "pw" }, "login.password: Unknown field"]
+    ] as const
+  ) {
+    expect(outcome(decodeHosted({ ...HOSTED, login }))).toBe("the config is refused: " + fault)
+  }
+})
+
+test("with a login of AWS, the two variables of the environment are deleted and not used; with none, they are the login", async () => {
+  const env: Record<string, string | undefined> = { [USER_VARIABLE]: "everchat", [PASSWORD_VARIABLE]: "pw", OTHER: "kept" }
+  // The SDK's client is made, and sends nothing before the first read.
+  await Effect.runPromise(Effect.scoped(Layer.build(credentialsOf({ aws: { secret: "acme_dev/everchat", region: "eu-west-1" } }, env))))
+  expect(env).toEqual({ OTHER: "kept" })
+  const got = await Effect.runPromise(Effect.flatMap(Credentials, (one) => one.get).pipe(Effect.provide(credentialsOf(undefined, { [USER_VARIABLE]: "everchat", [PASSWORD_VARIABLE]: "pw" }))))
+  expect([got.user, Redacted.value(got.password)]).toEqual(["everchat", "pw"])
 })
 
 // A key of the file is the caller's text: the entry prints a refusal on the

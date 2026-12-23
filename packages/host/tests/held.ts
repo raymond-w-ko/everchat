@@ -22,6 +22,7 @@ const input = Bun.stdin.stream().getReader()
 const released = Effect.uninterruptible(Effect.promise(() => input.read()))
 
 run(process.argv, {
+  ...SEAMS,
   server: (listen) =>
     Layer.unwrap(
       Console.error("held: the bind is held").pipe(

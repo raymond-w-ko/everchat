@@ -18,6 +18,9 @@ every file, and says why the package is there ("Be modular").
   wait (as a lookup of a host's name), for the cases of a signal and of the
   lease lost in the start; it says on the standard error when each is held
   and when the bound on the end starts (`Seams` of `main.ts`).
+- `packages/host/tests/rotated.ts`: the entry (its `run`) with a login from
+  a secret, over a client of the tests in the place of the SDK's of AWS
+  (`Seams.credentials`): the secret is a file, and each read is counted.
 - `packages/host/tests/certs.ts`: a certificate authority and its server
   certificates for the cases over TLS, made in the process, so that no key
   is in the repository and no `openssl` is needed.
@@ -51,7 +54,11 @@ every file, and says why the package is there ("Be modular").
   schema where the port is taken (its own line, so the host never came to
   its bind); the instructions in the requests that the vendor gets, changed
   over a restart, and none; the database away while the host serves (503
-  busy on each route, the health 200, then the host goes on); each fault of
+  busy on each route, the health 200, then the host goes on); the password
+  of the store's user changed while the host serves, its connections ended
+  and a turn in flight (`tests/rotated.ts`: 503 busy until the secret has
+  the new one, then all goes on under the same lease, each message once,
+  and neither password in a line of the host or a row); each fault of
   a store that a host cannot use at its start, over TCP with TLS and by a
   socket, by its line; another stage in
   the database than the config's, or none (code 1 and one line, the lease
@@ -73,8 +80,8 @@ every file, and says why the package is there ("Be modular").
 
 ## Its imports
 
-It may import the core, `server`, `mariadb`, `openai`, `stack`, `effect`
-and `@effect/platform-bun`; not `local` and not `wakeups`
+It may import the core, `server`, `mariadb`, `aws`, `openai`, `stack`,
+`effect` and `@effect/platform-bun`; not `local` and not `wakeups`
 (`tools/graph.ts`, the row of `@everchat/host`). Of the built-in modules
 its sources take `node:net` (the check of an IP address) and `node:os` (the
 host's name of a launch). Its tests import no other package of the
@@ -87,12 +94,22 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
 - Its config file (JSON, `Schema`, no field more): `store` (the config of
   `@everchat/mariadb/config`, with the required `stage`, the name that the
   database must have: `packages/mariadb/AGENTS.md`, "The stage"), `listen`
-  (`host`, `port`), `origins`, and `instructions`, optional.
+  (`host`, `port`), `origins`, and two optional ones, `login` and
+  `instructions`.
   `listen.host` is a host's name (labels of letters, digits and `-`, as
   DNS has them) or an IP address, IPv6 with no zone, and nothing else:
   no user, no password, no port, no scheme, no path. A fault names the
   field, never the value; a name that is not plain is quoted, escaped and
   cut (`fieldPath` of `@everchat/mariadb/config`).
+- `login` says where the store's user and password come from. With none,
+  they come from the environment (below). `{ "aws": { "secret": "<name or
+  ARN>", "region": "<region>" } }`, `region` optional, takes them from AWS
+  Secrets Manager (`packages/aws/AGENTS.md`: the secret's form, and who may
+  read it). Only then does the process load the SDK of AWS. The password of
+  a secret may change while the host serves: the store reads the secret
+  again when the server refuses the login (`packages/mariadb/AGENTS.md`, "A
+  password that changes"). A new password in the environment takes a
+  restart.
 - `instructions` is a text of the deployment's own instructions for all
   its chats, at most 32,768 bytes of UTF-8 (`RULES_MAX` of
   `@everchat/core/head`). It takes the way of the local program's `rules`
@@ -117,7 +134,8 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   (`docs/host.md`, "An error"), and no check should stop it for that.
 - Its environment, each variable deleted once read:
   `EVERCHAT_MARIADB_USER`, `EVERCHAT_MARIADB_PASSWORD` (the store's
-  `Credentials`, until AWS Secrets Manager), `EVERCHAT_HOST_SECRET` (the
+  `Credentials`; with a `login` in the config they are not needed, and not
+  used), `EVERCHAT_HOST_SECRET` (the
   secret of tokens, hex, 32 bytes at least), and `EVERCHAT_GATEWAY_URL` and
   `EVERCHAT_GATEWAY_KEY` (the inference gateway, both needed: a deployment
   has no person's home, so the entry does not read the terminal's file of

@@ -38,10 +38,11 @@
 // A fault names the field's path and what is wrong, never a value; a
 // field's name that is not plain is quoted, escaped and cut (`fieldName`).
 //
-// `Credentials`: the user and the password, through one interface (the
-// design's: the first implementation reads AWS Secrets Manager, a later
-// task's). `Credentials.fixed` gives fixed ones, for the tests and for a
-// caller that read them itself.
+// `Credentials`: the user and the password, through one interface, read at
+// the start and again when the server refuses them (`./logins`). One
+// implementation reads AWS Secrets Manager (`@everchat/aws`); the hosted
+// entry's own reads its environment. `Credentials.fixed` gives fixed ones,
+// for the tests and for a caller that read them itself.
 
 import { Context, Effect, Layer, type Redacted, Schema, SchemaIssue } from "effect"
 import type { Timing } from "./lease.ts"
@@ -194,7 +195,7 @@ export class CredentialsFailed extends Schema.TaggedError<CredentialsFailed>()("
 }
 
 export class Credentials extends Context.Service<Credentials, {
-  // The user and the password, read when the store's layer is built.
+  // The user and the password as they are now: each run reads them again.
   readonly get: Effect.Effect<Login, CredentialsFailed>
 }>()("@everchat/mariadb/config/Credentials") {
   // Fixed credentials: a test's, or ones that the caller read itself.
