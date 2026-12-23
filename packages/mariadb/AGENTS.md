@@ -479,7 +479,7 @@ deployment's chats are made, opened and read on a MariaDB server through
 
 - **`pickOf`** gives a pick's id: a select of the id by its four columns;
   with no row, a plain insert, then the select; when that insert fails
-  with 1062 (read by its `errno`, under the driver's `UniqueViolation`),
+  with 1062 (`inserted` of the shared store: the driver's `UniqueViolation`),
   the pick came in from another connection, which committed it (the
   insert waited for that). The select then gives its id, inside a
   transaction too: the session's READ COMMITTED reads what committed
@@ -526,8 +526,8 @@ deployment's chats are made, opened and read on a MariaDB server through
   check of its length; "The schema's files"). The store's edge holds it
   first: `Chats.make`,
   `Chats.store` and `Chats.reads` take a tenant and a chat as texts and
-  make 16 bytes only of a UUID (`parsed` of the shared store). A tenant
-  that is no UUID fails `make` with its `StoreError`, and `store` and
+  make 16 bytes only of a UUID (`parsed` of the shared store). A tenant or
+  a chat that is no UUID fails `make` with its `StoreError`, and `store` and
   `reads` with `NoChat`, and writes no row.
 
 The writes of one chat run one after another: each takes the chat's lock
@@ -1059,7 +1059,7 @@ other.
   is made at the place's first use by another member: each table's file in
   the order of `TABLES`, then the seed. `withStore(place, effect, opts)`:
   the place's one tenant and one chat, made by its first launch as SQLite's
-  local layers make them (`Chats.make` with a fixed tenant and
+  local layers make them (`Chats.make` with a fixed tenant, a new UUID and
   `opts.pick`), then `Chats.store` with `opts.launch`, in one scope;
   `withChats` gives `Chats` over the place; `withReads` gives `Chats.reads`
   of the place's one chat. `alive` is not read: the store on MariaDB has

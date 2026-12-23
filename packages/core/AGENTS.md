@@ -177,7 +177,8 @@ wake-ups) changes by a rule of the core, never by SQL:
   `int8`, an `int32`, an `int64` within the safe integers); the
   description has no column of a real number. The entries decode their
   inputs too, before any transaction: `Chats.make`, `Chats.store` and
-  `Chats.reads` (the tenant, the chat's UUID, the pick, the launch), and
+  `Chats.reads` (the tenant, the chat's UUID, which the caller of `make`
+  chooses, the pick, the launch), and
   the local store's layer (`@everchat/sqlite/bun`: its pick and its
   launch). A caller that casts past the types gets the same typed
   `StoreError` on every store, never a defect, and nothing is written

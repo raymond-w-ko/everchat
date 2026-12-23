@@ -227,7 +227,7 @@ export const mariadbHarness = () => {
           const sql = yield* SqlClient.SqlClient
           const chats = yield* Chats
           const found = yield* theChat(sql)
-          const chat = Option.isSome(found.chat) ? found.chat.value : yield* chats.make(found.tenant, opts.pick)
+          const chat = Option.isSome(found.chat) ? found.chat.value : yield* chats.make(found.tenant, crypto.randomUUID(), opts.pick)
           const store = yield* chats.store(found.tenant, chat, opts.launch)
           return yield* Effect.provideService(effect, Store, store)
         }).pipe(Effect.scoped, Effect.provide(layer(place)))

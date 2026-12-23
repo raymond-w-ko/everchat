@@ -1,7 +1,9 @@
 // The tokens of the host (docs/host.md, section 6). This entry,
 // `@everchat/server/token`, gives `makeToken(secret, claims)`, with its error
 // `TokenRefused`, and `verifyToken(secret, token, now)`, with its error
-// `TokenFailed`. The host, a backend and the local command use it.
+// `TokenFailed`. The host, a backend and the local command use it. It gives
+// the same two for the backend's token: `makeBackendToken` and
+// `verifyBackendToken`.
 //
 // A token is a JWT signed with HS256 by the deployment's secret: the header
 // `{"alg":"HS256","typ":"JWT"}`, and the claims `tenant` (a UUID), `chats`
@@ -10,6 +12,13 @@
 // thrown text of this file holds the token, a claim or the secret: the host
 // answers one `401` for each failure and writes the check's number to its
 // diagnostics.
+//
+// The backend's token is a JWT of the same form and the same secret with
+// other claims: `use`, the text `backend`; `tenant`; `exp`, at most 10
+// minutes after now; and no `chats`. It is what the backend itself shows on
+// its own routes (R11 and R12), and it goes to no browser. Neither check
+// takes the other's token: `verifyToken` refuses one with no `chats`, and
+// `verifyBackendToken` one with no `use`, and one with `chats`.
 //
 // The secret's length (32 bytes or more) is the check of `Host.layer` at its
 // start; these functions sign and verify with the secret that they get
@@ -25,10 +34,12 @@ const MAX_BYTES = 4096
 const MAX_CHATS = 64
 // The longest life of a token: one hour, in milliseconds.
 const MAX_LIFE = 3_600_000
+// The longest life of the backend's token: 10 minutes, in milliseconds.
+const MAX_BACKEND_LIFE = 600_000
 
 // A UUID as text: 36 characters, lower-case hex digits in groups of
 // 8-4-4-4-12, as the store gives it.
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 // Three parts of base64url (no padding) joined by dots. A part may be empty
 // (no bytes), as the signature of `alg` `none` is: check 3 refuses that.
@@ -42,14 +53,21 @@ export interface Claims {
   readonly exp: number // whole seconds since 1970
 }
 
+// The claims of the backend's token, as `makeBackendToken` takes them and
+// `verifyBackendToken` gives them.
+export interface BackendClaims {
+  readonly tenant: string
+  readonly exp: number // whole seconds since 1970
+}
+
 // Why `makeToken` made no token: the first of these, in this order, that
-// holds.
+// holds. `makeBackendToken` has those of the tenant and of `exp`.
 export class TokenRefused extends Schema.TaggedError<TokenRefused>()("TokenRefused", {
   reason: Schema.Literals(["chats_empty", "chats_too_many", "chat_twice", "bad_uuid", "exp_not_whole", "exp_past", "exp_far", "too_large"])
 }) {}
 
-// Why `verifyToken` refused a token: the number, 2 to 7, of the first check
-// that failed (docs/host.md, section 6, "The checks"). Check 1, the header
+// Why `verifyToken` or `verifyBackendToken` refused a token: the number, 2
+// to 7, of the first check that failed (docs/host.md, section 6, "The checks"). Check 1, the header
 // `Authorization`, is the caller's.
 export class TokenFailed extends Schema.TaggedError<TokenFailed>()("TokenFailed", {
   check: Schema.Literals([2, 3, 4, 5, 6, 7])
@@ -66,6 +84,33 @@ const keyOf = (secret: Redacted.Redacted<Uint8Array>): Effect.Effect<Jwk.SecretK
 // The claims as they are signed: the three names, in this order.
 const Signed = Schema.Struct({ tenant: Schema.String, chats: Schema.Array(Schema.String), exp: Schema.Number })
 
+const SignedBackend = Schema.Struct({ use: Schema.String, tenant: Schema.String, exp: Schema.Number })
+
+const refuse = (reason: TokenRefused["reason"]) => Effect.fail(new TokenRefused({ reason }))
+
+// The check of an `exp` for a token that is made now, with a life of at most
+// `life` ms.
+const checkExp = (exp: number, life: number): Effect.Effect<void, TokenRefused> =>
+  Effect.gen(function*() {
+    if (!Number.isSafeInteger(exp)) return yield* refuse("exp_not_whole")
+    const now = yield* Clock.currentTimeMillis
+    if (exp * 1000 <= now) return yield* refuse("exp_past")
+    if (exp * 1000 > now + life) return yield* refuse("exp_far")
+  })
+
+// The JWT of `claims`, in the order of `schema`'s names, signed with
+// `secret`.
+const signed = <S extends Schema.Encoder<unknown>>(secret: Redacted.Redacted<Uint8Array>, schema: S, claims: S["Type"]): Effect.Effect<string> =>
+  Effect.gen(function*() {
+    const key = yield* Effect.orDie(Effect.mapError(keyOf(secret), () => new Error("the secret is no HS256 key")))
+    return Redacted.value(
+      yield* Effect.orDie(Effect.mapError(
+        Jwt.sign(schema, claims, key, { typ: "JWT" }).pipe(Effect.provide(crypto)),
+        () => new Error("the token could not be signed")
+      ))
+    )
+  })
+
 // A token of `claims`, signed with `secret`, or the first reason that the
 // host would refuse it at this instant (Effect's `Clock`): so `verifyToken`
 // takes each token that this gives, at the same instant.
@@ -75,27 +120,30 @@ export const makeToken = (
 ): Effect.Effect<string, TokenRefused> =>
   Effect.gen(function*() {
     const { tenant, chats, exp } = claims
-    const refuse = (reason: TokenRefused["reason"]) => Effect.fail(new TokenRefused({ reason }))
     if (chats.length === 0) return yield* refuse("chats_empty")
     if (chats.length > MAX_CHATS) return yield* refuse("chats_too_many")
     if (new Set(chats).size !== chats.length) return yield* refuse("chat_twice")
     if (!UUID.test(tenant) || !chats.every((chat) => UUID.test(chat))) return yield* refuse("bad_uuid")
-    if (!Number.isSafeInteger(exp)) return yield* refuse("exp_not_whole")
-    const now = yield* Clock.currentTimeMillis
-    if (exp * 1000 <= now) return yield* refuse("exp_past")
-    if (exp * 1000 > now + MAX_LIFE) return yield* refuse("exp_far")
-    const key = yield* Effect.orDie(Effect.mapError(keyOf(secret), () => new Error("the secret is no HS256 key")))
-    const token = Redacted.value(
-      yield* Effect.orDie(Effect.mapError(
-        Jwt.sign(Signed, { tenant, chats: [...chats], exp }, key, { typ: "JWT" }).pipe(Effect.provide(crypto)),
-        () => new Error("the token could not be signed")
-      ))
-    )
+    yield* checkExp(exp, MAX_LIFE)
+    const token = yield* signed(secret, Signed, { tenant, chats: [...chats], exp })
     // The token is base64url: one byte for each character. Claims that pass
     // the checks above give at most 3,519 bytes (64 chats and an `exp` of 16
     // digits): the bound holds for a later form of the claims.
     if (token.length > MAX_BYTES) return yield* refuse("too_large")
     return token
+  })
+
+// The backend's token for `tenant`, signed with `secret`, that ends at `exp`:
+// for the backend's own requests to its routes, never for a browser.
+export const makeBackendToken = (
+  secret: Redacted.Redacted<Uint8Array>,
+  claims: BackendClaims
+): Effect.Effect<string, TokenRefused> =>
+  Effect.gen(function*() {
+    const { tenant, exp } = claims
+    if (!UUID.test(tenant)) return yield* refuse("bad_uuid")
+    yield* checkExp(exp, MAX_BACKEND_LIFE)
+    return yield* signed(secret, SignedBackend, { use: "backend", tenant, exp })
   })
 
 // The text of a part of base64url, or undefined.
@@ -130,6 +178,16 @@ const claimsOf = (json: unknown): Claims | undefined => {
   return { tenant, chats, exp }
 }
 
+// The claims of check 5 for the backend's token: `use` is `backend`, there
+// is no `chats`, and `tenant` and `exp` are of their forms; or undefined.
+const backendClaimsOf = (json: unknown): BackendClaims | undefined => {
+  if (!isObject(json) || json["use"] !== "backend" || Object.hasOwn(json, "chats")) return undefined
+  const { tenant, exp } = json
+  if (typeof tenant !== "string" || !UUID.test(tenant)) return undefined
+  if (typeof exp !== "number" || !Number.isSafeInteger(exp)) return undefined
+  return { tenant, exp }
+}
+
 // The claims of `token` (the text after `Bearer `), signed with `secret`,
 // at `now` (milliseconds since 1970), or the number of the first check that
 // failed:
@@ -138,18 +196,20 @@ const claimsOf = (json: unknown): Claims | undefined => {
 // 3. the header's `alg` is `HS256` (not `none`, nor any other);
 // 4. the signature is HS256 of the first two parts with the secret,
 //    compared in constant time (`Jws.verify` of `effect/jose`);
-// 5. the claims are JSON, with `tenant`, `chats` and `exp` of their forms;
-// 6. `exp` is after now, and at most one hour after now;
+// 5. the claims are JSON, of the forms that `claimsOf` takes;
+// 6. `exp` is after now, and at most `life` ms after now;
 // 7. `nbf`, when it is there, is a whole number of seconds and not after
 //    now.
 //
 // `Jwt.verify` is not used: it checks `exp` and `nbf` before the claims'
 // forms, and on its own clock, so its failures do not keep this order.
-export const verifyToken = (
+const verified = <A extends { readonly exp: number }>(
   secret: Redacted.Redacted<Uint8Array>,
   token: string,
-  now: number
-): Effect.Effect<Claims, TokenFailed> =>
+  now: number,
+  claimsOf: (json: unknown) => A | undefined,
+  life: number
+): Effect.Effect<A, TokenFailed> =>
   Effect.gen(function*() {
     const fail = (check: TokenFailed["check"]) => Effect.fail(new TokenFailed({ check }))
     // A text of more than 4,096 characters has more than 4,096 bytes; one
@@ -166,7 +226,7 @@ export const verifyToken = (
     const json = jsonOf(textOf(payload))
     const claims = claimsOf(json)
     if (claims === undefined || !isObject(json)) return yield* fail(5)
-    if (!(claims.exp * 1000 > now && claims.exp * 1000 <= now + MAX_LIFE)) return yield* fail(6)
+    if (!(claims.exp * 1000 > now && claims.exp * 1000 <= now + life)) return yield* fail(6)
     if (Object.hasOwn(json, "nbf")) {
       const nbf = json["nbf"]
       // A whole number of seconds (lead, ec-cvi82): a fraction fails at any
@@ -175,3 +235,13 @@ export const verifyToken = (
     }
     return claims
   })
+
+// The claims of an access token (`tenant`, `chats` and `exp`; a life of at
+// most one hour), by the checks above. The backend's token fails check 5.
+export const verifyToken = (secret: Redacted.Redacted<Uint8Array>, token: string, now: number): Effect.Effect<Claims, TokenFailed> =>
+  verified(secret, token, now, claimsOf, MAX_LIFE)
+
+// The claims of the backend's token (`use`, `tenant` and `exp`; a life of at
+// most 10 minutes), by the checks above. An access token fails check 5.
+export const verifyBackendToken = (secret: Redacted.Redacted<Uint8Array>, token: string, now: number): Effect.Effect<BackendClaims, TokenFailed> =>
+  verified(secret, token, now, backendClaimsOf, MAX_BACKEND_LIFE)

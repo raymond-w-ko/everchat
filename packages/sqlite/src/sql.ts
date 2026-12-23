@@ -62,6 +62,7 @@ import {
   type CallEnd,
   type Change,
   Chats,
+  ChatTaken,
   type Committed,
   type Event,
   Kind,
@@ -344,6 +345,19 @@ const KEYS_PER_QUERY = 10_000
 export const failed = (op: string) => <A, E, R>(self: Effect.Effect<A, E, R>) =>
   Effect.mapError(self, (cause) => new StoreError({ op, cause }))
 
+// Runs `statement`, an insert: true when it wrote, false when a row with its
+// unique key was there. Both databases end only the statement then, not the
+// transaction; on MariaDB (1062) an insert of the same key that another
+// connection has not committed was waited for first.
+export const inserted = <E, R>(statement: Effect.Effect<unknown, SqlError.SqlError | E, R>) =>
+  statement.pipe(
+    Effect.as(true),
+    Effect.catchIf(
+      (error): error is SqlError.SqlError => SqlError.isSqlError(error) && error.reason._tag === "UniqueViolation",
+      () => Effect.succeed(false)
+    )
+  )
+
 // The one row of a query that must give one row. None, or more than one, is
 // a defect: a read that lost its chat's `=` could still give the right row
 // first, by the order of the file, and pass.
@@ -377,8 +391,9 @@ export const uuidText = (bytes: Uint8Array): string => {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export const parsed = (text: string): Option.Option<Uint8Array> => (UUID.test(text) ? Option.some(uuidBytes(text)) : Option.none())
 
-// The chat of `tenant` whose UUID is `uuid`. This is the one statement that
-// finds a chat: by its tenant and its UUID, never by its UUID alone.
+// The chat of `tenant` whose UUID is `uuid`. A chat is found by its tenant
+// and its UUID (here, and in `newChat` with its pick too), never by its UUID
+// alone.
 export const find = (sql: SqlClient.SqlClient, tenant: Uint8Array, uuid: Uint8Array) =>
   Effect.map(
     sql<{ id: number }>`select id from everchat_chat where tenant = ${tenant} and uuid = ${uuid}`,
@@ -506,6 +521,25 @@ const next = (sql: SqlClient.SqlClient, chat: number, table: Numbered, count = 1
 // of 0, the count of the chat's messages.
 const nextMessage = (sql: SqlClient.SqlClient, chat: number, count: number) =>
   Effect.flatMap(sql`select max(i) as last from everchat_msg where chat = ${chat}`, after("the next i of everchat_msg", 0, count))
+
+// The usage of the rows that `rest` names (the text after `where`), each
+// with its pick.
+const usageRows = (sql: SqlClient.SqlClient, rest: string, params: ReadonlyArray<number>) =>
+  Effect.gen(function*() {
+    const rows = yield* sql.unsafe(
+      `select u.n as id, u.served, u.turn, u.node_l as nodeL, u.node_i as nodeI, p.vendor, p.model, p.effort, p.speed,
+              u.request, u.input, u.cache_read as cacheRead, u.cache_write as cacheWrite, u.output, u.searches,
+              u.micros, u.expected, u.created
+       from everchat_usage u join everchat_pick p on p.id = u.pick
+       where ${rest}`,
+      params
+    )
+    return (yield* decodeUsage(rows)).map(({ effort, model, nodeI, nodeL, speed, vendor, ...rest }): UsageRecord => ({
+      ...rest,
+      node: nodeL === null || nodeI === null ? null : [nodeL, nodeI],
+      pick: { vendor, model, effort, speed }
+    }))
+  })
 
 // A turn with its pick and its head. `rest` goes on with ` and ...` or
 // ` order by ...`; the chat is the first parameter.
@@ -903,21 +937,18 @@ export const reading = (sql: SqlClient.SqlClient, dialect: Dialect, { chat: id, 
       where.push("u.n < ?")
       params.push(filter.before)
     }
-    const rows = yield* sql.unsafe(
-      `select u.n as id, u.served, u.turn, u.node_l as nodeL, u.node_i as nodeI, p.vendor, p.model, p.effort, p.speed,
-              u.request, u.input, u.cache_read as cacheRead, u.cache_write as cacheWrite, u.output, u.searches,
-              u.micros, u.expected, u.created
-       from everchat_usage u join everchat_pick p on p.id = u.pick
-       where ${where.join(" and ")}
-       order by u.n desc limit ?`,
-      [...params, filter.limit ?? 1000]
-    )
-    return (yield* decodeUsage(rows)).map(({ effort, model, nodeI, nodeL, speed, vendor, ...rest }): UsageRecord => ({
-      ...rest,
-      node: nodeL === null || nodeI === null ? null : [nodeL, nodeI],
-      pick: { vendor, model, effort, speed }
-    }))
+    return yield* usageRows(sql, `${where.join(" and ")} order by u.n desc limit ?`, [...params, filter.limit ?? 1000])
   }, failed("usage"))
+
+  const usageAfter = Effect.fn("Store.usageAfter")(function*(after: number, limit: number) {
+    if (!Number.isSafeInteger(after) || after < 0) {
+      return yield* Effect.die(new Error(`usageAfter: after must be an integer from 0, and it is ${after}`))
+    }
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      return yield* Effect.die(new Error(`usageAfter: limit must be an integer from 1 to 1000, and it is ${limit}`))
+    }
+    return yield* usageRows(sql, "u.chat = ? and u.n > ? order by u.n limit ?", [id, after, limit])
+  }, failed("usageAfter"))
 
   const usageTotals = Effect.gen(function*() {
     return [...(yield* decodeUsageTotals(
@@ -981,6 +1012,7 @@ export const reading = (sql: SqlClient.SqlClient, dialect: Dialect, { chat: id, 
     unsettledWakes,
     wakesOf,
     usage,
+    usageAfter,
     usageTotals,
     launches,
     endedRunTags,
@@ -1216,19 +1248,28 @@ export const transitionAll = <Row extends { readonly id: number }>(
 // The store
 // ---------
 
-// A new chat of `tenant` (16 bytes), with its first pick: the tenant's row
-// when it is not there (a select, then an insert; never a REPLACE), and the
-// chat's row (its tenant, a new UUIDv4 as 16 bytes, its pick). The database
-// makes the chat's id. Only inside a transaction.
-export const newChat = (sql: SqlClient.SqlClient, dialect: Dialect, tenant: Uint8Array, pick: Pick) =>
+// A new chat of `tenant` with the UUID `uuid` (16 bytes each) and its first
+// pick: the tenant's row when it is not there (a select, then an insert;
+// never a REPLACE), and the chat's row (its tenant, its UUID, its pick). The
+// database makes the chat's id. Another make of the same tenant or chat may
+// commit between two statements (MariaDB): its row is taken as it is. A UUID
+// that is there is a repeat when the chat is this tenant's and has this
+// pick, and gives that chat; else it fails with `ChatTaken`, for another
+// tenant's chat and for another pick alike. Only inside a transaction, which
+// a failure rolls back (the tenant's row and the pick's too).
+export const newChat = (sql: SqlClient.SqlClient, dialect: Dialect, tenant: Uint8Array, uuid: Uint8Array, pick: Pick) =>
   Effect.gen(function*() {
     const created = yield* Clock.currentTimeMillis
     const have = yield* sql<{ id: Uint8Array }>`select id from everchat_tenant where id = ${tenant}`
-    if (have.length === 0) yield* sql`insert into everchat_tenant ${sql.insert({ id: tenant, created })}`
-    const uuid = uuidBytes(crypto.randomUUID())
-    yield* sql`insert into everchat_chat ${sql.insert({ tenant, uuid, pick: yield* dialect.pickOf(sql, pick), created, updated: created })}`
+    if (have.length === 0) yield* inserted(sql`insert into everchat_tenant ${sql.insert({ id: tenant, created })}`)
+    const first = yield* dialect.pickOf(sql, pick)
+    const wrote = yield* inserted(sql`insert into everchat_chat ${sql.insert({ tenant, uuid, pick: first, created, updated: created })}`)
+    if (!wrote) {
+      const same = yield* sql<{ id: number }>`select id from everchat_chat where tenant = ${tenant} and uuid = ${uuid} and pick = ${first}`
+      return same[0] === undefined ? yield* new ChatTaken() : { tenant, chat: same[0].id }
+    }
     const made = yield* find(sql, tenant, uuid)
-    return Option.isSome(made) ? { bound: made.value, uuid: uuidText(uuid) } : yield* Effect.die(new Error("the store made a chat and did not find it"))
+    return Option.isSome(made) ? made.value : yield* Effect.die(new Error("the store made a chat and did not find it"))
   })
 
 // Takes the chat `bound` for a launch: it closes the launch that a crash
@@ -2088,22 +2129,27 @@ export const storeOf = Effect.fnUntraced(function*(sql: SqlClient.SqlClient, dia
 // -------------------------
 
 // The tag `Chats` over the `SqlClient` in the context: a chat is made and
-// found by its tenant and its UUID, and its store and its reads are the
-// ones that the local layers give for the file's chat. With the dialect's
+// found by its tenant and its UUID, which the caller of `make` gives, and
+// its store and its reads are the ones that the local layers give for the
+// file's chat. With the dialect's
 // `beforeWrite`, the make's transaction runs `beforeWrite(sql, null)` as
 // its first statement (lead, ec-9qt2rc, W6): a failure of it writes
 // nothing and fails the make.
 export const chatsOf = (sql: SqlClient.SqlClient, dialect: Dialect) =>
   Chats.of({
-    make: Effect.fn("Chats.make")(function*(givenTenant: string, givenPick: Pick) {
-      const tenant = yield* Inputs.decodeInput(Inputs.Text, "tenant")(givenTenant).pipe(failed("make"))
+    make: Effect.fn("Chats.make")(function*(givenTenant: string, givenChat: string, givenPick: Pick) {
+      const { tenant, chat } = yield* Inputs.decodeInput(Inputs.ChatName, "chat")({ tenant: givenTenant, chat: givenChat }).pipe(failed("make"))
       const pick = yield* Inputs.decodeInput(Pick, "pick")(givenPick).pipe(failed("make"))
       const id = parsed(tenant)
       if (Option.isNone(id)) return yield* new StoreError({ op: "make", cause: new Error("the tenant is no UUID") })
+      const uuid = parsed(chat)
+      if (Option.isNone(uuid)) return yield* new StoreError({ op: "make", cause: new Error("the chat is no UUID") })
       const before = dialect.beforeWrite
-      const make = newChat(sql, dialect, id.value, pick)
-      const made = yield* sql.withTransaction(before === undefined ? make : Effect.andThen(before(sql, null), make)).pipe(failed("make"))
-      return made.uuid
+      const make = newChat(sql, dialect, id.value, uuid.value, pick)
+      yield* sql.withTransaction(before === undefined ? make : Effect.andThen(before(sql, null), make)).pipe(
+        Effect.mapError((cause) => (cause instanceof ChatTaken ? cause : new StoreError({ op: "make", cause })))
+      )
+      return uuidText(uuid.value)
     }),
     store: (givenTenant: string, givenChat: string, launch: LaunchInput) =>
       Effect.flatMap(

@@ -84,30 +84,18 @@
 // bytes only of a UUID (`parsed`, in the shared store).
 
 import { Clock, Context, Effect, FileSystem, Layer, Schema } from "effect"
-import { SqlClient, SqlError } from "effect/sql"
+import { SqlClient, type SqlError } from "effect/sql"
 import { Chats, type Pick, StoreError } from "@everchat/core/store"
-import { chatsOf, type Dialect, only } from "@everchat/sqlite/sql"
+import { chatsOf, type Dialect, inserted, only } from "@everchat/sqlite/sql"
 import { check, type WrongSchema } from "./check.ts"
 import { client, type Options, POOL } from "./client.ts"
 import { type Config, Credentials, type CredentialsFailed } from "./config.ts"
 import { idleOf, Lease, type LeaseMissing, statements, takeLease, type Timing, TIMING } from "./lease.ts"
-import { errnoOf, matched, session, sessionOver, Taken } from "./session.ts"
+import { matched, session, sessionOver, Taken } from "./session.ts"
 import { checkStage, type WrongStage } from "./stage.ts"
 
 // The text after the select of the chat's row that locks it.
 const FOR_UPDATE = " for update"
-
-// A duplicate key (1062), under the driver's class of a unique key's
-// refusal (`UniqueViolation`), which the client keeps.
-const duplicate = (error: SqlError.SqlError) => error.reason._tag === "UniqueViolation" && errnoOf(error) === 1062
-
-// Runs `statement`, an insert: true when it wrote, false when the key was
-// there (1062).
-const inserted = <E, R>(statement: Effect.Effect<unknown, SqlError.SqlError | E, R>) =>
-  statement.pipe(
-    Effect.as(true),
-    Effect.catchIf((error): error is SqlError.SqlError => SqlError.isSqlError(error) && duplicate(error), () => Effect.succeed(false))
-  )
 
 // The id of a pick, read by its four columns.
 const pickRows = (sql: SqlClient.SqlClient, { effort, model, speed, vendor }: Pick) =>

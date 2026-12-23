@@ -15,6 +15,11 @@
 //   names that chat; each launch ended.
 //   The lease is then at epoch 2: the second took it after the first
 //   released it.
+// - A backend with nothing but HTTP and the secret: while the host serves,
+//   it makes a chat for each of two tenants at once, each asked twice; an
+//   access token for its chat sends a message; R12 gives the turn's token
+//   use as the fake vendor told it, to the chat's tenant only; after a
+//   restart the same request gives the same chat, and R12 the same entries.
 // - Two processes on one schema: the second waits for the lease (its line
 //   on the standard error) and serves nothing while the first serves;
 //   after the first is killed (SIGKILL: its launch stays open, and its
@@ -110,7 +115,7 @@ import { session } from "@everchat/mariadb/session"
 import { chatsLayerNoDatabase } from "@everchat/mariadb/store"
 import { PASSWORD, type Server, serverPaths, start, USER, VARIABLE, WAIT_MAX } from "@everchat/mariadb/testing"
 import { make, STAGE } from "@everchat/mariadb/testing/schema"
-import { makeToken } from "@everchat/server/backend"
+import { makeBackendToken, makeToken } from "@everchat/server/backend"
 
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
@@ -285,7 +290,7 @@ for (const server of PATHS) {
     const chatsOf = (at: Place, tenant: string, count: number) =>
       Effect.runPromise(Effect.gen(function*() {
         const chats = yield* Chats
-        return yield* Effect.forEach(Array.from({ length: count }), () => chats.make(tenant, PICK))
+        return yield* Effect.forEach(Array.from({ length: count }), () => chats.make(tenant, crypto.randomUUID(), PICK))
       }).pipe(Effect.provide(chatsLayerNoDatabase.pipe(Layer.provide(UNFENCED), Layer.provide(session({ socket: one().socket, user: USER, password: Redacted.make(PASSWORD), schema: at.name }))))))
 
     const token = (tenant: string, chats: ReadonlyArray<string>) =>
@@ -514,6 +519,57 @@ for (const server of PATHS) {
       // crash; the second took the lease after the first released it.
       expect((await launchesOf(at)).sort()).toEqual(["1 exit", "1 exit", "2 exit", "2 exit"])
       expect(await leaseOf(at)).toBe("2 ended")
+    }, SLOW)
+
+    test("a backend over HTTP: it makes the chats of two new tenants while the host serves, a repeat makes no second one, a tenant cannot take the other's UUID; the token use of a turn is read by its tenant alone, and is the same after a restart", async () => {
+      const at = await place()
+      const [tenantA, tenantB, a, b] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()]
+      const own = async (tenant: string) => ({
+        authorization: "Bearer " + await Effect.runPromise(Effect.orDie(makeBackendToken(Redacted.make(SECRET), { tenant, exp: Math.floor(Date.now() / 1000) + 300 }))),
+        "content-type": "application/json"
+      })
+      const [ownA, ownB] = [await own(tenantA), await own(tenantB)]
+      const makeChat = async (h: Host, headers: Record<string, string>, chat: string) => {
+        const got = await fetch(h.address + "/v1/chats", { method: "POST", headers, body: JSON.stringify({ chat, pick: PICK }) })
+        return [got.status, await got.json()]
+      }
+      const usageOf = async (h: Host, headers: Record<string, string>, chat: string) => {
+        const got = await fetch(h.api + chat + "/usage?after=0", { headers })
+        return got.status === 200 ? ((await got.json()) as { usage: Array<Record<string, unknown>> }).usage : got.status
+      }
+      const first = await host(at)
+      expect(await Promise.all([makeChat(first, ownA, a), makeChat(first, ownA, a), makeChat(first, ownB, b), makeChat(first, ownB, b)])).toEqual([
+        [200, { chat: a }],
+        [200, { chat: a }],
+        [200, { chat: b }],
+        [200, { chat: b }]
+      ])
+      expect((await makeChat(first, ownB, a))[0]).toBe(409)
+      expect((await one().query(`use ${at.name}; select count(*) from everchat_chat`)).trim()).toBe("2")
+      const authA = await token(tenantA, [a])
+      expect((await send(first, a, authA, "hello from A", "key-1")).status).toBe(200)
+      await ended(first, a, authA, 1)
+      const told = await usageOf(first, ownA, a)
+      expect(told).toEqual([{
+        n: 1,
+        served: "turn",
+        turn: 1,
+        pick: PICK,
+        request: null, // the fake vendor gives no id of a request
+        input: 100,
+        cacheRead: 0,
+        cacheWrite: 0,
+        output: 5,
+        searches: 0,
+        created: expect.any(Number)
+      }])
+      expect([await usageOf(first, ownB, b), await usageOf(first, ownB, a), await usageOf(first, { authorization: "Bearer " + authA }, a)]).toEqual([[], 404, 401])
+      expect(await stop(first, "SIGTERM")).toBe(130)
+
+      const second = await host(at)
+      expect(await makeChat(second, ownA, a)).toEqual([200, { chat: a }])
+      expect(await usageOf(second, ownA, a)).toEqual(told)
+      expect(await stop(second, "SIGTERM")).toBe(130)
     }, SLOW)
 
     test("two processes on one schema: the second waits for the lease and serves nothing while the first serves; after the first is killed the second takes it at its end (epoch 2), closes the dead launch as a crash, and its turn's own end comes after the first's", async () => {

@@ -94,6 +94,15 @@
 // `bodyRead`. Their answers are no stream (the page, JSON): the place goes
 // back when the work has ended.
 //
+// The backend's routes, R11 and R12 (`backend`; section 3, "The backend's
+// routes"): the place, the `Host`, the method (R11 `POST`, R12 `GET`; another
+// gets the answer of `none`), the origin (any `Origin` at all gets `403
+// forbidden_origin`, one on the list too: a page of a browser never has the
+// backend's token), the backend's token (`verifyBackendToken`; a failure is
+// the one `401 unauthorized` with its line of the log, as for check 2), then
+// the work under the deadline, with the token's tenant. No answer of theirs
+// has a CORS header, and each is no stream.
+//
 // The gate's log holds the route's name, the status, the error's code and the
 // token check's number: never a query, a header's value, a token or a body.
 
@@ -101,12 +110,12 @@ import { Cause, Clock, Deferred, Effect, Exit, type Fiber, Option, type Redacted
 import { HttpBody, HttpServerRequest, HttpServerResponse } from "effect/http"
 import type { Chats, Reading } from "@everchat/core/store"
 import type { Limits } from "./limits.ts"
-import { type Claims, verifyToken } from "./token.ts"
+import { type Claims, type TokenFailed, verifyBackendToken, verifyToken } from "./token.ts"
 
 // The answers
 // -----------
 
-// The eleven codes of an error (section 4), each with its status and its one
+// The twelve codes of an error (section 4), each with its status and its one
 // fixed sentence. No sentence holds a value of the request.
 export const ERRORS = {
   bad_request: { status: 400, message: "The request is not valid." },
@@ -115,6 +124,7 @@ export const ERRORS = {
   no_chat: { status: 404, message: "This tenant has no chat with this UUID." },
   timeout: { status: 408, message: "The request's body took too long to come." },
   chat_elsewhere: { status: 409, message: "Another process holds this chat." },
+  chat_taken: { status: 409, message: "This UUID is taken: choose another." },
   too_large: { status: 413, message: "The request's body is too large." },
   unsupported_type: { status: 415, message: "This route does not take a body of this type." },
   too_many: { status: 429, message: "Too many requests: try again later." },
@@ -187,6 +197,19 @@ export interface GateOptions {
 export type PageRoute = "R8" | "R9" | "R10"
 
 const PAGE_METHODS: Record<PageRoute, "GET" | "POST"> = { R8: "GET", R9: "POST", R10: "POST" }
+
+// The backend's routes (section 3): R11 a new chat, R12 a chat's token use.
+export type BackendRoute = "R11" | "R12"
+
+const BACKEND_METHODS: Record<BackendRoute, "GET" | "POST"> = { R11: "POST", R12: "GET" }
+
+// What the work of a backend's route gets: the token's tenant, the request,
+// and its body's reader, as `Local.body`.
+export interface Backed {
+  readonly tenant: string
+  readonly request: HttpServerRequest.HttpServerRequest
+  readonly body: (max: number) => Effect.Effect<Uint8Array, Refused>
+}
 
 // What the work of a page's route gets: the request, and its body's reader,
 // which takes at most `max` bytes in at most `bodyRead`; else `Refused`
@@ -302,6 +325,14 @@ export interface Gate {
   readonly local: <E, R>(
     route: PageRoute,
     work: (local: Local) => Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>
+  ) => Effect.Effect<HttpServerResponse.HttpServerResponse, never, R | HttpServerRequest.HttpServerRequest>
+  // R11 and R12: the place, the `Host`, the method (else the answer of
+  // `none`), no `Origin`, the backend's token, then `work`, under the
+  // deadline. It never fails: a `Refused` of the work gives its error answer,
+  // any other failure `500 internal`.
+  readonly backend: <E, R>(
+    route: BackendRoute,
+    work: (backed: Backed) => Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>
   ) => Effect.Effect<HttpServerResponse.HttpServerResponse, never, R | HttpServerRequest.HttpServerRequest>
   // The body of R1: at most `body` bytes, read in at most `bodyRead`; else
   // `Refused` `too_large`, or `timeout` with `close`.
@@ -467,6 +498,19 @@ export const makeGate = (options: GateOptions): Gate => {
     return { state, within, giveBack, release, leave, again }
   }
 
+  // Check 2: the token of the header `Authorization`, by `verify` at the
+  // time of Effect's `Clock`; the failure has the check's number.
+  const authorized = <A>(
+    request: HttpServerRequest.HttpServerRequest,
+    verify: (secret: Redacted.Redacted<Uint8Array>, token: string, now: number) => Effect.Effect<A, TokenFailed>
+  ) =>
+    Effect.gen(function*() {
+      const header = BEARER.exec(request.headers["authorization"] ?? "")
+      if (header === null) return yield* new Unauthorized({ check: 1 })
+      const now = yield* Clock.currentTimeMillis
+      return yield* Effect.mapError(verify(secret, header[1] as string, now), (failed) => new Unauthorized({ check: failed.check }))
+    })
+
   // Checks 1 to 3, then the work.
   const checked = <E, R>(
     chat: string | undefined,
@@ -479,10 +523,7 @@ export const makeGate = (options: GateOptions): Gate => {
       // Check 1: the origin.
       if (origin !== undefined && !listed) return yield* new Refused({ code: "forbidden_origin" })
       // Check 2: the token, from the header `Authorization` only.
-      const header = BEARER.exec(request.headers["authorization"] ?? "")
-      if (header === null) return yield* new Unauthorized({ check: 1 })
-      const now = yield* Clock.currentTimeMillis
-      const claims = yield* Effect.mapError(verifyToken(secret, header[1] as string, now), (failed) => new Unauthorized({ check: failed.check }))
+      const claims = yield* authorized(request, verifyToken)
       // Check 3: the chat, in the token, then in the store for its tenant.
       if (chat === undefined || !claims.chats.includes(chat)) return yield* new Refused({ code: "no_chat" })
       const reads = yield* chats.reads(claims.tenant, chat).pipe(
@@ -492,7 +533,7 @@ export const makeGate = (options: GateOptions): Gate => {
     })
 
   // The answer of a work that failed.
-  const failed = (route: Route | "R6" | PageRoute, cause: Cause.Cause<unknown>) => {
+  const failed = (route: Route | "R6" | PageRoute | BackendRoute, cause: Cause.Cause<unknown>) => {
     const error = Option.getOrUndefined(Cause.findErrorOption(cause))
     if (error instanceof Refused) {
       const options: { retryAfter?: number; close?: boolean } = {}
@@ -847,6 +888,31 @@ export const makeGate = (options: GateOptions): Gate => {
 
   const body: Gate["body"] = (request) => bounded(request, limits.body)
 
+  // The answer of a work that gives no stream (R8 to R12), under the
+  // deadline of a request that holds `give`; the place goes back when the
+  // work has ended. Run it in an uninterruptible region, whose `restore` it
+  // takes: the work and its deadline are interruptible.
+  const answered = <E, R>(
+    name: PageRoute | BackendRoute,
+    give: () => void,
+    restore: <A, E1, R1>(effect: Effect.Effect<A, E1, R1>) => Effect.Effect<A, E1, R1>,
+    work: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>,
+    origin: string | undefined,
+    listed: boolean
+  ) => {
+    const held = holding(give)
+    return Effect.gen(function*() {
+      const ended = yield* restore(held.within(work))
+      if (ended._tag === "None") {
+        yield* note({ route: name, status: 503, error: "busy", fault: "deadline" })
+        return finish(errorAnswer("busy", { retryAfter: 1 }), origin, listed)
+      }
+      const exit = ended.value
+      if (Exit.isFailure(exit)) return finish(yield* failed(name, exit.cause), origin, listed)
+      return finish(exit.value, origin, listed)
+    }).pipe(Effect.onExit(() => Effect.sync(held.release)))
+  }
+
   const local: Gate["local"] = (name, work) =>
     Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
       Effect.uninterruptibleMask((restore) =>
@@ -869,19 +935,33 @@ export const makeGate = (options: GateOptions): Gate => {
             give()
             return forbidden(name)
           }
-          const held = holding(give)
-          const given: Local = { request, body: (max) => bounded(request, max) }
-          return Effect.gen(function*() {
-            const ended = yield* restore(held.within(work(given)))
-            if (ended._tag === "None") {
-              yield* note({ route: name, status: 503, error: "busy", fault: "deadline" })
-              return finish(errorAnswer("busy", { retryAfter: 1 }), origin, listed)
-            }
-            const exit = ended.value
-            if (Exit.isFailure(exit)) return finish(yield* failed(name, exit.cause), origin, listed)
-            return finish(exit.value, origin, listed)
-          }).pipe(Effect.onExit(() => Effect.sync(held.release)))
+          return answered(name, give, restore, work({ request, body: (max) => bounded(request, max) }), origin, listed)
         })))
 
-  return { route, none, socket, token, preflight, body, local, inFlight: () => taken, waiting: () => waiting }
+  const backend: Gate["backend"] = (name, work) =>
+    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.suspend(() => {
+          // The place and its give-back are one step, as in `route`. No
+          // answer has a CORS header, whatever the `Origin`.
+          const give = take()
+          if (give === null) return full(name, undefined, false)
+          if (wrongHost(request)) {
+            give()
+            return forbidden(name)
+          }
+          if (request.method !== BACKEND_METHODS[name]) {
+            give()
+            return notFound(name)
+          }
+          if (request.headers["origin"] !== undefined) {
+            give()
+            return forbidden(name)
+          }
+          const checked = Effect.flatMap(authorized(request, verifyBackendToken), ({ tenant }) =>
+            work({ tenant, request, body: (max) => bounded(request, max) }))
+          return answered(name, give, restore, checked, undefined, false)
+        })))
+
+  return { route, none, socket, token, preflight, body, local, backend, inFlight: () => taken, waiting: () => waiting }
 }

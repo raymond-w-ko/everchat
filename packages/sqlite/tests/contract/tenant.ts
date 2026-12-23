@@ -472,7 +472,7 @@ const fill = (store: StoreService, side: Side, file: string, chat: number) =>
 // its other launches. Gives the chat's UUID. A launch that fails is kept in
 // `failures`.
 const build = async (file: string, side: Side) => {
-  const chat = await run(file, Chats.use((chats) => chats.make(side.tenant, side.pick)))
+  const chat = await run(file, Chats.use((chats) => chats.make(side.tenant, crypto.randomUUID(), side.pick)))
   const id = await chatId(file, chat)
   for (let n = 1; n <= side.launches; n++) {
     const exit = await run(file, Effect.exit(Effect.gen(function*() {
@@ -592,6 +592,7 @@ const READS: { readonly [K in keyof Reading]: (reads: Reading) => Calls } = {
     r.usage({ before: 4 }),
     r.usage({ limit: 1 })
   ],
+  usageAfter: (r) => [r.usageAfter(0, 1000), r.usageAfter(1, 1000), r.usageAfter(0, 1), r.usageAfter(1000, 1000)],
   usageTotals: (r) => [r.usageTotals],
   launches: (r) => [r.launches(100), r.launches(1)],
   endedRunTags: (r) => [r.endedRunTags],

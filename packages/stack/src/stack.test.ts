@@ -81,7 +81,7 @@ const hosted = <A, E>(
     const stack = yield* hostedStack({ compactor: COMPACTOR, hub: options.hub ?? 1_024, max: options.max, calls: options.calls, deadline: options.deadline, wire: options.wire, worker: WORKER })
     const open = (tenant: string) =>
       Effect.gen(function*() {
-        const uuid = yield* chats.make(tenant, PICK)
+        const uuid = yield* chats.make(tenant, crypto.randomUUID(), PICK)
         const store = yield* chats.store(tenant, uuid, launchOf())
         const context = yield* Layer.build(stack(store))
         return { uuid, store, context, turns: Context.get(context, Turns) }

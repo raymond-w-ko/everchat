@@ -58,15 +58,10 @@
 // later write. A turn that started runs in the loaded chat's scope, and an
 // end of the caller never stops it.
 //
-// The rate (`count`, "Admission", 8): a fixed window of `saidWindow` that
-// starts at the first message counted, for a chat of a tenant (both: the
-// key is the pair); past `said` in a window, `TooMany` with the whole
-// seconds to the window's end, rounded up, and at least 1 (`429
-// too_many`). The asked pair's window is new, its count 1 from now, when it
-// has ended or when the clock is before its start (the clock stepped back;
-// lead, ec-y11ev, 1). The windows are the host's, not the channel's; a
-// window that has ended, or whose start is after now, leaves the map. The
-// caller counts; `say` does not.
+// The rate (`count`, "Admission", 8): at most `said` in a window of
+// `saidWindow`, for a chat of a tenant (both: the key is the pair; rate.ts);
+// past it, `TooMany` (`429 too_many`). The windows are the host's, not the
+// channel's. The caller counts; `say` does not.
 //
 // The layer's end, in this order: the registry's `stop`, so that no request
 // becomes a client after it (one in its checks, a socket whose `auth` comes
@@ -77,7 +72,7 @@
 // keeps the channels of its registry for it: the registry that it gives
 // notes each channel that it holds.
 
-import { Cause, Clock, Context, Effect, Exit, Fiber, Layer, Redacted, Schema, Semaphore } from "effect"
+import { Cause, Context, Effect, Exit, Fiber, Layer, Redacted, Schema, Semaphore } from "effect"
 import type { Memory } from "@everchat/core/memory"
 import { Chats, type LaunchLive, type NoChat, type Reading, type Store, StoreError } from "@everchat/core/store"
 import type { Sent, Turns } from "@everchat/core/turn"
@@ -85,7 +80,10 @@ import { type Channel, makeRegistry, type Registry } from "./channel.ts"
 import { utf8 } from "./fit.ts"
 import { type Limits, limits as makeLimits, type LimitsRefused } from "./limits.ts"
 import { type LaunchFields, type LoadedChat, type LoadedFull, makeLoader, type StackFailed } from "./loaded.ts"
+import { makeRate, type TooMany } from "./rate.ts"
 import { makeReads, type ReadPlaces } from "./reads.ts"
+
+export { TooMany } from "./rate.ts"
 
 export interface HostOptions {
   // The stack of one loaded chat over its store. It gives the turn loop and
@@ -119,12 +117,6 @@ export class MessageRefused extends Schema.TaggedError<MessageRefused>()("Messag
 // success): the routes answer `503 busy` with `retry-after: 1`.
 export class ChatBusy extends Schema.TaggedError<ChatBusy>()("ChatBusy", {
   at: Schema.Literals(["lock", "work"])
-}) {}
-
-// A message past the rate of its chat: the routes answer `429 too_many`
-// with `retry-after: <seconds>`.
-export class TooMany extends Schema.TaggedError<TooMany>()("TooMany", {
-  seconds: Schema.Number
 }) {}
 
 export type SayError = MessageRefused | ChatBusy | NoChat | LaunchLive | LoadedFull | StoreError | StackFailed
@@ -189,12 +181,6 @@ const within = <A, E>(work: Effect.Effect<A, E>, ms: number): Effect.Effect<With
     }
   })
 
-// One window of the rate: its start, and the messages counted in it.
-interface Window {
-  readonly start: number
-  count: number
-}
-
 const make = (options: HostOptions) =>
   Effect.gen(function*() {
     const limits = yield* makeLimits(options.limits)
@@ -223,42 +209,9 @@ const make = (options: HostOptions) =>
 
     const loader = yield* makeLoader({ stack: options.stack, launch: options.launch, limits, registry })
 
-    // The rate: the windows by the pair, in the order of their start while
-    // the clock does not step back; `latest` is the time of the last count.
-    const windows = new Map<string, Window>()
-    let latest = Number.NEGATIVE_INFINITY
-    // Drops each window that has ended and each whose start is after `now`.
-    // In the order of their start, a window that has neither means that no
-    // later one has: the sweep stops there. After the clock stepped back, the
-    // order may not hold, so it goes through all; what stays then starts at
-    // or before `now`, in order, and the order holds again.
-    const sweep = (now: number) => {
-      const stepped = now < latest
-      latest = now
-      for (const [key, window] of windows) {
-        const live = window.start <= now && now < window.start + limits.saidWindow
-        if (live && !stepped) break
-        if (!live) windows.delete(key)
-      }
-    }
-    const count = (tenant: string, chat: string) =>
-      Effect.gen(function*() {
-        const now = yield* Clock.currentTimeMillis
-        const key = JSON.stringify([tenant, chat])
-        const window = windows.get(key)
-        let refused: TooMany | undefined
-        if (window === undefined || now < window.start || now >= window.start + limits.saidWindow) {
-          // A new window, from now, at the map's end.
-          windows.delete(key)
-          windows.set(key, { start: now, count: 1 })
-        } else if (window.count >= limits.said) {
-          refused = new TooMany({ seconds: Math.max(1, Math.ceil((window.start + limits.saidWindow - now) / 1000)) })
-        } else {
-          window.count += 1
-        }
-        sweep(now)
-        if (refused !== undefined) return yield* refused
-      })
+    // The rate, by the pair of the tenant and the chat.
+    const rate = makeRate(limits.said, limits.saidWindow)
+    const count = (tenant: string, chat: string) => rate(JSON.stringify([tenant, chat]))
 
     // The work under the lock: the load when the channel has no loaded
     // chat, then the message's log and the start of its turn. Both can be

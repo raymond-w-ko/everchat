@@ -215,7 +215,7 @@ const build = (m: Model, w: World) =>
     )
     const context = yield* Layer.build(layer)
     const host = Context.get(context, Host)
-    const uuid = yield* real.make(TENANT, PICK)
+    const uuid = yield* real.make(TENANT, crypto.randomUUID(), PICK)
     const channel = yield* host.registry.held(TENANT, uuid)
     m.loaded = () => channel.loaded !== undefined
     return { host, real, uuid, channel } satisfies Built

@@ -95,7 +95,7 @@ const served = async (limits: Partial<Limits> = {}): Promise<Served> => {
       yield* Scope.fork(scope, "sequential")
     )
     const port = (Context.get(server, HttpServer.HttpServer).address as { port: number }).port
-    return { port, host: Context.get(context, Host), a1: yield* real.make(TENANT_A, PICK), b1: yield* real.make(TENANT_B, PICK) }
+    return { port, host: Context.get(context, Host), a1: yield* real.make(TENANT_A, crypto.randomUUID(), PICK), b1: yield* real.make(TENANT_B, crypto.randomUUID(), PICK) }
   }).pipe(Effect.provide(capture)))
   return {
     ...built,

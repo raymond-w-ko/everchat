@@ -11,7 +11,7 @@
 // the harness's `withReads`.
 
 import { expect, test } from "bun:test"
-import { Effect, Option } from "effect"
+import { Effect, Exit, Option } from "effect"
 import { TestClock } from "effect/testing"
 import { Reads, type Reading, Store, type Turn, type Wake, type WakeOf } from "@everchat/core/store"
 import { change, type Harness, PICK } from "./harness.ts"
@@ -162,6 +162,18 @@ export const readsCases = (h: Harness) => {
       expect((yield* reads.usage()).map((one) => one.id)).toEqual([5, 4, 3, 2, 1])
       expect((yield* reads.usage({ node: [0, 1] })).length).toBe(0)
       expect((yield* reads.usage({ before: 3, limit: 1 })).map((one) => one.id)).toEqual([2])
+      // From a number on, oldest first: pages that go on from their last
+      // number hold each row one time.
+      const all = yield* reads.usageAfter(0, 1000)
+      expect(all).toEqual((yield* reads.usage()).toReversed())
+      expect(all.map((one) => one.id)).toEqual([1, 2, 3, 4, 5])
+      const paged: Array<number> = []
+      for (let page = yield* reads.usageAfter(0, 2); page.length > 0; page = yield* reads.usageAfter(paged.at(-1)!, 2)) paged.push(...page.map((one) => one.id))
+      expect(paged).toEqual([1, 2, 3, 4, 5])
+      expect(yield* reads.usageAfter(5, 1)).toEqual([])
+      for (const [after, limit] of [[-1, 1], [0.5, 1], [0, 0], [0, 1001]] as const) {
+        expect(Exit.hasDies(yield* Effect.exit(reads.usageAfter(after, limit)))).toBe(true)
+      }
       expect(yield* reads.usageTotals).toEqual([
         { served: "compaction", requests: 3, input: 102, cacheRead: 0, cacheWrite: 0, output: 11 },
         { served: "turn", requests: 2, input: 11, cacheRead: 22, cacheWrite: 33, output: 8 }

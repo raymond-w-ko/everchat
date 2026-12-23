@@ -196,7 +196,7 @@ for (const server of PATHS) {
       const tenant = crypto.randomUUID()
       const got = await Effect.runPromise(Effect.exit(Effect.gen(function*() {
         const chats = yield* Chats
-        const chat = yield* chats.make(tenant, PICK)
+        const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
         const written = yield* Effect.scoped(Effect.gen(function*() {
           const store = yield* chats.store(tenant, chat, LAUNCH)
           // The person's message with the memory's rows and its `accepted`
@@ -272,7 +272,7 @@ for (const server of PATHS) {
       const tenant = crypto.randomUUID()
       const got = await run(name, Effect.gen(function*() {
         const chats = yield* Chats
-        const chat = yield* chats.make(tenant, PICK)
+        const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
         const store = yield* chats.store(tenant, chat, LAUNCH)
         const fiber = (f: number) =>
           Effect.forEach(Array.from({ length: 100 }, (_, k) => k), (k) =>
@@ -340,7 +340,7 @@ for (const server of PATHS) {
     const opened = Effect.gen(function*() {
       const chats = yield* Chats
       const tenant = crypto.randomUUID()
-      const chat = yield* chats.make(tenant, PICK)
+      const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
       return { tenant, chat, store: yield* chats.store(tenant, chat, LAUNCH) }
     })
 
@@ -367,9 +367,9 @@ for (const server of PATHS) {
         )
         const messages = (yield* sql<{ text: string }>`select text from everchat_msg where chat = ${yield* idOf(sql, a.chat)}`).map((row) => row.text)
         const tenant = crypto.randomUUID()
-        const chat = yield* chats.make(tenant, PICK)
+        const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
         const launch = yield* racing(name, ["launch"], FIND, Effect.scoped(Effect.map(chats.store(tenant, chat, { ...LAUNCH, pick: pickOf("launch") }), (store) => store.launch.pick?.model)))
-        const made = yield* racing(name, ["make"], TENANT, Effect.flatMap(chats.make(crypto.randomUUID(), pickOf("make")), (uuid) => Effect.succeed(uuid.length)))
+        const made = yield* racing(name, ["make"], TENANT, Effect.flatMap(chats.make(crypto.randomUUID(), crypto.randomUUID(), pickOf("make")), (uuid) => Effect.succeed(uuid.length)))
         const stores = yield* Effect.forEach(Array.from({ length: 8 }), () => opened)
         const eight = yield* Effect.forEach(stores, ({ store }) =>
           Effect.exit(Effect.andThen(store.commit(change({ usage: [usageOf("eight")] })), Effect.map(store.usage(), (rows) => rows.map((row) => row.pick.model)))), {
@@ -423,7 +423,7 @@ for (const server of PATHS) {
       const at = { created: 1, updated: 1 }
       const got = await run(name, Effect.gen(function*() {
         const sql = yield* SqlClient.SqlClient
-        const chat = yield* idOf(sql, yield* (yield* Chats).make(tenant, PICK))
+        const chat = yield* idOf(sql, yield* (yield* Chats).make(tenant, crypto.randomUUID(), PICK))
         const first: Array<string> = []
         const second: Array<string> = []
         const third: Array<string> = []
@@ -482,7 +482,7 @@ for (const server of PATHS) {
       const tenant = crypto.randomUUID()
       const got = await run(name, Effect.gen(function*() {
         const chats = yield* Chats
-        const reads = yield* chats.reads(tenant, yield* chats.make(tenant, PICK))
+        const reads = yield* chats.reads(tenant, yield* chats.make(tenant, crypto.randomUUID(), PICK))
         return yield* Effect.exit(reads.version)
       }))
       expect(Exit.isSuccess(got)).toBe(true)
@@ -496,7 +496,7 @@ for (const server of PATHS) {
       const asked: Array<number> = []
       const got = await run(name, Effect.gen(function*() {
         const chats = yield* Chats
-        const chat = yield* chats.make(tenant, PICK)
+        const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
         // The first launch's scope is never closed: its launch stays open.
         const left = yield* Scope.make()
         const first = yield* chats.store(tenant, chat, { ...LAUNCH, pid: process.pid }).pipe(Effect.provideService(Scope.Scope, left))
@@ -520,7 +520,7 @@ for (const server of PATHS) {
       const got = await run(name, Effect.gen(function*() {
         const sql = yield* SqlClient.SqlClient
         const chats = yield* Chats
-        const chat = yield* chats.make(tenant, PICK)
+        const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
         const id = yield* idOf(sql, chat)
         const store = yield* chats.store(tenant, chat, LAUNCH)
         yield* Effect.promise(() => one().query(`use ${name}; delete from everchat_chat where id = ${id}`))
@@ -541,13 +541,44 @@ for (const server of PATHS) {
       expect(got.value.counts).toEqual({ msg: 0, view: 0, event: 0, chat: 0 })
     }, SLOW)
 
+    test("a make's race: another connection commits the tenant's row, or the tenant and the chat, just before the make's insert of the tenant: the make passes with those rows, and with another tenant's chat of that UUID it fails with ChatTaken and leaves no tenant", async () => {
+      const name = await schema()
+      const hex = (uuid: string) => `unhex('${uuid.replaceAll("-", "")}')`
+      // A make of `chat` for `tenant`, with `query` run by the root, and
+      // committed, just before its insert of the tenant.
+      const make = async (tenant: string, chat: string, query: string) => {
+        let put = 0
+        const hook: Statement.Transformer = (self) =>
+          Effect.gen(function*() {
+            if (flat(self.compile()[0]).startsWith("insert into everchat_tenant")) {
+              put += 1
+              yield* Effect.promise(() => one().query(`use ${name}; ${query}`))
+            }
+            return self
+          })
+        const exit = await run(name, Effect.provideService(Effect.flatMap(Chats, (chats) => chats.make(tenant, chat, PICK)), Statement.CurrentTransformer, hook))
+        return [put, ended(exit)]
+      }
+      const insertTenant = (tenant: string) => `insert into everchat_tenant (id, created) values (${hex(tenant)}, 1);`
+      const insertChat = (tenant: string, chat: string) =>
+        `insert into everchat_chat (tenant, uuid, pick, created, updated) select ${hex(tenant)}, ${hex(chat)}, id, 1, 1 from everchat_pick where model = '${PICK.model}';`
+      const [a, b, c, d] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()]
+      const [one1, two, three] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()]
+      expect(await make(a, one1, insertTenant(a))).toEqual([1, `ok "${one1}"`])
+      expect(await make(b, two, insertTenant(b) + insertChat(b, two))).toEqual([1, `ok "${two}"`])
+      expect(await make(c, three, insertTenant(d) + insertChat(d, three))).toEqual([1, "fail ChatTaken"])
+      const rows = await lines(name, "select lower(hex(t.id)), lower(hex(c.uuid)), c.created = 1 from everchat_tenant t left join everchat_chat c on c.tenant = t.id")
+      const plain = (uuid: string) => uuid.replaceAll("-", "")
+      expect(rows.sort()).toEqual([`${plain(a)}\t${plain(one1)}\t0`, `${plain(b)}\t${plain(two)}\t1`, `${plain(d)}\t${plain(three)}\t1`].sort())
+    }, SLOW)
+
     test("beforeWrite: the lease's fence is the first statement of each of three writes and of Chats.make, once, then the chat's lock, once; they are the two locking reads of each; a transition is a plain select and an update by the key of the changed columns; Chats.make locks no chat", async () => {
       const name = await schema()
       const tenant = crypto.randomUUID()
       const got = await run(name, Effect.gen(function*() {
         const chats = yield* Chats
         const madeTrace: Array<string> = []
-        const chat = yield* chats.make(tenant, PICK).pipe(Effect.provideService(Statement.CurrentTransformer, tracing(madeTrace)))
+        const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK).pipe(Effect.provideService(Statement.CurrentTransformer, tracing(madeTrace)))
         const store = yield* chats.store(tenant, chat, LAUNCH)
         const traces: Array<Array<string>> = [[], [], []]
         yield* store.setDraft("a draft").pipe(Effect.provideService(Statement.CurrentTransformer, tracing(traces[0]!)))
@@ -582,13 +613,13 @@ for (const server of PATHS) {
       const got = await run(name, Effect.gen(function*() {
         const sql = yield* SqlClient.SqlClient
         const chats = yield* Chats
-        const chat = yield* chats.make(tenant, PICK)
+        const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
         const count = Effect.map(sql<{ tenants: number; chats: number }>`select (select count(*) from everchat_tenant) as tenants, (select count(*) from everchat_chat) as chats`, (rows) => rows[0])
         const before = yield* count
         const outcomes: Array<[string, string, string]> = []
         for (const bad of ["0123abcd", "", "0".repeat(33)]) {
           outcomes.push([
-            ended(yield* Effect.exit(chats.make(bad, PICK))),
+            ended(yield* Effect.exit(chats.make(bad, crypto.randomUUID(), PICK))),
             ended(yield* Effect.exit(Effect.scoped(chats.store(bad, chat, LAUNCH)))),
             ended(yield* Effect.exit(chats.reads(bad, chat)))
           ])
@@ -612,7 +643,7 @@ for (const server of PATHS) {
         const got = await run(name, Effect.gen(function*() {
           const sql = yield* SqlClient.SqlClient
           const chats = yield* Chats
-          const chat = yield* chats.make(tenant, PICK)
+          const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
           const id = yield* idOf(sql, chat)
           const store = yield* chats.store(tenant, chat, LAUNCH)
           yield* putView(store, { name: "chat", parts: [[0, 0]], batch: false })
@@ -666,7 +697,7 @@ for (const server of PATHS) {
       const got = await run(name, Effect.gen(function*() {
         const chats = yield* Chats
         const sql = yield* SqlClient.SqlClient
-        const chat = yield* chats.make(tenant, PICK)
+        const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
         const store = yield* chats.store(tenant, chat, LAUNCH)
         const { turn } = yield* store.beginTurn({ head: "{}" }, 0)
         const program = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "return 1" })
@@ -704,7 +735,7 @@ for (const server of PATHS) {
         // once-only. The tell's note and the fire's message and turn are
         // written with their act, in its commit.
         const ready = Effect.gen(function*() {
-          const chat = yield* chats.make(tenant, PICK)
+          const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
           const store = yield* chats.store(tenant, chat, LAUNCH)
           const { turn } = yield* store.beginTurn({ head: "{}" }, 0)
           const program = yield* store.startCall({ turn: turn.id, vendorId: "call_1", fn: "run", input: "return 1" })
@@ -746,7 +777,7 @@ for (const server of PATHS) {
       const got = await run(name, Effect.gen(function*() {
         const sql = yield* SqlClient.SqlClient
         const chats = yield* Chats
-        const chat = yield* chats.make(tenant, PICK)
+        const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
         const id = yield* idOf(sql, chat)
         const rounds: Array<{ readonly outcomes: ReadonlyArray<string>; readonly open: number }> = []
         for (let round = 0; round < 5; round++) {

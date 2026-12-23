@@ -33,27 +33,16 @@
 // whose transaction was done stays logged; its key gives its numbers again.
 
 import { Effect } from "effect"
+import { bodyFields, isJson } from "./body.ts"
 import { Host } from "./host.ts"
 import { type Found, type Gate, jsonAnswer, Refused } from "./http.ts"
-
-// `application/json`, and at most a parameter `charset=utf-8`.
-const JSON_TYPE = /^application\/json\s*(?:;\s*charset\s*=\s*(?:utf-8|"utf-8")\s*)?$/i
 
 // A key: 1 to `most` bytes of visible ASCII.
 const keyIsValid = (key: string, most: number): boolean => key.length >= 1 && key.length <= most && /^[\x21-\x7e]+$/.test(key)
 
 // The text of a body of the form `{"text": <string>}`, else undefined.
 const textOf = (body: Uint8Array): string | undefined => {
-  let json: unknown
-  try {
-    json = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body))
-  } catch {
-    return undefined
-  }
-  if (typeof json !== "object" || json === null || Array.isArray(json)) return undefined
-  const keys = Object.keys(json)
-  if (keys.length !== 1 || keys[0] !== "text") return undefined
-  const text = (json as { readonly text: unknown }).text
+  const text = bodyFields(body, ["text"])?.text
   return typeof text === "string" ? text : undefined
 }
 
@@ -65,7 +54,7 @@ export const messageWork = (gate: Gate, host: typeof Host.Service) => (found: Fo
   Effect.gen(function*() {
     const { request, tenant, chat } = found
     yield* host.count(tenant, chat).pipe(Effect.catchTag("TooMany", (error) => refuse("too_many", error.seconds)))
-    if (!JSON_TYPE.test(request.headers["content-type"] ?? "")) return yield* refuse("unsupported_type")
+    if (!isJson(request)) return yield* refuse("unsupported_type")
     const key = request.headers["idempotency-key"]
     if (key !== undefined && !keyIsValid(key, host.limits.key)) return yield* refuse("bad_request")
     const text = textOf(yield* gate.body(request))

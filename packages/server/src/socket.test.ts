@@ -153,9 +153,9 @@ const rigOf = (file: string, limits: Partial<Limits> = {}, w: World = world(), o
     )
     const host = Context.get(yield* Layer.buildWithScope(layer, scope), Host)
     const gate = makeGate({ secret: SECRET, origins: [ORIGIN], limits: host.limits, chats })
-    const a1 = yield* real.make(TENANT_A, PICK)
-    const a2 = yield* real.make(TENANT_A, PICK)
-    const b1 = yield* real.make(TENANT_B, PICK)
+    const a1 = yield* real.make(TENANT_A, crypto.randomUUID(), PICK)
+    const a2 = yield* real.make(TENANT_A, crypto.randomUUID(), PICK)
+    const b1 = yield* real.make(TENANT_B, crypto.randomUUID(), PICK)
     // The registry's object is the one that the routes use: count its holds.
     const holds = { count: 0 }
     const registry = host.registry as { held: typeof host.registry.held; hold: typeof host.registry.hold }
@@ -1338,7 +1338,7 @@ const serveHost = async (limits: Partial<Limits> = {}, websocket: BunHttpServer.
       Effect.provide(server)
     )
     const port = (Context.get(server, HttpServer.HttpServer).address as { port: number }).port
-    const a1 = yield* real.make(TENANT_A, PICK)
+    const a1 = yield* real.make(TENANT_A, crypto.randomUUID(), PICK)
     const token = yield* Effect.orDie(makeToken(SECRET, { tenant: TENANT_A, chats: [a1], exp: Math.floor(Date.now() / 1000) + 600 }))
     return { host, gate, port, a1, token }
   }))

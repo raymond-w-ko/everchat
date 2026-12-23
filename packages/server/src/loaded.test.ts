@@ -146,7 +146,7 @@ const unload = (s: Setup, channel: Channel<LoadedChat>) => Semaphore.withPermit(
 // A new chat of `tenant`, and its channel, held until the case ends.
 const chatOf = (s: Setup, tenant = TENANT_A) =>
   Effect.gen(function*() {
-    const uuid = yield* s.real.make(tenant, PICK)
+    const uuid = yield* s.real.make(tenant, crypto.randomUUID(), PICK)
     const channel = yield* s.registry.held(tenant, uuid)
     return { uuid, channel }
   })
@@ -497,7 +497,7 @@ test("the unload ends the launch row; the client stays a client of its channel, 
     Effect.gen(function*() {
       const w = world()
       const s = yield* setup(w)
-      const uuid = yield* s.real.make(TENANT_A, PICK)
+      const uuid = yield* s.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const scope = yield* Scope.make()
       const channel = yield* Scope.provide(scope)(s.registry.held(TENANT_A, uuid))
       const client = yield* joined(channel, 0)
@@ -695,7 +695,7 @@ test("an event over entry that cannot be cut, in the listener's read, ends the c
       // The events are written by another loader, on a channel of its own.
       const writer = yield* setup(w, limits)
       const s = yield* setup(w, limits)
-      const uuid = yield* s.real.make(TENANT_A, PICK)
+      const uuid = yield* s.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const channel = yield* s.registry.held(TENANT_A, uuid)
       const below = yield* joined(channel, 0)
       const above = yield* joined(channel, 1)
@@ -751,7 +751,7 @@ test("the tenant boundary: a channel of tenant A with the UUID of tenant B's cha
     Effect.gen(function*() {
       const w = world()
       const s = yield* setup(w)
-      yield* s.real.make(TENANT_A, PICK)
+      yield* s.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const b = yield* chatOf(s, TENANT_B)
       yield* load(s, b.channel)
       yield* sayAll(w, "a message of B")

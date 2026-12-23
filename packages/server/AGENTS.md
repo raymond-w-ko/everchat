@@ -7,15 +7,18 @@ The root `AGENTS.md` holds the rules for every file.
   the database by its tenant and its UUID, with the stack that its caller
   gives, and serves it over HTTP and WebSocket. Its entries: `.`
   (`packages/server/src/index.ts`), `./token`
-  (`packages/server/src/token.ts`: `makeToken` and `verifyToken`), and
-  `./backend` (`packages/server/src/backend.ts`: `makeTenant`, `makeChat`,
-  and `makeToken` again). The `.` entry gives each name of `host.ts`
+  (`packages/server/src/token.ts`: `makeToken` and `verifyToken`, and the
+  same two for the backend's token, `makeBackendToken` and
+  `verifyBackendToken`), and `./backend` (`packages/server/src/backend.ts`:
+  `makeTenant`, `makeBackendToken`, and `makeToken` again; it makes no
+  chat, which a backend asks for by R11). The `.` entry gives each name of `host.ts`
   (`Host` and `Host.layer`, with the message in under a channel's lock,
   `HostOptions` and the errors of a message in), `serve(options, local?)`,
-  the layer that serves the routes R1 to R7 over the `HttpServer` of its
-  context, and with its option `local` (`LocalOptions`: the start value, the
+  the layer that serves the routes R1 to R7 and the backend's, R11 and R12,
+  over the `HttpServer` of its context, and with its option `local` (`LocalOptions`: the start value, the
   local tenant, the pick of a new chat and the one value of `Host`) the
-  page's routes R8 to R10 too and the gate's check of `Host`, with
+  page's routes R8 to R10 in place of the backend's and the gate's check of
+  `Host`, with
   `LocalRefused`, its error at the start; and `serverOptions(limits)`, the
   numbers of that server.
 - The modules of the host, one line each:
@@ -27,7 +30,8 @@ The root `AGENTS.md` holds the rules for every file.
     messages in, and a message in under the channel's lock.
   - `packages/server/src/http.ts`: the gate of the routes: the place, the
     method, the checks of origin, token and chat, the deadline, the
-    preflight (R7) and the answer of no route.
+    preflight (R7), the backend's routes (`backend`) and the answer of no
+    route.
   - `packages/server/src/history.ts`: R2, the snapshot, and R3, older
     messages.
   - `packages/server/src/post.ts`: R1, a message in.
@@ -36,6 +40,13 @@ The root `AGENTS.md` holds the rules for every file.
   - `packages/server/src/socket.ts`: R6, the WebSocket.
   - `packages/server/src/page.ts`: R8 to R10, the local command's page with
     its policy, a new chat and a token, under the start value.
+  - `packages/server/src/newchat.ts`: R11, a new chat for the backend.
+  - `packages/server/src/usage.ts`: R12, the token use of a chat for the
+    backend.
+  - `packages/server/src/rate.ts`: the one rule of the rates, a fixed window
+    for each key: a chat's messages in, and a tenant's new chats.
+  - `packages/server/src/body.ts`: the form of a JSON body, for each route
+    that takes one.
   - `packages/server/src/client.html`: the page, the reference client, one
     file with its style and its one script, served by R8.
   - `packages/server/src/serve.ts`: `serve`, the routes by their paths and

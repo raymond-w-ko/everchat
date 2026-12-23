@@ -23,7 +23,7 @@ import { chatsLayer } from "@everchat/sqlite/bun"
 import { Host, serve, serverOptions } from "./index.ts"
 import type { Limits } from "./limits.ts"
 import { wantsStream } from "./serve.ts"
-import { makeToken } from "./token.ts"
+import { makeBackendToken, makeToken } from "./token.ts"
 
 const LAUNCH = { pid: process.pid, host: "test-host", cwd: "/work", version: "0.0.0-test" }
 const SECRET = Redacted.make(Uint8Array.from({ length: 32 }, (_, i) => 7 * i + 1))
@@ -97,8 +97,8 @@ const served = async (limits: Partial<Limits> = {}, text?: string): Promise<Serv
       own
     )
     const port = (Context.get(server, HttpServer.HttpServer).address as { port: number }).port
-    const a1 = yield* real.make(TENANT_A, PICK)
-    const b1 = yield* real.make(TENANT_B, PICK)
+    const a1 = yield* real.make(TENANT_A, crypto.randomUUID(), PICK)
+    const b1 = yield* real.make(TENANT_B, crypto.randomUUID(), PICK)
     return { port, host: Context.get(context, Host), own, a1, b1 }
   }).pipe(Effect.provide(capture)))
   return {
@@ -190,6 +190,33 @@ const dump = (file: string) =>
 
 // The routes
 // ----------
+
+test("the backend's routes over a real server: R11 makes a chat, which an access token then uses; R12 gives the turn's token use; their other methods and other spellings of R11's path are no route, OPTIONS too", async () => {
+  const s = await served()
+  try {
+    const own = await Effect.runPromise(makeBackendToken(SECRET, { tenant: TENANT_A, exp: Math.floor(Date.now() / 1000) + 60 }))
+    const bearer = { authorization: "Bearer " + own }
+    const chat = crypto.randomUUID()
+    const root = s.url.slice(0, -1)
+    const make = () => fetch(root, { method: "POST", headers: { ...bearer, "content-type": "application/json" }, body: JSON.stringify({ chat, pick: PICK }) })
+    for (const answer of [await make(), await make()]) expect([answer.status, await answer.json()]).toEqual([200, { chat }])
+    expect(rows(s.file, "select count(*) as n from everchat_chat")).toEqual([{ n: 3 }])
+    const token = await s.token(TENANT_A, [chat])
+    expect((await post(s, chat, token, "hello there")).status).toBe(200)
+    const poll = (await (await fetch(s.url + chat + "/events?after=3&wait=5", { headers: { authorization: "Bearer " + token } })).json()) as { events: Array<{ type: string }> }
+    expect(poll.events.map((event) => event.type)).toEqual(["end"])
+    const usage = await fetch(s.url + chat + "/usage", { headers: bearer })
+    const told = (await usage.json()) as { usage: Array<Record<string, unknown>> }
+    expect([usage.status, told.usage.map(({ n, served, turn }) => ({ n, served, turn }))]).toEqual([200, [{ n: 1, served: "turn", turn: 1 }]])
+    for (const [method, url] of [["GET", root], ["OPTIONS", root], ["PUT", root], ["POST", root + "/"], ["POST", root + "?x"], ["POST", s.url + chat + "/usage"], ["OPTIONS", s.url + chat + "/usage"]] as const) {
+      const answer = await fetch(url, { method, headers: bearer })
+      expect([method, url.slice(root.length), answer.status]).toEqual([method, url.slice(root.length), url.endsWith("?x") ? 415 : 404])
+      await answer.text()
+    }
+  } finally {
+    await s.close()
+  }
+})
 
 test("each route over a real server: R1 logs a message; R4 (frames), R5 (JSON) and R6 (frames) give its events, each number once; R2 holds the message; R3 its page; R7 gives 204 with its headers for an origin on the list and 403 for another", async () => {
   const s = await served()

@@ -42,7 +42,10 @@ every file, and says why the package is there ("Be modular").
   1, a send after that line is refused and writes nothing, a second
   takes it); the lease lost in the bind (`tests/held.ts`); another stage in
   the database than the config's, or none (code 1 and one line, the lease
-  not taken; after the administrator's update the host serves); a chat, and
+  not taken; after the administrator's update the host serves); a backend with
+  the secret and HTTP only (it makes the chats of two new tenants while the
+  host serves, repeats a request, and reads the token use of a turn, before
+  and after a restart); a chat, and
   a tenant, deleted by the administrator while the host has the chat loaded,
   with a turn in flight and a socket open (`no_chat` and `404`, no row comes
   back, the other chats go on); a port that is

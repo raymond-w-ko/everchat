@@ -311,7 +311,7 @@ test("the frames, byte for byte: the first ping, the events after `after` from t
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* said(b, TENANT_A, chat, "first")
       const before = yield* stored(b, TENANT_A, chat)
       expect(before.length).toBeGreaterThan(2)
@@ -361,7 +361,7 @@ test("a turn that runs while the first read reads: each number once, in order, a
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* said(b, TENANT_A, chat, "first")
       // The first read's first call of the store waits until a turn has run.
       const release = yield* Deferred.make<void>()
@@ -390,7 +390,7 @@ test("a history larger than the buffer reaches a reader that reads, whole and in
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build({ buffer: 8, page: 4 })
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       for (let k = 0; k < 6; k++) yield* said(b, TENANT_A, chat, "message " + k)
       const events = yield* stored(b, TENANT_A, chat)
       expect(events.length).toBe(3 * 8)
@@ -412,7 +412,7 @@ test("the query: no after, -1, 1.5, 17 digits and a text get 400 and make no cli
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* said(b, TENANT_A, chat, "first")
       const events = yield* stored(b, TENANT_A, chat)
       for (const query of ["", "?other=1", "?after", "?after=", "?after=-1", "?after=1.5", "?after=" + "1".repeat(17), "?after=one", "?after=%2B1", "?after=1e2"]) {
@@ -439,7 +439,7 @@ test("an after above seq joins and gets no event at or below it; a second client
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* said(b, TENANT_A, chat, "first")
       const high = (yield* open(yield* b.get(chat, "?after=1000"))).pump()
       const low = (yield* open(yield* b.get(chat, "?after=0"))).pump()
@@ -471,8 +471,8 @@ test("the ping: the first frame, with nothing read before it, for an empty chat 
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const empty = yield* b.real.make(TENANT_A, PICK)
-      const full = yield* b.real.make(TENANT_A, PICK)
+      const empty = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const full = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* said(b, TENANT_A, full, "first")
       const seq = (yield* stored(b, TENANT_A, full)).length
       b.spy.reads.length = 0
@@ -506,7 +506,7 @@ test("no ping while texts wait in the buffer: a stream that nothing pulls for 60
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const opened = yield* open(yield* b.get(chat, "?after=0"))
       yield* until(() => channelOf(b, TENANT_A, chat).clients[0]?.joined === true)
       yield* said(b, TENANT_A, chat, "first")
@@ -548,7 +548,7 @@ for (const due of [1_000, 999]) {
     await run(() =>
       Effect.gen(function*() {
         const b = yield* build({ buffer: 1, page: 1, ping: 1_000 })
-        const chat = yield* b.real.make(TENANT_A, PICK)
+        const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
         const opened = yield* open(yield* b.get(chat, "?after=0"))
         yield* until(() => {
           const client = b.host.registry.find(TENANT_A, chat)?.clients[0]
@@ -614,7 +614,7 @@ test("token: the client ends at the claims' exp, not before, with close token as
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const exp = S + 100
       const read = (yield* open(yield* b.get(chat, "?after=0", { exp }))).pump()
       yield* until(() => framesOf(read).length === 1)
@@ -633,7 +633,7 @@ test("token, with nothing pulled: at the exp the client ends, its hold, its time
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const exp = S + 100
       const opened = yield* open(yield* b.get(chat, "?after=0", { exp }))
       yield* until(() => channelOf(b, TENANT_A, chat).clients[0]?.joined === true)
@@ -658,7 +658,7 @@ test("slow, by a give: a client whose buffer is full ends as slow; with nothing 
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build({ buffer: 8, page: 4 })
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const opened = yield* open(yield* b.get(chat, "?after=0"))
       yield* until(() => channelOf(b, TENANT_A, chat).clients[0]?.joined === true)
       const client = clientOf(b, TENANT_A, chat)
@@ -683,7 +683,7 @@ test("slow, by the first read: no room for a page room ms after its last page en
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build({ buffer: 8, page: 4 })
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       for (let k = 0; k < 3; k++) yield* said(b, TENANT_A, chat, "message " + k)
       // Nothing pulls: a page and the first ping fill the room of a page.
       const opened = yield* open(yield* b.get(chat, "?after=0"))
@@ -716,7 +716,7 @@ test("busy: a first read that waits readsWait for a place of reads ends the clie
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build({ reads: 1 })
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const latch = yield* Deferred.make<void>()
       const holding = yield* Effect.forkChild(b.host.reads.withPlace(Deferred.await(latch)))
       yield* until(() => b.host.reads.taken() === 1)
@@ -742,7 +742,7 @@ test("internal: an event over entry that the fit cannot cut, in the first read, 
     Effect.gen(function*() {
       // The message is written under the default limits; the host's are smaller.
       const b = yield* build({ text: 1_000, entry: 200_000, pageBytes: 200_000, bufferBytes: 400_000 })
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* Effect.scoped(Effect.gen(function*() {
         const store = yield* Effect.orDie(b.real.store(TENANT_A, chat, { ...LAUNCH, runTag: "before" }))
         yield* Effect.orDie(store.commit(change({ messages: [{ kind: "user", text: "\u0001".repeat(60_000) + "SECRET-TEXT" }], event: { _tag: "accepted", turn: null } })))
@@ -764,7 +764,7 @@ test("internal, by cannotGive, with nothing pulled: the hold, the timers and the
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const opened = yield* open(yield* b.get(chat, "?after=0"))
       yield* until(() => channelOf(b, TENANT_A, chat).clients[0]?.joined === true)
       const channel = channelOf(b, TENANT_A, chat)
@@ -785,7 +785,7 @@ test("stop: the host's layer ends each client with stop; read, its last frame is
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const read = (yield* open(yield* b.get(chat, "?after=0"))).pump()
       const quiet = yield* open(yield* b.get(chat, "?after=0"))
       yield* until(() => channelOf(b, TENANT_A, chat).clients.length === 2 && framesOf(read).length === 1)
@@ -809,9 +809,9 @@ test("the bounds: the 2nd client with chatClients 1 and a client past hostClient
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build({ chatClients: 1, hostClients: 2 })
-      const one = yield* b.real.make(TENANT_A, PICK)
-      const two = yield* b.real.make(TENANT_A, PICK)
-      const three = yield* b.real.make(TENANT_A, PICK)
+      const one = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const two = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const three = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const first = (yield* open(yield* b.get(one, "?after=0"))).pump()
       expect(b.gate.inFlight()).toBe(0)
       const refused = yield* open(yield* b.get(one, "?after=0"))
@@ -837,7 +837,7 @@ test("the order of the work: a request keeps its place of requests until it is a
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const channel = yield* b.host.registry.hold(TENANT_A, chat)
       yield* Semaphore.take(channel.giveLock, 1)
       const getting = yield* Effect.forkChild(b.get(chat, "?after=0"))
@@ -865,7 +865,7 @@ test("the 33rd client of a chat gets 503 busy", async () => {
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const reads: Array<Read> = []
       for (let k = 0; k < 32; k++) reads.push((yield* open(yield* b.get(chat, "?after=0"))).pump())
       const refused = yield* open(yield* b.get(chat, "?after=0"))
@@ -887,7 +887,7 @@ test("a client that goes away: the client leaves the channel and nothing is left
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* said(b, TENANT_A, chat, "first")
       const read = (yield* open(yield* b.get(chat, "?after=0"))).pump()
       yield* until(() => framesOf(read).length > 1)
@@ -906,7 +906,7 @@ test("a stream that nothing pulls is ended by abandon at the gate's deadline, an
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       // The answer is not turned into a web stream: nothing starts it.
       const response = yield* b.get(chat, "?after=0")
       const client = clientOf(b, TENANT_A, chat)
@@ -935,7 +935,7 @@ test("admit is one step: the gate's deadline passes while addClient waits for th
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build()
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const channel = yield* b.host.registry.hold(TENANT_A, chat)
       // The fiber of the work: the one that takes the request's hold.
       const registry = b.host.registry as { hold: typeof b.host.registry.hold }
@@ -982,8 +982,8 @@ test("a token of tenant A for a chat of tenant B, named in its chats or not, get
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build()
-      const mine = yield* b.real.make(TENANT_A, PICK)
-      const theirs = yield* b.real.make(TENANT_B, PICK)
+      const mine = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const theirs = yield* b.real.make(TENANT_B, crypto.randomUUID(), PICK)
       yield* said(b, TENANT_B, theirs, "a message of B")
       const state = () => ({ events: rows(file, "select chat, n, type from everchat_event order by chat, n"), launches: rows(file, "select chat, n, ended from everchat_launch order by chat, n") })
       const before = state()
@@ -1015,7 +1015,7 @@ test("over a connection: a reader that stops: each give ends at once, a second r
       run: () => Effect.andThen(Deferred.succeed(started, undefined), Effect.as(Deferred.await(release), { output: "2", failed: false }))
     })
     const b = yield* build({ entry: 400_000, pageBytes: 400_000, bufferBytes: 400_000, buffer: 64, page: 64 }, w)
-    const chat = yield* b.real.make(TENANT_A, PICK)
+    const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
     const server = yield* Layer.build(BunHttpServer.layer({ hostname: "127.0.0.1", port: 0 }))
     yield* Layer.build(HttpRouter.serve(HttpRouter.addAll([
       HttpRouter.route("GET", "/v1/chats/:chat/events", Effect.flatMap(HttpRouter.params, (params) => b.route(params["chat"])))

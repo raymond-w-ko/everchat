@@ -65,8 +65,8 @@ The package's entries:
 | Entry | What it gives | Who uses it |
 | --- | --- | --- |
 | `@everchat/server` (`.`) | `Host` (the service of the loaded chats) and `Host.layer(options)`; `serve(options)`: the layer that serves the routes of section 3 over the `HttpServer` in its context, and gives `Host`; `serverOptions(limits)`: for the limits in use, the numbers of that server (`idleTimeout`, and `websocket`'s `idleTimeout`, `maxPayloadLength`, `closeOnBackpressureLimit` and `backpressureLimit`; section 8, "Limits"). A caller builds its `BunHttpServer` with those numbers and no others (`packages/server/src/index.ts:1-7`; lead, ec-fhomd, rulings 4 and 8) | every build with HTTP: `everchat serve` now, the server build later |
-| `@everchat/server/token` | `makeToken(secret, claims)`, with its error `TokenRefused`, and `verifyToken(secret, token, now)` (section 6) | the host, a backend, the local command |
-| `@everchat/server/backend` | `makeTenant()`, `makeChat(chats, tenant, pick)`, and `makeToken` again (section 6) | a backend in TypeScript; the local command |
+| `@everchat/server/token` | `makeToken(secret, claims)`, with its error `TokenRefused`, and `verifyToken(secret, token, now)`; `makeBackendToken` and `verifyBackendToken`, the same two for the backend's token (section 6) | the host, a backend, the local command |
+| `@everchat/server/backend` | `makeTenant()`, `makeBackendToken(secret, claims)`, and `makeToken` again (section 6) | a backend in TypeScript |
 
 The options of `Host.layer`, as a type:
 
@@ -592,13 +592,17 @@ same JSON shapes (section 4) and the same event numbers. The routes:
 | R5 | `GET /v1/chats/{chat}/events?after={n}&limit={k}&wait={s}` with any other `Accept` | the events after `n`, with no stream |
 | R6 | `GET /v1/chats/{chat}/socket` with `Upgrade: websocket` | the WebSocket |
 | R7 | `OPTIONS` on R1 to R5 | the preflight of a browser on another origin |
+| R11 | `POST /v1/chats` | a new chat; for the backend only |
+| R12 | `GET /v1/chats/{chat}/usage?after={n}&limit={k}` | the token use of a chat; for the backend only |
 
 `{chat}` is the chat's UUID, as text. The local command adds R8 to R10 under its start
-value (section 7). No route takes a token in its address, ever (lead, ec-mxcl, decision
+value (section 7), and does not serve R11 and R12. R11 and R12 are the backend's: they
+take the backend's token (section 6) and no access token, and R1 to R6 take no backend's
+token ("The backend's routes", below). No route takes a token in its address, ever (lead, ec-mxcl, decision
 4); no route lists chats; there is no listener for all chats [Q41]; and the host sends to
 no webhook [Q25, Q40]. **A token's place** (lead, ec-9p347, T3): the host reads a token
-from the header `Authorization` of R1 to R5 and from R6's `auth` frame, and from no other
-place. A header `Authorization` on R6's upgrade is not read: the socket still needs its
+from the header `Authorization` of R1 to R5, R11 and R12 and from R6's `auth` frame, and
+from no other place. A header `Authorization` on R6's upgrade is not read: the socket still needs its
 `auth`. A route reads the query parameters that it names and no other: a token in a query
 is not read, grants nothing and is not refused. The host's diagnostics never hold a query
 or the value of a header. R4 and R6 are clients of the chat's channel (section 2) for as
@@ -643,7 +647,7 @@ is one piece, and a `,` or a `;q=0` in it ends nothing:
 (`packages/server/src/serve.ts:200-247`, `partsOf` and `wantsStream`).
 
 **No route** (lead, ec-1bxkn, 1). A request that is no route, or whose method is not its
-route's (a `HEAD` too, and `OPTIONS` on R6's path), gets `404` with no body. It takes a
+route's (a `HEAD` too, and `OPTIONS` on the path of R6, R11 or R12), gets `404` with no body. It takes a
 place ("Admission", 3), so with every place taken it gets `503 busy`, and it runs no check
 and no work (`packages/server/src/http.ts:714-723`, `none`).
 
@@ -665,7 +669,8 @@ has it: R1 to R5 (`route`) and R8 to R10 (`local`): the place, the `Host`, the m
 then their checks (R8 to R10: the origin, then the work; section 7); R6 (`socket`): the
 place, the `Host`, the method and `Upgrade: websocket`, check 1, then its work; R7
 (`preflight`) and no route (`none`): the place, which goes back at once, then the `Host`,
-then check 1 (R7) or the `404` (no route).
+then check 1 (R7) or the `404` (no route). R11 and R12 (`backend`) have an order of their
+own (below, "The backend's routes").
 
 Each route R1 to R6 runs these checks, in this order, before it reads a body:
 
@@ -709,7 +714,7 @@ D). Each number is a limit of section 8.
    `1009`. The 512 KiB of a frame hold only after `ready`; before it Bun may still hold
    up to `body` of one frame, which the host then closes with `1009` (item 6; lead,
    ec-jbry3, X1). (D2)
-3. **HTTP requests in flight**: every request that Bun gives to the host, R1 to R10 and a
+3. **HTTP requests in flight**: every request that Bun gives to the host, R1 to R12 and a
    request of a path that is no route (R4 until it is a client; R6 until its upgrade, when
    it counts among the sockets of item 2; lead, ec-7bi64, H1): at most 256 for the host. A
    request holds its place from its first line to the end of its answer; R4 to the moment
@@ -804,8 +809,9 @@ D). Each number is a limit of section 8.
 7. **The local routes R9 and R10** have their own limit, not a chat's: R9 at most 10 in a
    minute, R10 at most 60 in a minute, for the host. Each request that passes the start
    value and the checks of `Origin` and `Host` counts, whether it then succeeds or not.
-   (D7)
-8. **One rule for both rates** (messages in for one chat; R9 and R10): a fixed window of
+   (D7) R11 has a limit for each tenant: at most 60 in a minute (`tenantChats`), a repeat
+   too.
+8. **One rule for each rate** (messages in for one chat; R9 and R10; R11): a fixed window of
    60 s that starts at the first request counted. Past the limit, `429 too_many` with
    `retry-after`: the whole seconds to the window's end, rounded up. For messages in, each request
    that passes checks 1 to 3 counts, a repeat of a key too. (D8)
@@ -864,7 +870,7 @@ D). Each number is a limit of section 8.
    | --- | --- | --- |
    | R4, once its stream started | `ping`, between two pings | 15 s |
    | R4 before its stream starts | `request` + `store`, from its head to the stream's head and its first `: ping`: its checks and its step "a client now"; nothing of the store is read before the stream but the checks' (item 10; lead, ec-5njke, 3) | 35 s |
-   | R2, R3, R7, R9, R10 | `request` + `store`, from its head to its answer (item 10) | 35 s |
+   | R2, R3, R7, R9, R10, R11, R12 | `request` + `store`, from its head to its answer (item 10) | 35 s |
    | R1 | `request` + 4 × `store` when its work is a load that is stopped or a log whose write failed (item 10), else `request` + `store` | 50 s |
    | R5 | its read (`request` + `store`), then its `wait`, then its read and answer (`request` + `store`) | 95 s |
    | R6 before its upgrade | `request`: nothing before the upgrade reads the store (item 1) | 30 s |
@@ -918,8 +924,8 @@ D). Each number is a limit of section 8.
     that is stopped or a log whose write failed; and a channel's lock `lock` + `store`,
     25 s, after it was taken, or 40 s in those two cases (O4).
 11. **Reads at one time** (lead, ec-7bi64, G4; ec-12a32, M). A client's own first read (R4,
-    R6), the read of an R5, and the read of messages (R2, R3, and R6's snapshot; lead,
-    ec-x0hhp, U3) take a place of `reads`: at most 16 for the host. No place is held
+    R6), the read of an R5, the read of messages (R2, R3, and R6's snapshot; lead,
+    ec-x0hhp, U3) and the read of R12 take a place of `reads`: at most 16 for the host. No place is held
     across a wait on a client (M2, M5):
     - a first read waits for room in its client's buffer first, with no place held; then
       it takes a place, reads one page, fits it, gives it into that room with no wait, and
@@ -935,11 +941,11 @@ D). Each number is a limit of section 8.
     - a read of messages takes a place for its read of the store and its cut only (U3):
       R2 and R3 hold none while they write their answer, which is the request's, as an
       R5's is; R6's snapshot holds none while it waits for room (section 2, "The host's
-      own frames"; U2).
+      own frames"; U2). R12 takes and gives back its place as R3 does.
 
     The wait for a place is first come, first served: a first read takes its turn again
     for each page, behind the reads that wait (M3). The next one waits for its turn at most
-    30 s, then gets `503 busy` with `retry-after: 1` (R2 to R5) or is closed with `4503`
+    30 s, then gets `503 busy` with `retry-after: 1` (R2 to R5, R12) or is closed with `4503`
     (R6). So the host holds at most 16 reads at one time (first reads, R5's and the reads
     of messages), each with one page after its fit or cut and one call of the store before
     it; for each loaded chat, the same two for the listener's own reads; and one page for
@@ -987,7 +993,8 @@ byte, `access-control-allow-origin` with it and `vary: origin`; for another `Ori
 none, neither; never `access-control-allow-credentials`. An `OPTIONS` gets that answer
 too: it is no preflight (`packages/server/src/serve.ts:249-262`, `busyAnswer`; lead, ec-ajj5m,
 1). In a hosted deployment the list is the backend's web origins; locally it is the
-host's own origin (section 7).
+host's own origin (section 7). R11 and R12 refuse any `Origin`, one on the list too, and
+no answer of theirs has an `access-control-` header.
 
 ### R1: a message in
 
@@ -1267,6 +1274,121 @@ The reason text does not say why a token failed.
    connects again with its last number as `after` (lead, ec-vgn58, A3). With the host's
    rules this does not happen; the rule keeps a client whole if it does.
 
+### The backend's routes
+
+R11 and R12 are for the server of the deployment's owner, the backend, and not for a
+browser (`packages/server/src/http.ts`, `backend`). Each request runs these checks, in
+this order:
+
+1. the place ("Admission", 3), then the method: another method is no route (`404`);
+2. **no `Origin`**: a request with the header `Origin` gets `403 forbidden_origin`, also
+   for an origin on the host's list, and before its token is read. A browser sends
+   `Origin` on such a request from a page, and no page may have the backend's token;
+3. **the backend's token** (section 6, "The backend's token"), in the header
+   `Authorization: Bearer <token>`: any failure is `401 unauthorized`, with no reason. An
+   access token gets this answer too, one for the same tenant and chat too;
+4. the route's own checks, below.
+
+The tenant is the token's. No path, query or body names a tenant. The deadline of a
+request (30 s; "Admission", 10) holds for both. Neither route loads a chat.
+
+`everchat serve` does not serve them: there they are no route (section 7).
+
+### R11: a new chat
+
+`POST /v1/chats` (`packages/server/src/newchat.ts`).
+
+- Headers: `Authorization` with the backend's token, and `Content-Type: application/json`
+  (else `415 unsupported_type`).
+- Body, at most 16,384 bytes (else `413 too_large`):
+
+  ```json
+  {
+    "chat": "<the new chat's UUID>",
+    "pick": {"vendor": "openai", "model": "...", "effort": "medium", "speed": "slow"}
+  }
+  ```
+
+  The backend chooses the UUID: 36 characters, in lower case, a new random one (UUIDv4)
+  for each chat. The four texts of the pick have at least 1 character and at most 64
+  (`vendor`), 128 (`model`), 32 (`effort`) and 32 (`speed`). Another form, or a field more
+  (`tenant` too), is `400 bad_request`.
+- `200`: `{"chat": "<the UUID>"}`. The chat is in the database. The tenant's row is made
+  with its first chat.
+- **The same request again** gives the same answer and makes no second chat, also when
+  the two come at one time, and after a restart of the host. So a backend that got no
+  answer, or a `503` or a `500`, sends the same request again, with the same UUID.
+- **`409 chat_taken`**: the UUID is another chat's. It is one answer for another tenant's
+  chat and for a chat of this tenant with another pick, and it does not say which.
+  Nothing is written. For a new chat, choose a new UUID.
+- The host does not know which models a vendor has. A chat with a wrong pick is made, and
+  its first turn fails. No route changes the pick of a chat.
+- The order after the token: the rate's count, the content type, the body (its read:
+  `408`, `413`), the body's form, then the write. The rate is 60 in a minute for each
+  tenant ("Admission", 7 and 8): `429 too_many` with `retry-after`.
+- The write is one transaction. On MariaDB its first statement is the lease's fence, as in
+  every write (`packages/mariadb/AGENTS.md`): a host that lost the lease makes no chat.
+- Errors: `400`, `401`, `403`, `408 timeout`, `409 chat_taken`, `413`, `415`, `429`,
+  `503 busy`, `500 internal` (the store failed).
+
+### R12: the token use of a chat
+
+`GET /v1/chats/{chat}/usage?after={n}&limit={k}` (`packages/server/src/usage.ts`). It
+gives one entry for each request to a model that gave a reply with its usage: each step
+of a turn, and each compaction, which costs too.
+
+- Headers: `Authorization` with the backend's token.
+- Query: `after` (0 when not given): the entries with a higher number; `limit` (100 when
+  not given): from 1 to 1,000. Each is a whole number in decimal digits, else `400`.
+- `200`:
+
+  ```json
+  {
+    "usage": [
+      {
+        "n": 1,
+        "served": "turn",
+        "turn": 1,
+        "pick": {"vendor": "openai", "model": "...", "effort": "medium", "speed": "slow"},
+        "request": "<the vendor's id of the request>",
+        "input": 1200,
+        "cacheRead": 30720,
+        "cacheWrite": 0,
+        "output": 310,
+        "searches": 0,
+        "created": 1763300000000
+      }
+    ]
+  }
+  ```
+
+  - `n`: the entry's number in its chat.
+  - `served`: what the request was for: `turn`, `compaction` or `goal` (no chat of the
+    host has a goal today).
+  - `turn`: the id of its turn, as in the snapshot; `null` for a compaction.
+  - `pick`: the pick as the request ran. It can differ from the chat's: a compaction has
+    the compactor's pick, and the vendor can answer with another speed.
+  - `request`: the vendor's id of the request, or `null`.
+  - `input`, `cacheRead` and `cacheWrite`: the input tokens that were not in the prompt
+    cache, that were read from it, and that were written to it. No token is in two of
+    them: the whole input is their sum.
+  - `output`: the output tokens. `searches`: the count of the vendor's web searches.
+  - `created`: when the entry was written, in milliseconds since 1970.
+- **No gap and no double.** A chat's numbers run from 1 with no gap, in the order in which
+  the entries are written, and an entry never changes. So a backend keeps the last `n`
+  that it counted for each chat, together with its sums, and asks with it as `after`,
+  until `usage` is empty. An empty list is the end for now. A page with fewer entries than
+  `limit` is no end: an answer has at most `pageBytes` bytes (2 MiB; section 8), and then
+  it ends before the entry that would pass that.
+- **What has no entry.** A request that failed, or that was stopped before its reply
+  ended, and a reply for which the vendor gave no usage. The vendor may have billed such
+  a request, so the sums can be below the vendor's bill. The host gives no prices.
+- When an administrator deletes a chat (`packages/mariadb/AGENTS.md`, "The deletion of a
+  chat or a tenant"), its entries go too: read them before.
+- `404 no_chat`: the token's tenant has no chat with this UUID. Another tenant's chat gets
+  the same answer.
+- Errors: `400`, `401`, `403`, `404`, `500`, `503 busy`.
+
 ## 4. The JSON shapes
 
 One set of shapes serves R1 to R6. Each is the JSON of a type of the core.
@@ -1376,8 +1498,8 @@ and no text.
 ```
 
 `error` is one of: `bad_request`, `unauthorized`, `forbidden_origin`, `no_chat`,
-`chat_elsewhere`, `timeout`, `too_large`, `unsupported_type`, `too_many`, `busy`,
-`internal`.
+`chat_elsewhere`, `chat_taken`, `timeout`, `too_large`, `unsupported_type`, `too_many`,
+`busy`, `internal`.
 `message` is a sentence for a person. It never holds a token, a secret, the text of a
 message, or why a token failed. `internal` says only that the host failed; its cause goes
 to the diagnostics.
@@ -1495,6 +1617,37 @@ second `auth` closes it with `4400` (section 3, R6; T2).
 The host keeps no accounts and knows no persons (`docs/design.md`, "Messages in, events
 out" [Q19, Q33, Q39]): what it knows of who asks is the token's tenant and chats.
 
+### The backend's token
+
+The backend shows this token on R11 and R12. It is a JWT signed with HS256 by the same
+secret, so a backend in any language can make it with a JWT library
+(`packages/server/src/token.ts`, `makeBackendToken`):
+
+- Header: `{"alg": "HS256", "typ": "JWT"}`.
+- Claims, by these exact names:
+  - `use`: the text `backend`. It marks the token as the backend's;
+  - `tenant`: the one tenant that the request is for: its UUID, as text in lower case;
+  - `exp`: the end time, in whole seconds since 1970: after now, and at most 10 minutes
+    after now. Required. 60 seconds is enough for one request, and the backend can make a
+    new token for each;
+  - no `chats`: a token with this claim is refused, whatever its value;
+  - `nbf` is checked as an access token's, and any other claim is ignored.
+- The signature's key is the secret's bytes, not its text in hex. The hosted entry takes
+  the secret as hex (`EVERCHAT_HOST_SECRET`), so a backend that has the hex decodes it
+  first.
+
+```json
+{"use": "backend", "tenant": "6f1f0f0e-3c1b-4a55-9d0f-2f8f5f0c7a11", "exp": 1763300060}
+```
+
+The checks are those of an access token, in the same order, with these claims at the
+check 5 and 10 minutes at the check 6. The two kinds never stand for each other: an access
+token has no `use`, so R11 and R12 answer it with `401`; the backend's token has no
+`chats`, so R1 to R6 refuse it at the check 5, and it opens no chat.
+
+Never give the backend's token to a browser. It can make chats and read the token use of
+its whole tenant.
+
 ### The secret
 
 One secret for the deployment, 32 bytes or more: one shared secret is sufficient at first
@@ -1509,17 +1662,19 @@ its check, `:201`).
 ### The backend's functions
 
 In a hosted deployment the backend makes the chats and the tokens (`docs/design.md`,
-"Messages in, events out" [Q19]). The package gives this as functions, not as routes
-(lead, ec-mxcl, decision 5), in the entry `@everchat/server/backend`:
+"Messages in, events out" [Q19]). It makes the tokens itself, with the secret, and asks
+the host for a chat by R11: a chat is a write, and only the process that holds the lease
+writes. For a backend in TypeScript, the entry `@everchat/server/backend` has these
+functions:
 
 ```ts
 // A new tenant's UUID (a UUIDv4). The tenant's row comes with its first chat.
 makeTenant(): string
-// A new chat of `tenant` with its first pick; its UUID. It is `Chats.make`.
-makeChat(chats: typeof Chats.Service, tenant: string, pick: Pick): Effect.Effect<string, StoreError>
-// A token for `tenant` and `chats`, signed with `secret`, that ends at `exp` (seconds).
+// The backend's token for `tenant`, signed with `secret`, that ends at `exp` (seconds).
+makeBackendToken(secret: Redacted.Redacted<Uint8Array>, claims: { tenant: string; exp: number }): Effect.Effect<string, TokenRefused>
+// An access token for `tenant` and `chats`, signed with `secret`, that ends at `exp` (seconds).
 makeToken(secret: Redacted.Redacted<Uint8Array>, claims: { tenant: string; chats: ReadonlyArray<string>; exp: number }): Effect.Effect<string, TokenRefused>
-// Why `makeToken` made no token.
+// Why `makeToken` or `makeBackendToken` made no token.
 class TokenRefused extends Schema.TaggedError<TokenRefused>()("TokenRefused", {
   reason: Schema.Literals(["chats_empty", "chats_too_many", "chat_twice", "bad_uuid", "exp_not_whole", "exp_past", "exp_far", "too_large"])
 }) {}
@@ -1539,10 +1694,8 @@ The common fault is an `exp` made as `Date.now() / 1000 + 600`, which is a fract
 `Math.floor(Date.now() / 1000) + 600`. The token's bead has the case: `now + 600.5`,
 `NaN`, `Infinity` and `-Infinity` each fail with `exp_not_whole`, and sign nothing.
 
-`Chats.make` makes the tenant's row when it is not there
-(`packages/core/src/store.ts:873-886`). How a hosted deployment's backend reaches these
-functions (a library call, a command, a service of its own) is the server plan's, not this
-page's.
+`makeBackendToken` has the reasons of the tenant and of `exp`, in the same order:
+`bad_uuid`, `exp_not_whole`, `exp_past`, and `exp_far` for more than 10 minutes after now.
 
 ## 7. The local command
 
@@ -1690,8 +1843,8 @@ two routes for the page alone (lead, ec-mxcl, decision 5):
   (another letter case or length too) and `/<start>` with no slash at its end are no
   route: the gate's answer of no route, `404` with no body.
 - **R9**, in this order: the count; its body, when the request has one, read (at most
-  16,384 bytes, `PAGE_BODY`, in at most `bodyRead`, 10 s) and dropped; `makeChat` of the
-  local tenant with the default pick (`packages/server/src/page.ts:245-256`, `chatWork`).
+  16,384 bytes, `PAGE_BODY`, in at most `bodyRead`, 10 s) and dropped; `Chats.make` of the
+  local tenant with a new UUID, which the route makes, and the default pick (`packages/server/src/page.ts:245-256`, `chatWork`).
   A request has no body when it has no stream or a `content-length` of 0, and then
   nothing is read: the page's own R9 posts none (lead, ec-r4yb6, 2; `page.ts:209-210`,
   `hasBody`). A body over the bound gets `413 too_large`, and one that comes too slowly
@@ -1707,6 +1860,10 @@ two routes for the page alone (lead, ec-mxcl, decision 5):
   tenant's gets `404 no_chat`, and no token is made; then the token, with the host's
   secret, the local tenant, the chats and `exp` `TOKEN_LIFE` (600 s) from Effect's
   `Clock`, in whole seconds. A store's failure is `500 internal`.
+- **The backend's routes.** The command does not serve R11 and R12 (section 3, "The
+  backend's routes"): each is no route, `404`. No backend has the command's secret, and
+  the page has R9 for a new chat. To work on a backend, run the hosted entry
+  (`packages/host/AGENTS.md`).
 - **The rates.** R9 at most 10 in a minute and R10 at most 60 in a minute, for the host, by
   the rule of section 3, "Admission", 7 and 8 (`429 too_many` with `retry-after`). Each
   request that passed the gate counts, one that then fails too (a refused body, a store's
@@ -1797,6 +1954,7 @@ events, `text`, `body` and `entry` may rise, not fall ("The checks at start", S1
 | `said` and `saidWindow`: messages in, for one chat | 30 in a window of 60 s (section 3, "Admission", 8) | `429 too_many` with `retry-after`; on a socket, an `error` frame |
 | `newChats` and `newChatsWindow`: R9, for the host | 10 in a window of 60 s ("Admission", 7 and 8) | `429 too_many` with `retry-after` |
 | `newTokens` and `newTokensWindow`: R10, for the host | 60 in a window of 60 s ("Admission", 7 and 8) | `429 too_many` with `retry-after` |
+| `tenantChats` and `tenantChatsWindow`: R11, for one tenant | 60 in a window of 60 s ("Admission", 7 and 8) | `429 too_many` with `retry-after` |
 | `requests`: HTTP requests in flight, for the host | 256 ("Admission", 3); a place counts work, not a connection: it stays taken after its client has gone, until its work has ended ("Admission", 5) | `503 busy` with `retry-after: 1`, before the body is read |
 | `waiting`: sockets that wait for their `auth`, for the host | 256 ("Admission", 2) | `503 busy`, before the upgrade |
 | `bodyRead`: the read of a body | 10 s | `408 timeout`, and the connection closes |
@@ -1804,9 +1962,9 @@ events, `text`, `body` and `entry` may rise, not fall ("The checks at start", S1
 | `hub`: the turn loop's hub of a loaded chat | 1,024 entries; a whole number from 1 to 65,536, since the hub allocates its arrays for its whole capacity when it is made (`PubSub.ts`, effect 4.1.2; a capacity of 2**31 − 1 took 26 GB in a test; lead, ec-9p347; ec-9txv3, ec-tvs01) | the oldest entries are dropped; the listener reads the lost numbered events from the store (section 2, Load, step 3) |
 | `buffer` (entries) and `bufferBytes` (bytes): a client's buffer | 4,096 entries or 8 MiB of JSON, the first reached; the host's own frames to the client count in both (section 2, "The host's own frames"; lead, ec-9p347, T7) | the host ends that client's stream (`slow`) or socket (`4408`); for a socket, Bun's backpressure ends it first, with `1006` ("A slow socket") |
 | `entry`: the JSON of one event or one piece that the host gives | 1 MiB; the host refuses to start with less than the largest whole event that the limits in use allow, or more than `buffer` in bytes ("The checks at start") | a numbered event is cut (`"cut": true`); a piece is dropped ("The bytes of one entry") |
-| `page` (events) and `pageBytes` (bytes): a page of a read from the store; the JSON of a snapshot or of R3's answer | 1,000 events or 2 MiB of JSON after the fit, the first reached: a page is at most `page` bytes, since it closes before the entry that would pass it; a snapshot and R3's answer are at most `page` bytes too (lead, ec-x0hhp, U1); the host refuses to start with less than `entry`, or more than `buffer` in bytes ("The checks at start") | the page ends; the next page is read after it ("Pages"); a snapshot keeps its newest messages, and R3 ends before the message that would pass it |
+| `page` (events) and `pageBytes` (bytes): a page of a read from the store; the JSON of a snapshot, of R3's answer or of R12's | 1,000 events or 2 MiB of JSON after the fit, the first reached: a page is at most `page` bytes, since it closes before the entry that would pass it; a snapshot and R3's answer are at most `page` bytes too (lead, ec-x0hhp, U1); the host refuses to start with less than `entry`, or more than `buffer` in bytes ("The checks at start") | the page ends; the next page is read after it ("Pages"); a snapshot keeps its newest messages, and R3 ends before the message that would pass it |
 | `room`: room for a page in a first read's client's buffer, or for R6's snapshot (lead, ec-x0hhp, U2) | for a first read, 30 s after the last page was given to it, or after the first read started (on R6, when the snapshot frame was put; lead, ec-0r89g, W2); a page given with no entries (the read was at the store's end) gave it nothing, and does not start the 30 s again (ec-2qdid); for R6's snapshot, 30 s after the socket became a client (U2): a rate of one page (2 MiB) in 30 s, about 70 KB/s (0.56 Mbit/s), asked of a client that catches up | the host ends that client (`slow`; `4408`); it keeps what it took and connects again from its number |
-| `reads` and `readsWait`: first reads, reads of R5, and reads of messages (R2, R3, R6's snapshot) at one time, for the host; the longest wait for a place | 16 ("Admission", 11; lead, ec-x0hhp, U3); 30 s | the next waits at most `readsWait`, then `503 busy` with `retry-after: 1`; `4503` |
+| `reads` and `readsWait`: first reads, reads of R5, reads of messages (R2, R3, R6's snapshot) and reads of R12 at one time, for the host; the longest wait for a place | 16 ("Admission", 11; lead, ec-x0hhp, U3); 30 s | the next waits at most `readsWait`, then `503 busy` with `retry-after: 1`; `4503` |
 | `request`: the whole life of a request that holds a place | 30 s ("Admission", 10) | the host asks its work to stop; the place and the holder are free when it has ended, by the sum for the common case `request` + `store` (35 s) after the head, or `request` + 4 × `store` (50 s) for a load that is stopped or a log whose write failed (section 2, "Accepted risks"); then `503 busy` with `retry-after: 1`, or the connection closes when bytes were sent |
 | `lock`: the work under a channel's lock for a message in | 20 s (section 2, "The deadline of the work under the lock") | the host asks it to stop; the lock is free when it has ended, by the sum for the common case `lock` + `store` (25 s) after it was taken, or `lock` + 4 × `store` (40 s) for a load that is stopped or a log whose write failed (section 2, "Accepted risks"); `503 busy` with `retry-after: 1`; on a socket, an `error` frame (`busy`) |
 | `store`: one call of the store, a transaction as one call | 5 s, by the store's own timer (section 9, item 9) | the call fails with a typed fault; a write is rolled back, and nothing is published for it |
@@ -2003,7 +2161,7 @@ for reads:
   before its cut, at most 200 messages (R2's `last` and R3's `to - from`; R6's snapshot
   reads 50), each at most `message` − 50 bytes (180,196: "The messages of an answer"),
   and its cut, at most `page` bytes: `page` + 200 × (`message` − 50) bytes, beside a
-  snapshot's other fields. (b) is `reads` times the larger one. At the defaults a read of
+  snapshot's other fields. A read of R12, at most 1,000 entries, is smaller than both. (b) is `reads` times the larger one. At the defaults a read of
   events is the larger, 41,542,352 bytes against 2,097,152 + 200 × 180,196 = 38,136,352
   bytes, so (b) is 16 × 41,542,352 = 664,677,632 bytes (634 MiB) (lead, ec-x0hhp, U4). `message` does not
   depend on `text` (a page of the log is 30,000 characters at most), and `accepted` does:
@@ -2209,8 +2367,9 @@ or a later bead does, as named.
   `packages/server/src/token.test.ts` holds each: `none`, and HS512 with the same secret.
 - **The bytes of a chat's pick and goal** (lead, ec-x0hhp, U1a): the pick's four texts
   and the goal have no bound in bytes of their own in the store, and a snapshot counts
-  them. No route of the host writes either: a host's chat gets its pick from the
-  backend's `makeChat` or R9's default pick, and no function of a host's chat sets a goal.
+  them. A host's chat gets its pick from R11, which bounds each of its four texts (section
+  3, "R11: a new chat"), or it has R9's default pick, and no function of a host's chat
+  sets a goal.
 - **Two processes of `everchat serve` on one file** (lead, ec-wp0xs, 9): the command does
   not lock its file, and one `everchat serve` for a home is the help's rule (section 7,
   "One process for a home"). The refusal of a live launch holds per chat

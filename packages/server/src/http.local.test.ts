@@ -69,7 +69,7 @@ const scope = Effect.runSync(Scope.make())
 const store = await Effect.runPromise(Layer.buildWithScope(chatsLayer(path.join(home, "chats.db")), scope))
 const sqlChats = Context.get(store, Chats)
 const TENANT = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c"
-const CHAT = await Effect.runPromise(sqlChats.make(TENANT, PICK))
+const CHAT = await Effect.runPromise(sqlChats.make(TENANT, crypto.randomUUID(), PICK))
 afterAll(async () => {
   await Effect.runPromise(Scope.close(scope, Exit.void))
   fs.rmSync(home, { recursive: true, force: true })

@@ -177,6 +177,14 @@ MariaDB (lead, ec-dwjz, R2; the full list is at the head of `sql.ts`):
   is found) and of the transaction of `Chats.make`, and a failure of it
   writes nothing and fails the launch or the make; these two transactions
   are not writes of `writer` (lead, ec-9qt2rc, W6).
+- A chat's race, and its repeat. The caller of `Chats.make` chooses the
+  chat's UUID. An insert of the tenant or of the chat that finds its key
+  taken (`inserted`) ends no transaction: the tenant's row is taken as it
+  is, and the chat is looked for by its tenant, its UUID and its pick.
+  Found, it is the same make again, and the answer is the same; else the
+  make fails with `ChatTaken`, one error for another tenant's chat and for
+  another pick, and the transaction, with the tenant's row and the pick, is
+  rolled back.
 - A pick's race. Two connections that make one new pick at once: the
   dialect's `pickOf` gives both the same row's id, inside a transaction
   too (on MariaDB its session's READ COMMITTED reads the other's commit:

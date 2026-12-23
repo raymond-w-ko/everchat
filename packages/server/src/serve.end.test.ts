@@ -99,7 +99,7 @@ const served = async (limits: Partial<Limits>): Promise<Served> => {
       own
     )
     const port = (Context.get(server, HttpServer.HttpServer).address as { port: number }).port
-    return { port, host: Context.get(context, Host), own, a1: yield* real.make(TENANT_A, PICK), a2: yield* real.make(TENANT_A, PICK), b1: yield* real.make(TENANT_B, PICK) }
+    return { port, host: Context.get(context, Host), own, a1: yield* real.make(TENANT_A, crypto.randomUUID(), PICK), a2: yield* real.make(TENANT_A, crypto.randomUUID(), PICK), b1: yield* real.make(TENANT_B, crypto.randomUUID(), PICK) }
   }).pipe(Effect.provide(capture)))
   const s: Served = {
     port: built.port,

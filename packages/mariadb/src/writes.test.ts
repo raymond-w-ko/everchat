@@ -187,7 +187,7 @@ const PINNED: ReadonlyArray<Pin> = [
   {
     file: "sql.ts",
     text: [
-      "if (have.length === 0) yield* sql`insert into everchat_tenant ${sql.insert({ id: tenant, created })}`"
+      "if (have.length === 0) yield* inserted(sql`insert into everchat_tenant ${sql.insert({ id: tenant, created })}`)"
     ],
     write: "insert",
     table: "everchat_tenant",
@@ -196,7 +196,7 @@ const PINNED: ReadonlyArray<Pin> = [
   {
     file: "sql.ts",
     text: [
-      "yield* sql`insert into everchat_chat ${sql.insert({ tenant, uuid, pick: yield* dialect.pickOf(sql, pick), created, updated: created })}`"
+      "const wrote = yield* inserted(sql`insert into everchat_chat ${sql.insert({ tenant, uuid, pick: first, created, updated: created })}`)"
     ],
     write: "insert",
     table: "everchat_chat",

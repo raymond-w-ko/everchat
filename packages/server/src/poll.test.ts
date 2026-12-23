@@ -78,7 +78,7 @@ const addEvents = (tenant: string, chat: string, count: number, text = (k: numbe
 // A new chat of `tenant` with `count` events.
 const newChat = (tenant: string, count = 0, text?: (k: number) => string) =>
   Effect.runPromise(Effect.gen(function*() {
-    const chat = yield* chats.make(tenant, PICK)
+    const chat = yield* chats.make(tenant, crypto.randomUUID(), PICK)
     if (count > 0) yield* addEvents(tenant, chat, count, text)
     return chat
   }).pipe(Effect.orDie))

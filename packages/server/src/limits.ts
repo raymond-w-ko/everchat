@@ -28,6 +28,8 @@
 // | `newChatsWindow` | 60,000 | ms | R9, for the host: the window |
 // | `newTokens` | 60 | requests | R10, for the host: the count |
 // | `newTokensWindow` | 60,000 | ms | R10, for the host: the window |
+// | `tenantChats` | 60 | requests | R11, for one tenant: the count |
+// | `tenantChatsWindow` | 60,000 | ms | R11, for one tenant: the window |
 // | `requests` | 256 | requests | HTTP requests in flight, for the host |
 // | `waiting` | 256 | sockets | sockets that wait for their `auth`, for the host |
 // | `bodyRead` | 10,000 | ms | the read of a body |
@@ -87,6 +89,8 @@ export interface Limits {
   readonly newChatsWindow: number
   readonly newTokens: number
   readonly newTokensWindow: number
+  readonly tenantChats: number
+  readonly tenantChatsWindow: number
   readonly requests: number
   readonly waiting: number
   readonly bodyRead: number
@@ -130,6 +134,8 @@ export const DEFAULTS: Limits = {
   newChatsWindow: 60_000,
   newTokens: 60,
   newTokensWindow: 60_000,
+  tenantChats: 60,
+  tenantChatsWindow: 60_000,
   requests: 256,
   waiting: 256,
   bodyRead: 10_000,

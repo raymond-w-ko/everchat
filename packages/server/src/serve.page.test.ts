@@ -25,7 +25,7 @@ import { compactor, fakeWire, newFile, PICK, reply } from "@everchat/local/testi
 import { chatsLayer } from "@everchat/sqlite/bun"
 import { ERRORS } from "./http.ts"
 import { type LocalOptions, LocalRefused, serve, serverOptions } from "./index.ts"
-import { makeToken } from "./token.ts"
+import { makeBackendToken, makeToken } from "./token.ts"
 
 const LAUNCH = { pid: process.pid, host: "test-host", cwd: "/work", version: "0.0.0-test" }
 const SECRET = Redacted.make(Uint8Array.from({ length: 32 }, (_, i) => 5 * i + 2))
@@ -94,7 +94,7 @@ const served = async (local: boolean | Partial<LocalOptions> = true): Promise<Se
       ),
       own
     )
-    return { port, own, chat: yield* real.make(TENANT, PICK) }
+    return { port, own, chat: yield* real.make(TENANT, crypto.randomUUID(), PICK) }
   }).pipe(
     Effect.provide(capture),
     // A layer that fails at its start: its scope ends here, with the server.
@@ -262,6 +262,19 @@ test("(f) a wrong Host gets 403 forbidden_origin on R1 to R10 and on a path that
         expect([origin ?? "none", part, answer.status, await answer.text()]).toEqual([origin ?? "none", part, 403, FORBIDDEN])
       }
     }
+  } finally {
+    await s.close()
+  }
+})
+
+test("(g) with the page's routes, the backend's routes R11 and R12 are no route, also for the backend's token", async () => {
+  const s = await served()
+  try {
+    const own = await Effect.runPromise(makeBackendToken(SECRET, { tenant: TENANT, exp: Math.floor(Date.now() / 1000) + 60 }))
+    const headers = { authorization: "Bearer " + own, "content-type": "application/json" }
+    const made = await fetch(s.base + "/v1/chats", { method: "POST", headers, body: JSON.stringify({ chat: crypto.randomUUID(), pick: PICK }) })
+    const usage = await fetch(s.base + "/v1/chats/" + s.chat + "/usage", { headers })
+    expect([made.status, await made.text(), usage.status, await usage.text()]).toEqual([404, "", 404, ""])
   } finally {
     await s.close()
   }

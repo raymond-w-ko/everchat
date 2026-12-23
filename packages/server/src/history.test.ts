@@ -59,7 +59,7 @@ let launches = 0
 const write = <A>(tenant: string, chat: string, f: (store: typeof Store.Service) => Effect.Effect<A, unknown>) =>
   Effect.runPromise(Effect.scoped(Effect.flatMap(chats.store(tenant, chat, { ...LAUNCH, runTag: "run-" + ++launches }), f)))
 
-const newChat = (tenant: string) => Effect.runPromise(chats.make(tenant, PICK))
+const newChat = (tenant: string) => Effect.runPromise(chats.make(tenant, crypto.randomUUID(), PICK))
 const texts = (store: typeof Store.Service, list: ReadonlyArray<string>) => append(store, list.map((text) => ({ kind: "user" as const, text })))
 
 // A's chat of 120 messages and 3 events; A's empty chat; A's chat with a

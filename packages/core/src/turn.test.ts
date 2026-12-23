@@ -633,7 +633,7 @@ test("the same key in a second chat is a new message there, and each chat keeps 
   const file = newFile()
   const tenant = "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a"
   const made = await Effect.runPromise(
-    Effect.scoped(Chats.use((chats) => Effect.all([chats.make(tenant, PICK), chats.make(tenant, PICK)]))).pipe(Effect.provide(chatsLayer(file)))
+    Effect.scoped(Chats.use((chats) => Effect.all([chats.make(tenant, crypto.randomUUID(), PICK), chats.make(tenant, crypto.randomUUID(), PICK)]))).pipe(Effect.provide(chatsLayer(file)))
   )
   const base = (chat: string) =>
     Layer.effect(Store, Effect.orDie(Chats.use((chats) => chats.store(tenant, chat, options().launch)))).pipe(Layer.provide(chatsLayer(file)), Layer.orDie)

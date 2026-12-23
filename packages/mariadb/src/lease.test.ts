@@ -453,14 +453,14 @@ for (const server of PATHS) {
       const tenant = crypto.randomUUID()
       const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
         const a = yield* holder(name)
-        const chat = yield* a.chats.make(tenant, PICK)
+        const chat = yield* a.chats.make(tenant, crypto.randomUUID(), PICK)
         const store = yield* a.chats.store(tenant, chat, LAUNCH)
         yield* store.setDraft("before")
         const root = yield* rootOf(name)
         yield* root`update everchat_lease set until = 0 where id = 1`
         const b = yield* holder(name)
         const write = told(yield* Effect.flip(store.setDraft("after")))
-        const make = told(yield* Effect.flip(a.chats.make(tenant, PICK)))
+        const make = told(yield* Effect.flip(a.chats.make(tenant, crypto.randomUUID(), PICK)))
         const lost = told(yield* Effect.flip(a.lease.lost))
         return { a: a.lease.epoch, b: b.lease.epoch, write, make, lost }
       })))
@@ -481,7 +481,7 @@ for (const server of PATHS) {
       const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
         // A's holding ends by its time (`SHORT`), with no renew in the case.
         const a = yield* holder(name, SHORT)
-        const chat = yield* a.chats.make(tenant, PICK)
+        const chat = yield* a.chats.make(tenant, crypto.randomUUID(), PICK)
         const store = yield* a.chats.store(tenant, chat, LAUNCH)
         const root = yield* rootOf(name)
         const order: Array<string> = []
@@ -596,8 +596,8 @@ for (const server of PATHS) {
       const tenant = crypto.randomUUID()
       const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
         const a = yield* holder(name)
-        const first = yield* a.chats.make(tenant, PICK)
-        const second = yield* a.chats.make(tenant, PICK)
+        const first = yield* a.chats.make(tenant, crypto.randomUUID(), PICK)
+        const second = yield* a.chats.make(tenant, crypto.randomUUID(), PICK)
         const one = yield* a.chats.store(tenant, first, LAUNCH)
         const two = yield* a.chats.store(tenant, second, LAUNCH)
         const root = yield* rootOf(name)
@@ -624,7 +624,7 @@ for (const server of PATHS) {
         const sql = yield* client(name)
         const held = yield* holding("owner-a", 1)
         const chats = chatsOf(sql, mariadbDialect(held.lease))
-        return told(yield* Effect.flip(chats.make(crypto.randomUUID(), PICK)))
+        return told(yield* Effect.flip(chats.make(crypto.randomUUID(), crypto.randomUUID(), PICK)))
       })))
       expect(got).toBe("StoreError make: StoreError lease: LeaseLost fence")
       expect((await one().query(`use ${name}; select count(*) from everchat_chat`)).trim()).toBe("0")

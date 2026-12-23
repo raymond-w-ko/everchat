@@ -108,6 +108,7 @@ flowchart LR
   subgraph hosted [Hosted]
     browser[Browser] -->|HTTP or WebSocket, with a token| hp[EverChat host]
     backend[Company's backend] -->|gives a token| browser
+    backend -->|makes chats, reads token use| hp
     hp --> maria[(MariaDB)]
     next[Next host in a deploy] -.->|waits for the lease| maria
   end
@@ -162,10 +163,11 @@ breaks these borders.
 
 - **Works:** the memory, turns, code mode, the terminal, reminders, approval
   of a call in the terminal, the web page for development, and the hosted
-  process on MariaDB with its lease.
+  process on MariaDB with its lease, where a backend makes chats and reads
+  their token use over HTTP.
 - **Not built yet:**
-  - in a hosted deployment: a way for the backend to make a chat, functions
-    of the company's own, and approval of a call;
+  - in a hosted deployment: functions of the company's own, and approval of
+    a call;
   - subagents, hooks, images, Anthropic's API, and the Cloudflare build.
 - **Not done yet:** a first real deployment.
 

@@ -229,7 +229,7 @@ test("limits with key 129 fail the layer with LimitsRefused that names key: no c
   await run((file) =>
     Effect.gen(function*() {
       const lines: Array<string> = []
-      const uuid = yield* (yield* Chats).make(TENANT_A, PICK)
+      const uuid = yield* (yield* Chats).make(TENANT_A, crypto.randomUUID(), PICK)
       const error = yield* Effect.flip(logged(build(world(), { limits: { key: 129 } }), lines))
       expect(error).toBeInstanceOf(LimitsRefused)
       expect({ limits: (error as LimitsRefused).limits, rule: (error as LimitsRefused).rule }).toEqual({
@@ -260,7 +260,7 @@ test("a first message loads the chat and gives its accepted number and its pages
         run: () => Effect.as(Deferred.await(release), { output: "2", failed: false })
       })
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const sent = yield* b.host.say(TENANT_A, uuid, "hello", null)
       expect({ accepted: sent.accepted, repeat: sent.repeat, pages: sent.messages.map((m) => [m.i, m.kind, m.text]) }).toEqual({
         accepted: 1,
@@ -292,7 +292,7 @@ test("a message with a key that the chat has gives the first numbers with repeat
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const first = yield* b.host.say(TENANT_A, uuid, "hello", "key-1")
       yield* loadedOf(b, TENANT_A, uuid).turns.idle
       const before = { events: events(file), appends: w.appends }
@@ -314,7 +314,7 @@ test("a message while a turn runs is logged at once", async () => {
         run: () => Effect.andThen(Deferred.succeed(started, undefined), Effect.as(Deferred.await(release), { output: "2", failed: false }))
       })
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, uuid, "do the slow thing", null)
       yield* Deferred.await(started)
       const steer = yield* b.host.say(TENANT_A, uuid, "and this too", null)
@@ -333,7 +333,7 @@ test("the refusals of a text and a key come before any hold or write: 0 bytes, t
     Effect.gen(function*() {
       const b = yield* build(world())
       const counter = countHolds(b)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const text = b.host.limits.text
       const cases: Array<[string, string | null, "text" | "key"]> = [
         ["", null, "text"],
@@ -384,8 +384,8 @@ test("with key 16, a key of 17 bytes is MessageRefused (key) with no hold, on a 
       })
       const b = yield* build(w, { limits: { key: 16 } })
       const counter = countHolds(b)
-      const cold = yield* b.real.make(TENANT_A, PICK)
-      const busy = yield* b.real.make(TENANT_A, PICK)
+      const cold = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const busy = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       // A cold chat: refused before any hold; no channel and no launch row.
       expect(yield* Effect.flip(b.host.say(TENANT_A, cold, "hello", "k".repeat(17)))).toEqual(new MessageRefused({ field: "key" }))
       expect(counter.holds).toBe(0)
@@ -419,7 +419,7 @@ test("the limit key's largest number is the core's bound of a sender's key: a ke
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const most = "k".repeat(b.host.limits.key)
       expect(b.host.limits.key).toBe(128)
       // The host's largest key: the core logs it.
@@ -442,8 +442,8 @@ test("a message of tenant A for a chat of tenant B gives NoChat, and B's rows ar
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      yield* b.real.make(TENANT_A, PICK)
-      const uuid = yield* b.real.make(TENANT_B, PICK)
+      yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const uuid = yield* b.real.make(TENANT_B, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_B, uuid, "a message of B", null)
       yield* loadedOf(b, TENANT_B, uuid).turns.idle
       const state = () =>
@@ -469,7 +469,7 @@ test("two messages at one time for a chat that is not loaded load it once", asyn
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const both = yield* Effect.all([b.host.say(TENANT_A, uuid, "one", null), b.host.say(TENANT_A, uuid, "two", null)], { concurrency: 2 })
       expect(both.map((sent) => sent.repeat)).toEqual([false, false])
       expect(launches(file).length).toBe(1)
@@ -486,7 +486,7 @@ test("a message that waits lockWait for the lock gets busy and logs nothing", as
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const channel = yield* b.host.registry.held(TENANT_A, uuid)
       yield* Semaphore.take(channel.lock, 1)
       const waiting = yield* Effect.forkChild(Effect.flip(b.host.say(TENANT_A, uuid, "hello", null)))
@@ -508,7 +508,7 @@ test("work that passes lock is asked to stop; the lock and the hold are free onl
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const channel = yield* b.host.registry.held(TENANT_A, uuid)
       // Each let go of a holder notes whether the lock was free then.
       const atLetGo: Array<number> = []
@@ -546,7 +546,7 @@ test("a caller that is interrupted while its append stalls: the lock stays held 
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, uuid, "load it", null)
       const channel = channelOf(b, TENANT_A, uuid)
       yield* loadedOf(b, TENANT_A, uuid).turns.idle
@@ -575,7 +575,7 @@ test("after a failed write the chat is unloaded under the same lock, with a log 
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, uuid, "load it", null)
       yield* loadedOf(b, TENANT_A, uuid).turns.idle
       const channel = channelOf(b, TENANT_A, uuid)
@@ -604,8 +604,8 @@ test("a chat deleted while it is loaded, its turn in flight: the next message gi
       const w = world()
       const held = yield* Deferred.make<void>()
       const b = yield* build({ ...w, run: () => Effect.as(Deferred.await(held), { output: "2", failed: false }), answer: (asked, n) => (n === 1 ? runs(asked, "call_1", "return 1 + 1") : says(asked, "A reply.")) })
-      const gone = yield* b.real.make(TENANT_A, PICK)
-      const kept = yield* b.real.make(TENANT_B, PICK)
+      const gone = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const kept = yield* b.real.make(TENANT_B, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, gone, "start a program", null)
       yield* until(() => rows<{ n: number }>(file, "select count(*) as n from everchat_call")[0]!.n === 1)
       const channel = channelOf(b, TENANT_A, gone)
@@ -640,7 +640,7 @@ test("a turn that started goes on after its caller was interrupted", async () =>
         run: () => Effect.andThen(Deferred.succeed(started, undefined), Effect.as(Deferred.await(release), { output: "2", failed: false }))
       })
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const caller = yield* Effect.forkChild(Effect.andThen(b.host.say(TENANT_A, uuid, "do the slow thing", null), Effect.never))
       yield* Deferred.await(started)
       yield* Fiber.interrupt(caller)
@@ -659,7 +659,7 @@ test("a log that commits after lock gives Sent with its numbers, and the same ke
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, uuid, "load it", null)
       yield* loadedOf(b, TENANT_A, uuid).turns.idle
       const channel = channelOf(b, TENANT_A, uuid)
@@ -690,7 +690,7 @@ test("work that the deadline cut (a load whose Chats.store waits past lock) give
     Effect.gen(function*() {
       const w = world({ open: Effect.sleep("1 hour") })
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const channel = yield* b.host.registry.held(TENANT_A, uuid)
       const saying = yield* Effect.forkChild(Effect.flip(b.host.say(TENANT_A, uuid, "cut", "key-cut")))
       yield* until(() => w.opens > 0)
@@ -762,7 +762,7 @@ test("a say whose wait for the memory's lock, behind a held write, passes the de
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, uuid, "load it", null)
       const chat = loadedOf(b, TENANT_A, uuid)
       yield* chat.turns.idle
@@ -788,7 +788,7 @@ test("a say whose wait for the loop's lock (a say of the core that holds it) or 
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, uuid, "load it", null)
       const chat = loadedOf(b, TENANT_A, uuid)
       yield* chat.turns.idle
@@ -812,7 +812,7 @@ test("a say whose wait for the loop's lock (a say of the core that holds it) or 
         run: () => Effect.andThen(Deferred.succeed(started, undefined), Effect.as(Deferred.await(release), { output: "2", failed: false }))
       })
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, uuid, "do the slow thing", null)
       const chat = loadedOf(b, TENANT_A, uuid)
       yield* Deferred.await(started)
@@ -836,7 +836,7 @@ test("a deadline that comes while the commit's step runs gives Sent: the message
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, uuid, "load it", null)
       const chat = loadedOf(b, TENANT_A, uuid)
       yield* chat.turns.idle
@@ -897,8 +897,8 @@ test("after the layer's end, and inside it (after the registry's stop, while a l
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const loaded = yield* b.real.make(TENANT_A, PICK)
-      const cold = yield* b.real.make(TENANT_A, PICK)
+      const loaded = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const cold = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, loaded, "load it", null)
       yield* loadedOf(b, TENANT_A, loaded).turns.idle
       const channel = channelOf(b, TENANT_A, loaded)
@@ -918,7 +918,7 @@ test("after the layer's end, and inside it (after the registry's stop, while a l
       const coldChannel = channelOf(b, TENANT_A, cold)
       const insideCold = yield* tryAdd(coldChannel)
       // A channel that the registry makes inside the end.
-      const other = yield* b.real.make(TENANT_B, PICK)
+      const other = yield* b.real.make(TENANT_B, crypto.randomUUID(), PICK)
       const made = yield* b.host.registry.hold(TENANT_B, other)
       const insideMade = yield* tryAdd(made)
       const during = b.host.registry.size().clients
@@ -944,7 +944,7 @@ test("Host's registry has the real stop: host.registry.stop on a live host refus
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const channel = yield* b.host.registry.hold(TENANT_A, uuid)
       const one = yield* channel.addClient(0)
       const two = yield* channel.addClient(0, { pieces: false })
@@ -971,7 +971,7 @@ test("an addClient that races the layer's end, at each order that a Deferred and
   const tally = { stop: 0, refused: 0 }
   await run(() =>
     Effect.gen(function*() {
-      const uuid = yield* (yield* Chats).make(TENANT_A, PICK)
+      const uuid = yield* (yield* Chats).make(TENANT_A, crypto.randomUUID(), PICK)
       for (const first of ["add", "end"] as const) {
         for (let k = 0; k <= 120; k++) {
           const b = yield* build(world())
@@ -1020,9 +1020,9 @@ test("the chat held by another launch gives LaunchLive (409), and the bound of l
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build(world(), { limits: { loaded: 1 } })
-      const one = yield* b.real.make(TENANT_A, PICK)
-      const two = yield* b.real.make(TENANT_A, PICK)
-      const three = yield* b.real.make(TENANT_A, PICK)
+      const one = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const two = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const three = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const other = yield* Scope.make()
       yield* Scope.provide(other)(Effect.orDie(b.real.store(TENANT_A, three, { ...LAUNCH, pid: 999_999, runTag: "other" })))
       expect(yield* Effect.flip(b.host.say(TENANT_A, three, "hello", null))).toBeInstanceOf(LaunchLive)
@@ -1063,7 +1063,7 @@ test("two tenants with one UUID text have two windows; a message in does not cou
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const uuid = yield* b.real.make(TENANT_A, PICK)
+      const uuid = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       yield* b.host.say(TENANT_A, uuid, "not counted", null)
       for (let k = 0; k < 30; k++) yield* b.host.count(TENANT_A, uuid)
       expect(yield* Effect.flip(b.host.count(TENANT_A, uuid))).toBeInstanceOf(TooMany)
@@ -1192,8 +1192,8 @@ test("the layer's end ends each client with stop and ends each launch row", asyn
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const one = yield* b.real.make(TENANT_A, PICK)
-      const two = yield* b.real.make(TENANT_B, PICK)
+      const one = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const two = yield* b.real.make(TENANT_B, crypto.randomUUID(), PICK)
       const channel = yield* b.host.registry.held(TENANT_A, one)
       const client = yield* channel.addClient(0)
       const waiting = yield* channel.addClient(0)

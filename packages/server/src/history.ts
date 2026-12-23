@@ -120,7 +120,7 @@ export const cutSnapshot = (
 
 // The query of a request: the first value of each name, decoded. Undefined
 // for a value that is no text of percent-escapes.
-const queryOf = (url: string): Map<string, string | undefined> => {
+export const queryOf = (url: string): Map<string, string | undefined> => {
   const query = new Map<string, string | undefined>()
   const at = url.indexOf("?")
   if (at === -1) return query
@@ -152,10 +152,10 @@ const whole = (text: string | undefined): number | undefined => {
 const bad = () => Effect.fail(new Refused({ code: "bad_request" }))
 
 // A JSON text as the answer.
-const answer = (text: string) => HttpServerResponse.text(text, { contentType: JSON_TYPE, headers: NO_STORE })
+export const answer = (text: string) => HttpServerResponse.text(text, { contentType: JSON_TYPE, headers: NO_STORE })
 
 // The read and the cut, with a place of `reads`; `ReadsBusy` is `503 busy`.
-const placed = <A, E>(places: ReadPlaces, effect: Effect.Effect<A, E>) =>
+export const placed = <A, E>(places: ReadPlaces, effect: Effect.Effect<A, E>) =>
   places.withPlace(effect).pipe(
     Effect.catchTag("ReadsBusy", () => Effect.fail(new Refused({ code: "busy", retryAfter: 1 })))
   )
@@ -180,21 +180,25 @@ export const snapshotWork = (places: ReadPlaces, limits: Pick<Limits, "history" 
     return answer(text)
   })
 
+// The JSON text `{"<name>": [...]}` of the first of `items`, in their order:
+// at most `room` bytes but for its first item, which is always given.
+export const cutList = (name: string, items: Iterable<unknown>, room: number): string => {
+  const kept: Array<string> = []
+  let used = utf8("{\"" + name + "\":[]}")
+  for (const item of items) {
+    const text = JSON.stringify(item)
+    const bytes = utf8(text) + (kept.length > 0 ? 1 : 0)
+    if (kept.length > 0 && used + bytes > room) break
+    used += bytes
+    kept.push(text)
+  }
+  return "{\"" + name + "\":[" + kept.join(",") + "]}"
+}
+
 // R3's read and cut: `{"messages": [...]}`, at most `room` bytes but for
 // its first message.
 export const cutMessages = (reads: Reading, from: number, to: number, room: number): Effect.Effect<string, StoreError> =>
-  Effect.map(reads.messages(from, to), (messages) => {
-    const kept: Array<string> = []
-    let used = utf8("{\"messages\":[]}")
-    for (const message of messages) {
-      const text = JSON.stringify(messageJson(message))
-      const bytes = utf8(text) + (kept.length > 0 ? 1 : 0)
-      if (kept.length > 0 && used + bytes > room) break
-      used += bytes
-      kept.push(text)
-    }
-    return "{\"messages\":[" + kept.join(",") + "]}"
-  })
+  Effect.map(reads.messages(from, to), (messages) => cutList("messages", messages.map(messageJson), room))
 
 // R3's work.
 export const messagesWork = (places: ReadPlaces, limits: Pick<Limits, "history" | "pageBytes">) => (found: Found) =>

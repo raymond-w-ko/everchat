@@ -32,7 +32,8 @@
 // and not used, or none (the page sends none): a request with no stream or
 // a `content-length` of 0 has none, and a read of a body that fails (one
 // that stops in its middle) is `400 bad_request`, with no chat made;
-// `makeChat` of the local tenant with the pick. A store's failure is `500
+// `Chats.make` of the local tenant with a new UUID, which this route makes,
+// and the pick. A store's failure is `500
 // internal`, and it has counted.
 //
 // R10, in this order: the count (`newTokens` in `newTokensWindow`); the
@@ -62,11 +63,12 @@ import { Base64 } from "effect/encoding"
 import type { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpServerResponse as Response } from "effect/http"
 import type { Chats, Pick } from "@everchat/core/store"
-import { makeChat, makeToken } from "./backend.ts"
+import { bodyFields, isJson } from "./body.ts"
 // The page, as text (with no build step, as the inspector's).
 import html from "./client.html" with { type: "text" }
 import { type Gate, jsonAnswer, type Local, type PageRoute, Refused } from "./http.ts"
 import type { Limits } from "./limits.ts"
+import { makeToken, UUID } from "./token.ts"
 
 // Bun's types say that an import of an HTML file is a bundle. With the type
 // `text` it is the file's text.
@@ -106,14 +108,6 @@ export const PAGE_BODY = 16_384
 
 // The life of R10's token, in seconds.
 export const TOKEN_LIFE = 600
-
-// A UUID as text, as the gate's check of a chat takes it (token.ts, `UUID`):
-// lower-case hex digits in groups of 8, 4, 4, 4 and 12.
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
-
-// `application/json`, and at most a parameter `charset=utf-8`, as R1's
-// (post.ts).
-const JSON_TYPE = /^application\/json\s*(?:;\s*charset\s*=\s*(?:utf-8|"utf-8")\s*)?$/i
 
 // The policy
 // ----------
@@ -185,16 +179,7 @@ const windowOf = (most: number, span: number) => {
 
 // The chats of R10's body, or undefined when its form is not valid.
 const chatsOf = (body: Uint8Array, most: number): ReadonlyArray<string> | undefined => {
-  let json: unknown
-  try {
-    json = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body))
-  } catch {
-    return undefined
-  }
-  if (typeof json !== "object" || json === null || Array.isArray(json)) return undefined
-  const keys = Object.keys(json)
-  if (keys.length !== 1 || keys[0] !== "chats") return undefined
-  const chats = (json as { readonly chats: unknown }).chats
+  const chats = bodyFields(body, ["chats"])?.chats
   if (!Array.isArray(chats) || chats.length === 0 || chats.length > most) return undefined
   if (!chats.every((chat): chat is string => typeof chat === "string" && UUID.test(chat))) return undefined
   if (new Set(chats).size !== chats.length) return undefined
@@ -250,7 +235,9 @@ export const pageRoutes = (local: LocalOptions, needs: PageNeeds, page: string =
         // none is not read. Any other read keeps its answer: over the bound,
         // slow, or failed in its middle.
         if (hasBody(given.request)) yield* given.body(PAGE_BODY)
-        const chat = yield* makeChat(chats, tenant, pick).pipe(Effect.catchTag("StoreError", () => refuse("internal")))
+        const chat = yield* chats.make(tenant, crypto.randomUUID(), pick).pipe(
+          Effect.catchTags({ ChatTaken: () => refuse("internal"), StoreError: () => refuse("internal") })
+        )
         return jsonAnswer({ chat })
       })
 
@@ -258,7 +245,7 @@ export const pageRoutes = (local: LocalOptions, needs: PageNeeds, page: string =
     const tokenWork = (given: Local) =>
       Effect.gen(function*() {
         yield* newToken
-        if (!JSON_TYPE.test(given.request.headers["content-type"] ?? "")) return yield* refuse("unsupported_type")
+        if (!isJson(given.request)) return yield* refuse("unsupported_type")
         const listed = chatsOf(yield* given.body(PAGE_BODY), limits.chats)
         if (listed === undefined) return yield* refuse("bad_request")
         for (const chat of listed) {

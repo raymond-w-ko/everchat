@@ -563,6 +563,16 @@ export class NoChat extends Schema.TaggedError<NoChat>()("NoChat", {}) {
   }
 }
 
+// The UUID cannot name the chat that `Chats.make` was asked for: another
+// tenant's chat has it, or a chat of this tenant with another pick. One
+// answer, with no field, for both: so a tenant learns that it must choose
+// another UUID, and not whose chat has this one.
+export class ChatTaken extends Schema.TaggedError<ChatTaken>()("ChatTaken", {}) {
+  override get message() {
+    return "This UUID is taken: choose another."
+  }
+}
+
 // The writes of one event
 // -----------------------
 
@@ -805,7 +815,13 @@ export interface Reading {
   wakesOf(program: number): Effect.Effect<Array<WakeOf>, StoreError>
 
   // The usage, newest first, and its sums for each kind of request.
+  // `usageAfter`: the rows with an id above `after`, in the order of their
+  // ids, at most `limit` (1 to 1000). A chat's ids run from 1 with no gap,
+  // in the order of the commits: so a reader that goes on from its last id
+  // gets each row one time. An `after` below 0 or a `limit` out of its range
+  // is a defect.
   usage(filter?: UsageFilter): Effect.Effect<Array<UsageRecord>, StoreError>
+  usageAfter(after: number, limit: number): Effect.Effect<Array<UsageRecord>, StoreError>
   readonly usageTotals: Effect.Effect<Array<UsageTotal>, StoreError>
 
   // The newest `limit` launches, newest first.
@@ -952,15 +968,20 @@ export class Store extends Context.Service<Store, Reading & {
 
 // The chats of a deployment, in one database. A tenant and a chat are their
 // UUIDs, as text (8-4-4-4-12); a chat is found only by its tenant and its
-// UUID. `make` makes a chat of `tenant`, with its first pick, and gives the
-// chat's UUID; it makes the tenant's row when it is not there. `store` gives
+// UUID. `make` makes the chat `chat` of `tenant`, with its first pick, and
+// gives the chat's UUID as the store writes it (lower case); it makes the
+// tenant's row when it is not there. The caller chooses the UUID, so it can
+// ask again when an answer was lost: the same tenant, UUID and pick give the
+// same answer and make no second chat, also when two such calls run at one
+// time. A UUID that another chat has fails with `ChatTaken`, and nothing is
+// written. `store` gives
 // the store of the chat for one launch, in a scope: it takes the chat (a
 // row of `launch`, as `storeLayer` does for the local file's chat), and
 // ends that launch when the scope closes. `reads` gives the chat's reads.
 // `store` and `reads` fail with `NoChat` for any chat that is not the
 // tenant's.
 export class Chats extends Context.Service<Chats, {
-  make(tenant: string, pick: Pick): Effect.Effect<string, StoreError>
+  make(tenant: string, chat: string, pick: Pick): Effect.Effect<string, ChatTaken | StoreError>
   store(tenant: string, chat: string, launch: LaunchInput): Effect.Effect<typeof Store.Service, NoChat | LaunchLive | StoreError, Scope.Scope>
   reads(tenant: string, chat: string): Effect.Effect<Reading, NoChat | StoreError>
 }>()("everchat/store/Chats") {}

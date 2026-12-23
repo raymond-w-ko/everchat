@@ -48,7 +48,7 @@ const hosted = <A, E>(
     const stack = yield* hostedStack({ compactor: COMPACTOR, hub: 1_024, wire: openaiLayer.pipe(Layer.provide(gatewayLayer)), worker: WORKER })
     const open = (tenant: string) =>
       Effect.gen(function*() {
-        const uuid = yield* chats.make(tenant, PICK)
+        const uuid = yield* chats.make(tenant, crypto.randomUUID(), PICK)
         const store = yield* chats.store(tenant, uuid, launchOf())
         const context = yield* Layer.build(stack(store))
         return { uuid, store, turns: Context.get(context, Turns) }

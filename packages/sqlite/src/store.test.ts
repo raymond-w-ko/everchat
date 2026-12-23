@@ -244,7 +244,7 @@ test("Chats: an opening interrupted after its launch is visible to a second conn
   const file = newFile()
   await withChats(file, Effect.gen(function*() {
     const chats = yield* Chats
-    const chat = yield* chats.make(TENANT_C, PICK)
+    const chat = yield* chats.make(TENANT_C, crypto.randomUUID(), PICK)
     const observer = new Sqlite(file, { readonly: true })
     try {
       const worker = yield* opening(chats, chat, 64)
@@ -272,7 +272,7 @@ test("Chats: an opening interrupted before its commit leaves no row of everchat_
   await Effect.runPromise(Effect.gen(function*() {
     const chats = yield* Chats
     const sql = yield* SqlClient.SqlClient
-    const chat = yield* chats.make(TENANT_C, PICK)
+    const chat = yield* chats.make(TENANT_C, crypto.randomUUID(), PICK)
     const release = yield* Deferred.make<void>()
     const held = yield* Deferred.make<void>()
     const holder = yield* Effect.forkChild(sql.withTransaction(Effect.andThen(Deferred.succeed(held, undefined), Deferred.await(release))))
@@ -307,7 +307,7 @@ test("Chats: an opening interrupted at any point leaves no launch, or one that e
     const seen: Array<string> = []
     try {
       for (let k = 0; k < 120; k++) {
-        const chat = yield* chats.make(TENANT_C, PICK)
+        const chat = yield* chats.make(TENANT_C, crypto.randomUUID(), PICK)
         const id = (observer.query("select max(id) as id from everchat_chat").get() as { id: number }).id
         const worker = yield* opening(chats, chat, 8)
         for (let y = 0; y < k; y++) yield* Effect.yieldNow
@@ -1364,6 +1364,7 @@ const READ_CALLS: { readonly [K in keyof Reading]: (r: Reading) => Effect.Effect
   unsettledWakes: (r) => r.unsettledWakes(),
   wakesOf: (r) => r.wakesOf(1),
   usage: (r) => r.usage(),
+  usageAfter: (r) => r.usageAfter(0, 1000),
   usageTotals: (r) => r.usageTotals,
   launches: (r) => r.launches(10),
   endedRunTags: (r) => r.endedRunTags,
@@ -1721,13 +1722,13 @@ const madeWith = (file: string, counted: ReturnType<typeof counting> | null) => 
     const chats = yield* Chats
     // The file's open (database.ts) is not the make's.
     said.length = 0
-    const uuid = yield* chats.make(TENANT_A, PICK)
+    const uuid = yield* chats.make(TENANT_A, crypto.randomUUID(), PICK)
     const make = said.slice()
     said.length = 0
     yield* chats.store(TENANT_A, uuid, LAUNCH)
     const store = said.slice()
     if (counted !== null) counted.state.fail = true
-    const armed = yield* Effect.exit(chats.make(TENANT_B, PICK))
+    const armed = yield* Effect.exit(chats.make(TENANT_B, crypto.randomUUID(), PICK))
     if (counted !== null) counted.state.fail = false
     return { make, store, armed: Exit.isFailure(armed) ? refusedBy(Cause.squash(armed.cause), "make") : "done" }
   })).pipe(
@@ -1812,7 +1813,7 @@ test("the make (W8): not armed, the statement after beforeWrite's row breaks; th
     // The file's open (database.ts) is not the make's.
     at = said.length
     on = true
-    return yield* Effect.exit(chats.make(TENANT_A, PICK))
+    return yield* Effect.exit(chats.make(TENANT_A, crypto.randomUUID(), PICK))
   })).pipe(
     Effect.provide(chatsLayerNoDatabase.pipe(Layer.provideMerge(Database.layer(file)))),
     Effect.provideService(Statement.CurrentTransformer, hearing(said, afterRow(() => on))),
@@ -1933,7 +1934,7 @@ test("the make (W9): not armed, the last write of the make's transaction breaks 
       const chats = yield* Chats
       at = said.length
       on = true
-      return yield* Effect.exit(chats.make(TENANT_A, PICK))
+      return yield* Effect.exit(chats.make(TENANT_A, crypto.randomUUID(), PICK))
     })).pipe(
       Effect.provide(chatsLayerNoDatabase.pipe(Layer.provideMerge(Database.layer(file)))),
       Effect.provideService(Statement.CurrentTransformer, hearing(said, breaks === undefined ? undefined : (text, heard) => on && breaks(text, heard))),

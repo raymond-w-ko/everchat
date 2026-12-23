@@ -65,9 +65,9 @@ const store = await Effect.runPromise(Layer.buildWithScope(chatsLayer(path.join(
 const sqlChats = Context.get(store, Chats)
 const TENANT_A = "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a"
 const TENANT_B = "0b0b0b0b-0b0b-4b0b-8b0b-0b0b0b0b0b0b"
-const A1 = await Effect.runPromise(sqlChats.make(TENANT_A, PICK))
-const A2 = await Effect.runPromise(sqlChats.make(TENANT_A, PICK))
-const B1 = await Effect.runPromise(sqlChats.make(TENANT_B, PICK))
+const A1 = await Effect.runPromise(sqlChats.make(TENANT_A, crypto.randomUUID(), PICK))
+const A2 = await Effect.runPromise(sqlChats.make(TENANT_A, crypto.randomUUID(), PICK))
+const B1 = await Effect.runPromise(sqlChats.make(TENANT_B, crypto.randomUUID(), PICK))
 afterAll(async () => {
   await Effect.runPromise(Scope.close(scope, Exit.void))
   fs.rmSync(home, { recursive: true, force: true })
@@ -545,9 +545,9 @@ test("a body that comes too slowly gets 408 timeout with connection: close, at `
 // The answers
 // -----------
 
-test("each of the eleven errors has its status and its one sentence, with the three headers and its JSON type; a Refused of the work gives that answer", async () => {
-  expect(CODES).toEqual(["bad_request", "unauthorized", "forbidden_origin", "no_chat", "timeout", "chat_elsewhere", "too_large", "unsupported_type", "too_many", "internal", "busy"])
-  const statuses = { bad_request: 400, unauthorized: 401, forbidden_origin: 403, no_chat: 404, timeout: 408, chat_elsewhere: 409, too_large: 413, unsupported_type: 415, too_many: 429, internal: 500, busy: 503 }
+test("each of the twelve errors has its status and its one sentence, with the three headers and its JSON type; a Refused of the work gives that answer", async () => {
+  expect(CODES).toEqual(["bad_request", "unauthorized", "forbidden_origin", "no_chat", "timeout", "chat_elsewhere", "chat_taken", "too_large", "unsupported_type", "too_many", "internal", "busy"])
+  const statuses = { bad_request: 400, unauthorized: 401, forbidden_origin: 403, no_chat: 404, timeout: 408, chat_elsewhere: 409, chat_taken: 409, too_large: 413, unsupported_type: 415, too_many: 429, internal: 500, busy: 503 }
   const gate = gateOf()
   const sentences = new Set<string>()
   for (const code of CODES) {
@@ -563,7 +563,7 @@ test("each of the eleven errors has its status and its one sentence, with the th
     expect(fromWork.headers["retry-after"]).toBe("5")
     expect(fromWork.headers["access-control-allow-origin"]).toBe(ORIGIN)
   }
-  expect(sentences.size).toBe(11)
+  expect(sentences.size).toBe(12)
   // No sentence holds a value of the request: each is fixed, a full sentence.
   for (const message of sentences) expect(message).toMatch(/^[A-Z][^{}<>]*\.$/)
 })

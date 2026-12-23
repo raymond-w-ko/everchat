@@ -23,7 +23,7 @@ import { Chats, type NewMessage } from "@everchat/core/store"
 import { hostedStack, WORKER } from "@everchat/stack"
 import { newFile, PICK, reply, rows } from "@everchat/local/testing"
 import { chatsLayer } from "@everchat/sqlite/bun"
-import { makeChat, makeToken } from "./backend.ts"
+import { makeToken } from "./backend.ts"
 import { serve, serverOptions } from "./index.ts"
 
 const LAUNCH = { pid: process.pid, host: "test-host", cwd: "/work", version: "0.0.0-test" }
@@ -91,7 +91,7 @@ const served = async (): Promise<Served> => {
     chats: built.chats,
     scripts,
     asked,
-    chat: () => Effect.runPromise(makeChat(built.chats, TENANT, PICK)),
+    chat: () => Effect.runPromise(built.chats.make(TENANT, crypto.randomUUID(), PICK)),
     token: (chats) => Effect.runPromise(Effect.orDie(makeToken(SECRET, { tenant: TENANT, chats: [...chats], exp: Math.floor(Date.now() / 1000) + 600 }))),
     close: () => Effect.runPromise(Scope.close(scope, Exit.void))
   }

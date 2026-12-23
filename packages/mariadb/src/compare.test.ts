@@ -1016,6 +1016,8 @@ const endReads = (seen: Seen, keys: ReadonlyArray<string>, now: number): Array<r
     ...parts.map((part) => [`usage({ node: ${show(part)} })`, (r: Reading) => r.usage({ node: [part[0], part[1]] })] as const),
     ["usage({ before: 3, limit: 1 })", (r) => r.usage({ before: 3, limit: 1 })],
     ["usage({ limit: 2 })", (r) => r.usage({ limit: 2 })],
+    ["usageAfter(0, 1000)", (r) => r.usageAfter(0, 1000)],
+    ["usageAfter(1, 1)", (r) => r.usageAfter(1, 1)],
     ["usageTotals", (r) => r.usageTotals],
     ["launches(10)", (r) => r.launches(10)],
     ["launches(1)", (r) => r.launches(1)],
@@ -1120,6 +1122,7 @@ const LISTS: ReadonlyArray<string> = [
   "usage({ limit: 2 })",
   "usage({ node: part })",
   "usage({ turn: n })",
+  "usageAfter(0, 1000)",
   "usageTotals",
   "wakes()",
   "wakes(active)",
@@ -1148,7 +1151,8 @@ const NOT_LISTED: ReadonlyArray<{ readonly read: string; readonly why: string }>
   { read: "snapshot(count, chat)", why: "two reads in one state (a count and the chat), not a list of rows" },
   { read: "turns(3, 1)", why: ONE_AT_MOST },
   { read: "turns(null, 1)", why: ONE_AT_MOST },
-  { read: "usage({ before: 3, limit: 1 })", why: ONE_AT_MOST }
+  { read: "usage({ before: 3, limit: 1 })", why: ONE_AT_MOST },
+  { read: "usageAfter(1, 1)", why: ONE_AT_MOST }
 ]
 
 // A chat's read with its UUID by its form (`UNSHARED`).
@@ -1229,9 +1233,9 @@ const runSeed = (version: string, seed: number, lite: typeof Chats.Service, mari
     })
     const body = Effect.gen(function*() {
       yield* TestClock.setTime(T0)
-      const chatA = yield* lite.make(tenant, PICK)
+      const chatA = yield* lite.make(tenant, crypto.randomUUID(), PICK)
       place = "at the start, the making of the chat on MariaDB"
-      const chatB = maria === undefined ? undefined : yield* maria.make(tenant, PICK)
+      const chatB = maria === undefined ? undefined : yield* maria.make(tenant, crypto.randomUUID(), PICK)
       let at = 0
       let seen: Seen | undefined
       const run = yield* Effect.scoped(Effect.gen(function*() {
@@ -1316,7 +1320,7 @@ const runSeed = (version: string, seed: number, lite: typeof Chats.Service, mari
 const members = (lite: typeof Chats.Service) =>
   Effect.gen(function*() {
     const tenant = tenantOf(0)
-    const chat = yield* lite.make(tenant, PICK)
+    const chat = yield* lite.make(tenant, crypto.randomUUID(), PICK)
     const reads = Object.keys(yield* lite.reads(tenant, chat)).sort()
     const writes = Object.keys(yield* Effect.scoped(lite.store(tenant, chat, LAUNCH))).filter((key) => !reads.includes(key) && key !== "launch").sort()
     return { reads, writes }
@@ -1408,7 +1412,7 @@ const runFixed = (seed: number, lite: typeof Chats.Service, maria: typeof Chats.
   Effect.gen(function*() {
     const tenant = tenantOf(seed)
     yield* TestClock.setTime(T0)
-    const chats = [yield* lite.make(tenant, PICK), yield* maria.make(tenant, PICK)] as const
+    const chats = [yield* lite.make(tenant, crypto.randomUUID(), PICK), yield* maria.make(tenant, crypto.randomUUID(), PICK)] as const
     return yield* Effect.scoped(Effect.gen(function*() {
       const a = yield* lite.store(tenant, chats[0], LAUNCH)
       const b = yield* maria.store(tenant, chats[1], LAUNCH)

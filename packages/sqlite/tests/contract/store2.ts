@@ -22,7 +22,7 @@
 import { expect, test } from "bun:test"
 import { Cause, Effect, Exit, Option, type Scope } from "effect"
 import { SqlError } from "effect/sql"
-import { Chats, type NewEvent, NoChat, Store, StoreError } from "@everchat/core/store"
+import { Chats, ChatTaken, type NewEvent, NoChat, Store, StoreError } from "@everchat/core/store"
 import { change, type Harness, options, PICK } from "./harness.ts"
 import { launches, owners } from "./store1.ts"
 import { append, endTurn, startTurn } from "./writes.ts"
@@ -51,7 +51,10 @@ export { seeded } from "./harness.ts"
 // Two tenants of a hosted deployment, by their UUIDs.
 export const TENANT_A = "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a"
 export const TENANT_B = "0b0b0b0b-0b0b-4b0b-8b0b-0b0b0b0b0b0b"
+const TENANT_C = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c"
 export const LAUNCH = options().launch
+
+const range = (count: number) => Array.from({ length: count }, (_, k) => k)
 
 // A UUID of the file's hex, as text.
 export const asUuid = (hex: string) => {
@@ -113,8 +116,8 @@ export const storeCases2 = (harness: Harness) => {
     const file = h.newFile()
     const made = await h.withChats(file, Effect.gen(function*() {
       const chats = yield* Chats
-      const a = yield* chats.make(TENANT_A, PICK)
-      const b = yield* chats.make(TENANT_B, { ...PICK, model: "gpt-other" })
+      const a = yield* chats.make(TENANT_A, crypto.randomUUID(), PICK)
+      const b = yield* chats.make(TENANT_B, crypto.randomUUID(), { ...PICK, model: "gpt-other" })
       const storeA = yield* chats.store(TENANT_A, a, LAUNCH)
       const storeB = yield* chats.store(TENANT_B, b, LAUNCH)
       const readsA = yield* chats.reads(TENANT_A, a)
@@ -137,8 +140,8 @@ export const storeCases2 = (harness: Harness) => {
     const file = h.newFile()
     const failures = await h.withChats(file, Effect.gen(function*() {
       const chats = yield* Chats
-      const a = yield* chats.make(TENANT_A, PICK)
-      const b = yield* chats.make(TENANT_B, PICK)
+      const a = yield* chats.make(TENANT_A, crypto.randomUUID(), PICK)
+      const b = yield* chats.make(TENANT_B, crypto.randomUUID(), PICK)
       // The tenant and the chat that each call names.
       const asked: ReadonlyArray<readonly [string, string]> = [
         [TENANT_A, b], // B's chat
@@ -182,21 +185,67 @@ export const storeCases2 = (harness: Harness) => {
     const file = h.newFile()
     const made = await h.withChats(file, Effect.gen(function*() {
       const chats = yield* Chats
-      return [yield* chats.make(TENANT_A, PICK), yield* chats.make(TENANT_A, PICK)]
+      return [yield* chats.make(TENANT_A, crypto.randomUUID(), PICK), yield* chats.make(TENANT_A, crypto.randomUUID(), PICK)]
     }))
     const { chats, tenants } = await owners(file)
     expect(tenants.map((tenant) => asUuid(tenant.id))).toEqual([TENANT_A])
     expect(chats.map((chat) => asUuid(chat.uuid)).sort()).toEqual([...made].sort())
     expect(chats.every((chat) => asUuid(chat.tenant) === TENANT_A)).toBe(true)
     // A tenant that is no UUID makes nothing.
-    const refused = await h.withChats(file, Effect.flip(Chats.use((chats) => chats.make("not a uuid", PICK))))
+    const refused = await h.withChats(file, Effect.flip(Chats.use((chats) => chats.make("not a uuid", crypto.randomUUID(), PICK))))
     expect(refused).toBeInstanceOf(StoreError)
     expect((await owners(file)).chats).toHaveLength(2)
   })
 
+  test("Chats: make with the UUID that the caller chose gives that UUID in lower case; the same tenant, UUID and pick again, one after another and eight at one time, give the same answer and one chat, also after the chat was used", async () => {
+    const file = h.newFile()
+    const chosen = "ABCDEF01-0a0a-4a0a-8a0a-0a0a0a0a0a01"
+    const together = crypto.randomUUID()
+    const got = await h.withChats(file, Effect.gen(function*() {
+      const chats = yield* Chats
+      const first = yield* chats.make(TENANT_A, chosen, PICK)
+      const store = yield* chats.store(TENANT_A, first, LAUNCH)
+      yield* story(store, 1)
+      const again = yield* chats.make(TENANT_A, chosen.toLowerCase(), PICK)
+      // A tenant that is not there yet, too.
+      const same = yield* Effect.forEach(range(8), () => chats.make(TENANT_B, together, PICK), { concurrency: "unbounded" })
+      const others = yield* Effect.forEach(range(8), () => chats.make(TENANT_C, crypto.randomUUID(), PICK), { concurrency: "unbounded" })
+      return { first, again, seq: (yield* (yield* chats.reads(TENANT_A, first)).chat).seq, same, others }
+    }))
+    expect([got.first, got.again, got.seq]).toEqual([chosen.toLowerCase(), chosen.toLowerCase(), 5])
+    expect(got.same).toEqual(range(8).map(() => together))
+    const { chats, tenants } = await owners(file)
+    expect(tenants.map((tenant) => asUuid(tenant.id)).sort()).toEqual([TENANT_A, TENANT_B, TENANT_C])
+    expect(chats.map((chat) => [asUuid(chat.tenant), asUuid(chat.uuid)]).sort()).toEqual(
+      [[TENANT_A, got.first], [TENANT_B, together], ...got.others.map((chat) => [TENANT_C, chat])].sort()
+    )
+  })
+
+  test("Chats: make with the UUID of another tenant's chat, and with the UUID of the tenant's own chat and another pick, fail with ChatTaken, equal in every field, and write nothing: no tenant, pick or chat; a chat that is no UUID is a StoreError", async () => {
+    const file = h.newFile()
+    const counts = () =>
+      h.rows<Record<string, number>>(file, "select (select count(*) from everchat_tenant) as tenants, (select count(*) from everchat_chat) as chats, (select count(*) from everchat_pick) as picks")
+    const made = await h.withChats(file, Chats.use((chats) => chats.make(TENANT_A, crypto.randomUUID(), PICK)))
+    const got = await h.withChats(file, Effect.gen(function*() {
+      const chats = yield* Chats
+      return {
+        elsewhere: yield* Effect.flip(chats.make(TENANT_B, made, PICK)),
+        repicked: yield* Effect.flip(chats.make(TENANT_A, made, { ...PICK, model: "gpt-other" })),
+        odd: yield* Effect.flip(chats.make(TENANT_B, "not a uuid", PICK)),
+        found: (yield* (yield* chats.reads(TENANT_A, made)).chat).pick
+      }
+    }))
+    expect(got.elsewhere).toBeInstanceOf(ChatTaken)
+    expect(JSON.stringify(got.elsewhere)).toBe("{\"_tag\":\"ChatTaken\"}")
+    expect([JSON.stringify(got.repicked), String(got.repicked)]).toEqual([JSON.stringify(got.elsewhere), String(got.elsewhere)])
+    expect(got.odd).toBeInstanceOf(StoreError)
+    expect(got.found).toEqual(PICK)
+    expect(await counts()).toEqual([{ tenants: 1, chats: 1, picks: 1 }])
+  })
+
   test("Chats: inputs past the types (a Symbol, a number for a text, a pick or a launch of the wrong shape) are refused by make, store and reads with StoreError, never a defect, and write nothing (ec-11.9)", async () => {
     const file = h.newFile()
-    const made = await h.withChats(file, Chats.use((chats) => chats.make(TENANT_A, PICK)))
+    const made = await h.withChats(file, Chats.use((chats) => chats.make(TENANT_A, crypto.randomUUID(), PICK)))
     const counts = () =>
       h.rows<Record<string, number>>(file, "select (select count(*) from everchat_tenant) as tenants, (select count(*) from everchat_chat) as chats, (select count(*) from everchat_launch) as launches, (select count(*) from everchat_pick) as picks")
     const before = await counts()
@@ -212,8 +261,8 @@ export const storeCases2 = (harness: Harness) => {
           return Cause.hasDies(exit.cause) || !(error instanceof StoreError) ? `a defect: ${String(error)}` : [error.op, String(error.cause)]
         })
       return [
-        yield* tried(chats.make(odd, PICK)),
-        yield* tried(chats.make(TENANT_A, { ...PICK, vendor: 1 as never })),
+        yield* tried(chats.make(odd, crypto.randomUUID(), PICK)),
+        yield* tried(chats.make(TENANT_A, crypto.randomUUID(), { ...PICK, vendor: 1 as never })),
         yield* tried(chats.store(odd, made, LAUNCH)),
         yield* tried(chats.store(TENANT_A, 5 as never, LAUNCH)),
         yield* tried(chats.store(TENANT_A, made, { ...LAUNCH, pid: "1" as never })),
@@ -223,7 +272,7 @@ export const storeCases2 = (harness: Harness) => {
       ]
     }))
     expect(got).toEqual([
-      ["make", "Error: tenant: Expected string"],
+      ["make", "Error: chat.tenant: Expected string"],
       ["make", "Error: pick.vendor: Expected string"],
       ["open", "Error: chat.tenant: Expected string"],
       ["open", "Error: chat.chat: Expected string"],
@@ -239,8 +288,8 @@ export const storeCases2 = (harness: Harness) => {
     const file = h.newFile()
     const seen = await h.withChats(file, Effect.gen(function*() {
       const chats = yield* Chats
-      const a = yield* chats.store(TENANT_A, yield* chats.make(TENANT_A, PICK), LAUNCH)
-      const b = yield* chats.store(TENANT_B, yield* chats.make(TENANT_B, PICK), LAUNCH)
+      const a = yield* chats.store(TENANT_A, yield* chats.make(TENANT_A, crypto.randomUUID(), PICK), LAUNCH)
+      const b = yield* chats.store(TENANT_B, yield* chats.make(TENANT_B, crypto.randomUUID(), PICK), LAUNCH)
       const say = (store: typeof a, text: string) => append(store, [{ kind: "user", text, line: null, turn: null, call: null }])
       // The writes interleave: a, b, a, b.
       yield* say(a, "a 1")

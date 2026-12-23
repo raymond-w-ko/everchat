@@ -46,10 +46,10 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "everchat-page-"))
 const scope = Effect.runSync(Scope.make())
 const store = await Effect.runPromise(Layer.buildWithScope(chatsLayer(path.join(home, "chats.db")), scope))
 const sqlChats = Context.get(store, Chats)
-const C1 = await Effect.runPromise(sqlChats.make(TENANT, PICK))
-const C2 = await Effect.runPromise(sqlChats.make(TENANT, PICK))
-const C3 = await Effect.runPromise(sqlChats.make(TENANT, PICK))
-const FOREIGN = await Effect.runPromise(sqlChats.make(OTHER_TENANT, PICK))
+const C1 = await Effect.runPromise(sqlChats.make(TENANT, crypto.randomUUID(), PICK))
+const C2 = await Effect.runPromise(sqlChats.make(TENANT, crypto.randomUUID(), PICK))
+const C3 = await Effect.runPromise(sqlChats.make(TENANT, crypto.randomUUID(), PICK))
+const FOREIGN = await Effect.runPromise(sqlChats.make(OTHER_TENANT, crypto.randomUUID(), PICK))
 // A UUID that no chat has.
 const NONE = "9f9f9f9f-9f9f-4f9f-8f9f-9f9f9f9f9f9f"
 afterAll(async () => {
@@ -62,10 +62,10 @@ const counting = (overrides: Partial<typeof Chats.Service> = {}) => {
   const calls = { make: 0, reads: [] as Array<string> }
   const chats: typeof Chats.Service = {
     ...sqlChats,
-    make: (tenant, pick) =>
+    make: (tenant, chat, pick) =>
       Effect.suspend(() => {
         calls.make += 1
-        return (overrides.make ?? sqlChats.make)(tenant, pick)
+        return (overrides.make ?? sqlChats.make)(tenant, chat, pick)
       }),
     reads: (tenant, chat) =>
       Effect.suspend(() => {
@@ -352,7 +352,7 @@ test("(c) R10 gives a token of the local tenant for the body's chats with exp 60
   expect(made.count).toBe(1)
   // 64 chats of the tenant.
   const all = [C1, C2, C3]
-  while (all.length < 64) all.push(await Effect.runPromise(sqlChats.make(TENANT, PICK)))
+  while (all.length < 64) all.push(await Effect.runPromise(sqlChats.make(TENANT, crypto.randomUUID(), PICK)))
   const wide = await ask(find, "token", { body: tokenBody(all) })
   expect(wide.status).toBe(200)
   expect(claimsOf((JSON.parse(wide.text) as { token: string }).token).chats).toEqual(all)

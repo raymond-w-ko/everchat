@@ -26,6 +26,10 @@
 // over its whole length, with no early end (`pageRoutes`). With no `local`,
 // there is no such route and no check of `Host`.
 //
+// The backend's routes, R11 and R12, are served with no `local` only: the
+// local command has no backend, and its secret never leaves the process, so
+// nobody can make a token for them; there their paths are no route.
+//
 // The routes, each path exact on the target as the server gives it: no
 // other letter case, no slash at its end, no part more. `{chat}` is that
 // text, and the gate checks it (lead, ec-5tdje, 1). Bun parses a request's
@@ -51,12 +55,14 @@
 // | `GET /v1/chats/{chat}/events`, any other `Accept` or none | R5, `pollRoute` (poll.ts) |
 // | `GET /v1/chats/{chat}/socket` | R6, `socketRoute` (socket.ts) |
 // | `OPTIONS` on the paths of R1 to R5 | R7, the gate's `preflight` |
+// | `POST /v1/chats` (with no `local`) | R11, `newChatRoute` (newchat.ts) |
+// | `GET /v1/chats/{chat}/usage` (with no `local`) | R12, `usageRoute` (usage.ts) |
 // | `GET /<start>/` (with `local`) | R8, the page (page.ts) |
 // | `POST /<start>/chats` (with `local`) | R9, a new chat (page.ts) |
 // | `POST /<start>/token` (with `local`) | R10, a token (page.ts) |
 //
 // Every other path, and every other method on these paths (a `HEAD` too, and
-// `OPTIONS` on R6's path), gets the gate's answer of no route (`none`: a
+// `OPTIONS` on the paths of R6, R11 and R12), gets the gate's answer of no route (`none`: a
 // place, then `404` with no body): no check and no work of a route runs for
 // it. "Every other method" is every method that the server gives the
 // handler: the server's own answers are not the host's requests (lead,
@@ -143,10 +149,12 @@ import { Host, type HostOptions, type SecretTooShort } from "./host.ts"
 import { errorAnswer, type Gate, makeGate } from "./http.ts"
 import { DEFAULTS, type Limits, type LimitsRefused } from "./limits.ts"
 import { type LocalOptions, type LocalRefused, type PageFind, pageRoutes } from "./page.ts"
+import { newChatRoute } from "./newchat.ts"
 import { pollRoute } from "./poll.ts"
 import { messageRoute } from "./post.ts"
 import { socketRoute } from "./socket.ts"
 import { eventsRoute } from "./stream.ts"
+import { usageRoute } from "./usage.ts"
 
 // The numbers of the caller's server
 // ----------------------------------
@@ -184,12 +192,15 @@ export const serverOptions = (given: Partial<Limits> = {}): ServerOptions => {
 // The routes
 // ----------
 
-// A path of the routes: `/v1/chats/{chat}`, then nothing or one of the three
+// A path of the routes: `/v1/chats/{chat}`, then nothing or one of the four
 // last parts. Letter case counts; no slash at its end. It is matched on the
 // path as the server gives it, after Bun's parsing of the target (the head
 // comment): a dot segment is gone by then, and a percent escape is not
 // decoded.
-const PATH = /^\/v1\/chats\/([^/]+)(?:\/(messages|events|socket))?$/
+const PATH = /^\/v1\/chats\/([^/]+)(?:\/(messages|events|socket|usage))?$/
+
+// R11's path.
+const NEW_CHAT = "/v1/chats"
 
 // The path of a request's target: up to its query.
 const pathOf = (url: string) => {
@@ -262,18 +273,21 @@ const busyAnswer = (request: HttpServerRequest.HttpServerRequest, origins: Reado
 }
 
 // The handler of all routes for one request; with `page`, the page's routes
-// first (R8 to R10).
-const routes = (gate: Gate, host: typeof Host.Service, page: PageFind | undefined) => {
+// first (R8 to R10), else the backend's too (R11 and R12).
+const routes = (gate: Gate, host: typeof Host.Service, chats: typeof Chats.Service, page: PageFind | undefined) => {
   const r1 = messageRoute(gate, host)
   const r2 = snapshotRoute(gate, host.reads, host.limits)
   const r3 = messagesRoute(gate, host.reads, host.limits)
   const r4 = eventsRoute(gate, host)
   const r5 = pollRoute(gate, host.registry, host.reads, host.limits)
   const r6 = socketRoute(gate, host)
+  const r11 = page === undefined ? newChatRoute(gate, chats, host.limits) : gate.none
+  const r12 = page === undefined ? usageRoute(gate, chats, host.reads, host.limits) : () => gate.none
   return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
     const path = pathOf(request.url)
     const paged = page?.(path)
     if (paged !== undefined) return paged
+    if (path === NEW_CHAT) return request.method === "POST" ? r11 : gate.none
     const found = PATH.exec(path)
     if (found === null) return gate.none
     const chat = found[1] as string
@@ -289,6 +303,8 @@ const routes = (gate: Gate, host: typeof Host.Service, page: PageFind | undefine
           : method === "OPTIONS"
           ? gate.preflight
           : gate.none
+      case "usage":
+        return method === "GET" ? r12(chat) : gate.none
       default:
         return method === "GET" ? r6(chat) : gate.none
     }
@@ -382,7 +398,7 @@ export const serve = (
     })
     const page = local === undefined ? undefined : yield* pageRoutes(local, { gate, chats, secret: host.secret, limits: host.limits })
     const requests = tracker(host.origins)
-    yield* HttpServer.serveEffect(requests.track(routes(gate, host, page)))
+    yield* HttpServer.serveEffect(requests.track(routes(gate, host, chats, page)))
     // Added last, so run first: the mark, the host's end, the wait for the
     // streams and the interruption of the requests, then the server's own
     // finalizers of these routes.

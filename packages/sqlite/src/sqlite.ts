@@ -144,7 +144,7 @@ const bind = (sql: SqlClient.SqlClient, dialect: Dialect, pick: Pick) =>
     if (Option.isSome(found)) return found.value
     const have = yield* theTenant(sql)
     const tenant = Option.isSome(have) ? have.value : uuidBytes(crypto.randomUUID())
-    return (yield* newChat(sql, dialect, tenant, pick)).bound
+    return yield* newChat(sql, dialect, tenant, uuidBytes(crypto.randomUUID()), pick)
   })
 
 // The layers

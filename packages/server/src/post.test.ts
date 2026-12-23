@@ -223,7 +223,7 @@ test("a message gives 200 with its numbers, and the store has its pages and its 
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const answer = yield* seen(yield* b.post(chat, { body: json({ text: "hello" }) }))
       expect(answer.status).toBe(200)
       expect(answer.headers["content-type"]).toBe("application/json; charset=utf-8")
@@ -242,7 +242,7 @@ test("a text of three pages gives first and last two apart", async () => {
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const answer = JSON.parse((yield* seen(yield* b.post(chat, { body: json({ text: "a".repeat(60_001) }) }))).text)
       expect(answer).toEqual({ n: 1, first: 0, last: 2, repeat: false })
       yield* idle(b, TENANT_A, chat)
@@ -255,8 +255,8 @@ test("the same key again gives the same numbers with repeat true and writes noth
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const chat = yield* b.real.make(TENANT_A, PICK)
-      const other = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const other = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const key = { "idempotency-key": "key-1" }
       const first = JSON.parse((yield* seen(yield* b.post(chat, { body: json({ text: "hello" }), headers: key }))).text)
       expect(first.repeat).toBe(false)
@@ -287,7 +287,7 @@ test("text/plain gets 415; application/json with charset=utf-8 passes; a key of 
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       for (const type of ["text/plain", "application/json; charset=latin1", "application/jsonx", "application/json; boundary=x", ""]) {
         const answer = yield* seen(yield* b.post(chat, { body: json({ text: "hello" }), headers: { "content-type": type } }))
         expect([type, answer.status, answer.text]).toEqual([type, 415, errorText("unsupported_type")])
@@ -323,7 +323,7 @@ test("a body type that is not JSON with a key that is not valid gets 415, not 40
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       for (const key of ["k".repeat(129), "", "a key"]) {
         let pulled = 0
         const body = new ReadableStream<Uint8Array>({
@@ -346,7 +346,7 @@ test("a body of the wrong form gets 400; a body past `body` gets 413", async () 
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const text = b.host.limits.text
       const bodies: Array<BodyInit> = [
         json({ text: "" }),
@@ -383,7 +383,7 @@ test("the 31st request of a window gets 429 with the seconds to its end; request
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       for (let k = 0; k < 30; k++) {
         const answer = yield* b.post(chat, k % 2 === 0 ? { body: "not json" } : { body: json({ text: "a" }), headers: { "content-type": "text/plain" } })
         expect(answer.status).toBe(k % 2 === 0 ? 400 : 415)
@@ -406,7 +406,7 @@ test("a repeat of a key counts: 30 requests of one key, then the 31st gets 429",
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       for (let k = 0; k < 30; k++) {
         const answer = JSON.parse((yield* seen(yield* b.post(chat, { body: json({ text: "hello" }), headers: { "idempotency-key": "one-key" } }))).text)
         expect(answer.repeat).toBe(k > 0)
@@ -426,8 +426,8 @@ test("NoChat of the message in (the chat went away after the gate's check) gets 
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const chat = yield* b.real.make(TENANT_A, PICK)
-      const other = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const other = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const gates = yield* seen(yield* b.post(other, { body: json({ text: "hello" }), token: yield* b.token(TENANT_A, [chat]) }))
       expect(gates.status).toBe(404)
       w.gone = true
@@ -441,8 +441,8 @@ test("with a token of tenant A, a POST for a chat of tenant B, named in the toke
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const own = yield* b.real.make(TENANT_A, PICK)
-      const theirs = yield* b.real.make(TENANT_B, PICK)
+      const own = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const theirs = yield* b.real.make(TENANT_B, crypto.randomUUID(), PICK)
       // B's chat has a message and a launch.
       const bToken = yield* b.token(TENANT_B, [theirs])
       expect((yield* b.post(theirs, { body: json({ text: "B-SECRET" }), token: bToken })).status).toBe(200)
@@ -472,9 +472,9 @@ test("a chat that another launch holds gets 409; with `loaded` 1 and another cha
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build(world(), { limits: { loaded: 1 } })
-      const one = yield* b.real.make(TENANT_A, PICK)
-      const two = yield* b.real.make(TENANT_A, PICK)
-      const held = yield* b.real.make(TENANT_A, PICK)
+      const one = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const two = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
+      const held = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const other = yield* Scope.make()
       yield* Scope.provide(other)(Effect.orDie(b.real.store(TENANT_A, held, { ...LAUNCH, pid: 999_999, runTag: "other" })))
       const elsewhere = yield* seen(yield* b.post(held, { body: json({ text: "hello" }) }))
@@ -492,7 +492,7 @@ test("a message that waits past lockWait gets 503 with retry-after 1 and logs no
   await run((file) =>
     Effect.gen(function*() {
       const b = yield* build(world(), { limits: { lockWait: 500 } })
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       const channel = yield* b.host.registry.held(TENANT_A, chat)
       yield* Semaphore.take(channel.lock, 1)
       const { clock, pending } = yield* countingClock
@@ -519,7 +519,7 @@ test("a fault of the store gets 500 internal, with no text of the fault or of th
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       w.fail = true
       lines.length = 0
       const answer = yield* seen(yield* b.post(chat, { body: json({ text: "MESSAGE-TEXT" }), headers: { "idempotency-key": "KEY-TEXT" } }))
@@ -540,7 +540,7 @@ test("a message while a turn runs gets 200 at once", async () => {
         run: () => Effect.andThen(Deferred.succeed(started, undefined), Effect.as(Deferred.await(release), { output: "2", failed: false }))
       })
       const b = yield* build(w)
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       expect((yield* b.post(chat, { body: json({ text: "do the slow thing" }) })).status).toBe(200)
       yield* Deferred.await(started)
       const steer = JSON.parse((yield* seen(yield* b.post(chat, { body: json({ text: "and this too" }) }))).text)
@@ -558,7 +558,7 @@ test("a client that ends its request after the commit: the message is logged onc
     Effect.gen(function*() {
       const w = world()
       const b = yield* build(w)
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       // The message is committed; then the commit waits 5 s, under the
       // memory's lock.
       const { clock, pending } = yield* countingClock
@@ -587,7 +587,7 @@ test("for a listed origin every answer, 200 and errors, has the CORS headers; no
   await run(() =>
     Effect.gen(function*() {
       const b = yield* build(world())
-      const chat = yield* b.real.make(TENANT_A, PICK)
+      const chat = yield* b.real.make(TENANT_A, crypto.randomUUID(), PICK)
       lines.length = 0
       const origin = { origin: ORIGIN, "idempotency-key": "THE-KEY-1" }
       const answers = [
