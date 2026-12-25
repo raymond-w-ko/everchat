@@ -149,6 +149,13 @@ sample home turns="200":
 mcp-example *args:
     bun tools/mcpexample.ts {{args}}
 
+# The example provider, tools/providerexample.ts: two functions for the chats of
+# a hosted deployment. It needs a key of yours in EVERCHAT_PROVIDER_KEY, the same
+# as the host's; its head comment says how a host's config names it.
+# Run the example provider over HTTP on 127.0.0.1, port 4683 or `--port <n>`.
+provider-example *args:
+    bun tools/providerexample.ts {{args}}
+
 # Build EverChat as one executable, `everchat`. The sandbox's worker thread
 # is the second entrypoint (packages/local/src/worker.ts says why).
 build:

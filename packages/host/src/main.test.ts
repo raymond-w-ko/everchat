@@ -17,6 +17,8 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { Credentials, NAME_MAX } from "@everchat/mariadb/config"
 import { TABLES } from "@everchat/mariadb/tables"
+import { DEFAULTS, HOSTED_LIMITS, NAME_MAX as FUNCTION_MAX, VERSION } from "@everchat/mcp"
+import { HOSTED_ANSWERS } from "@everchat/mcp/http"
 import {
   addressOf,
   CONFIG_VARIABLE,
@@ -29,12 +31,14 @@ import {
   KEY_VARIABLE,
   listenFault,
   PASSWORD_VARIABLE,
+  PROVIDER_VARIABLE,
   readConfig,
   SECRET_VARIABLE,
   secretFromEnv,
   URL_VARIABLE,
   USER_VARIABLE
 } from "./main.ts"
+import { CALLS } from "./provider.ts"
 
 const STORE = { server: { socket: "/run/s.sock" }, schema: "acme_dev", stage: "acme_dev", pool: 4 }
 const HOSTED = { store: STORE, listen: { host: "127.0.0.1", port: 0 }, origins: ["https://app.acme.test"] }
@@ -252,6 +256,29 @@ test("the guide of a deployment: no example gives a secret in a command's argume
   // longest silence".
   expect(idle).toBeGreaterThan(95)
   expect(idle).toBeLessThan(188)
+})
+
+test("the guide of a deployment, functions of your own: its example of the provider decodes, its key is a secret of the task, and the protocol's version and the limits are the code's", () => {
+  const guide = fs.readFileSync(path.join(import.meta.dir, "../../../docs/deploy.md"), "utf8")
+  const [config, , provider, secret, message] = [...guide.matchAll(/```json\n([\s\S]*?)```/g)].map((block) => JSON.parse(block[1]!))
+  const whole = { ...config, ...provider }
+  expect(Effect.runSync(decodeHosted(whole))).toEqual(whole)
+  expect([secret.name, "valueFrom" in secret, "value" in secret]).toEqual([PROVIDER_VARIABLE, true, false])
+  expect(Object.keys(message)).toEqual(["text"])
+  const section = /\n## 9\. Functions of your own\n([\s\S]*?)\n## 10\./.exec(guide)![1]!
+  expect(/protocol's version\*\* is (\S+),/.exec(section)![1]).toBe(VERSION)
+  const limits = /### The limits\n([\s\S]*?)\n\n[^|\n]/.exec(section)![1]!
+  const said = [...limits.matchAll(/^\|[^|]*\| (\d[^|]*) \|$/gm)].map((row) => row[1]!.match(/\d[\d,]*/g)!.map((number) => Number(number.replace(",", ""))))
+  const mib = 1_048_576
+  expect(said).toEqual([
+    [FUNCTION_MAX],
+    [1_024],
+    [DEFAULTS.budget],
+    [HOSTED_LIMITS.load / 1_000, HOSTED_ANSWERS.list / mib],
+    [HOSTED_LIMITS.call / 1_000],
+    [HOSTED_ANSWERS.call / mib],
+    [CALLS.chat, CALLS.tenant, CALLS.process]
+  ])
 })
 
 // The guide's own text of the step, run by a shell with an `openssl` and a

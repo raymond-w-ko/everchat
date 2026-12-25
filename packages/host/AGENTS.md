@@ -17,6 +17,9 @@ every file, and says why the package is there ("Be modular").
   the config, and the load of its functions for a chat ("The provider"). Its
   tests, `src/provider.test.ts`, load from a server of `tests/provider.ts`, a
   fake provider over HTTP on 127.0.0.1, with the TestClock for each limit.
+- `tools/providerexample.ts`, outside the package: the example of a provider,
+  for a person to copy (`docs/deploy.md`, section 9). It is not in the container
+  image. `hosted.test.ts` starts it, by its path.
 - `packages/host/tests/held.ts`: the entry (its `run`) with its start held
   in the bind, and again after the take of the lease, each until its
   standard input gives a line or ends, and with no interruption of that
@@ -32,7 +35,8 @@ every file, and says why the package is there ("Be modular").
   container image"). `docs/deploy.md`: the guide for the administrator of a
   deployment; `src/main.test.ts` reads its example of the config and its
   order of the tables, and runs its step for the user's password with an
-  `openssl` and a client of its own.
+  `openssl` and a client of its own; it also compares the guide's limits of a
+  provider with the code's.
 - `packages/host/tests/certs.ts`: a certificate authority and its server
   certificates for the cases over TLS, made in the process, so that no key
   is in the repository and no `openssl` is needed.
@@ -71,7 +75,11 @@ every file, and says why the package is there ("Be modular").
   each call's tenant and chat, a refusal's reason, a function that the config
   does not name, and the line of one that is not there; a provider that is down
   at the start, and one whose calls alone fail (the health, the replies, and no
-  request more to the model); the database away while the host serves (503
+  request more to the model); the example provider (`tools/providerexample.ts`)
+  as a process, with two tenants: a search, a read of what it found, the answer;
+  a read that the config does not name; its end and its start again under a host
+  that serves; a call of a provider in flight at a SIGTERM and at a SIGKILL (the
+  provider hears its end, and the next host does not send it again); the database away while the host serves (503
   busy on each route, the health 200, then the host goes on); the password
   of the store's user changed while the host serves, its connections ended
   and a turn in flight (`tests/rotated.ts`: 503 busy until the secret has

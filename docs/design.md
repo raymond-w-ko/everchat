@@ -265,17 +265,30 @@ Where the research recommends something else, this document holds:
   a service outside EverChat that the deployment runs. EverChat asks the provider for
   one list for all chats when a chat loads, sends the tenant's and the chat's UUID with
   each call, and validates the definitions, the arguments and the results. The provider
-  adds the secrets.** [Q21, Q28; ec-16, decisions 2 and 3] Reason: a fixed
-  list cannot carry the secrets of each tenant and person; with the provider, EverChat
+  adds the secrets. The deployment's config names the functions that a chat may use, at
+  first ones that only read, and every other one is refused.** [Q21, Q28; ec-16, decisions
+  1, 2 and 3] Reason: a fixed list cannot carry the secrets of each tenant and person; with the provider, EverChat
   holds no secret of a tenant and no credential of a person, only its own credentials. The
   costs: one more request for each call, and a function fails while the provider is down.
-  Evidence: `docs/research/function-sources.md`, "Where secrets live" (P1) and "What
-  EverChat must refuse or limit".
-- **The provider speaks MCP, the version of 2026-07-28 over HTTP. The repository gets a
-  small example provider, so that a person can see it work. If the provider does not
-  answer at a load, the chat gets the last list that worked, which the process keeps in
+  With a list in the config, a new function of the provider does nothing until the
+  deployment allows it. Evidence: `docs/research/function-sources.md`, "Where secrets
+  live" (P1) and "What EverChat must refuse or limit". As built: `docs/host.md`, section
+  1, "The functions of a provider"; the load is the hosted entry's
+  (`packages/host/src/provider.ts`).
+- **The two UUIDs of a call say which chat asks, and prove no person. So a hosted chat
+  has only functions whose answers are the same for everyone, until there is a proof of
+  the person. The page that a person has open comes as one labelled line in the text of
+  the message, with no field of its own.** [ec-16, decisions 2 and 6] Reason: whoever has
+  the provider's key can call for any chat; and a turn after a crash runs with nobody
+  there, so a token of the person with each message would not be enough. The line needs no
+  code; the cost is that it stays in the log and reads as the person's words. The guide
+  for both: `docs/deploy.md`, section 9. Evidence: none.
+- **The provider speaks MCP, the version of 2026-07-28 over HTTP, and no older one. The
+  repository has a small example provider (`tools/providerexample.ts`, `just
+  provider-example`), so that a person can see it work; it is not in the container
+  image. If the provider does not answer at a load, the chat gets the last list that worked, which the process keeps in
   memory; with none, as in a new process, it loads without the provider's functions, and
-  gets them at a later load.** [Q48, Q49; ec-16, decision 4] Reason: a chat that loads
+  gets them at a later load.** [Q48, Q49; ec-16, decisions 4, 5 and 8] Reason: a chat that loads
   without its functions has none until it unloads, and its head changes twice, each time
   with a new prompt cache; with the kept list, only the calls fail while the provider is
   down (`docs/host.md`, section 1, "The functions of a provider"). In the
@@ -293,7 +306,9 @@ Where the research recommends something else, this document holds:
   After a yes, EverChat runs the recorded call, and the result starts a turn. An approval
   waits 7 days at most. In the local use, the person answers in the terminal. A built-in
   function says in its code that it needs approval; a function of the provider says it
-  with a field in its definition.** [Q11, Q32, Q43] Reason: nothing waits in memory, so an
+  with a field in its definition. As built, a hosted chat has no approval yet, and a
+  function of the provider that needs one is left out.** [Q11, Q32, Q43] Reason: nothing
+  waits in memory, so an
   approval works across an unload, a crash and an upgrade, and the person approves the
   exact call that runs; with no function `propose`, the model cannot forget it, and a
   provider's function needs no second name. EverChat trusts the backend for who answered.

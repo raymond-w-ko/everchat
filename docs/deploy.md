@@ -17,7 +17,8 @@ a user, a secret and a host of its own.
 6. [The health, and a rolling deploy](#6-the-health-and-a-rolling-deploy)
 7. [On Amazon ECS](#7-on-amazon-ecs)
 8. [What the backend does](#8-what-the-backend-does)
-9. [Later](#9-later)
+9. [Functions of your own](#9-functions-of-your-own)
+10. [Later](#10-later)
 
 ## 1. What you need
 
@@ -180,7 +181,7 @@ The config is JSON. You write it, and the host only reads it. It holds no secret
 | `origins` | the origins of the web pages that may use the host, at most 64 |
 | `login` | optional: `{ "aws": { "secret": "<name or ARN>", "region": "<region>" } }` takes the user and the password from AWS Secrets Manager |
 | `instructions` | optional: your own instructions for every chat, at most 32,768 bytes |
-| `provider` | optional: `{ "name": "guide", "url": "https://tools.acme.test/mcp", "functions": ["search", "read"] }`, a service that gives every chat [functions of your own](#functions-of-your-own) |
+| `provider` | optional: `{ "name": "guide", "url": "https://tools.acme.test/mcp", "functions": ["search", "read"] }`, a service that gives every chat [functions of your own](#9-functions-of-your-own) |
 
 A field that is not in this list is refused. `packages/host/AGENTS.md` and
 `packages/mariadb/AGENTS.md` hold each rule.
@@ -197,7 +198,7 @@ deletes it from its environment:
 | `EVERCHAT_MARIADB_USER`, `EVERCHAT_MARIADB_PASSWORD` | the store's user. Not needed with `login` |
 | `EVERCHAT_HOST_SECRET` | the secret that signs the tokens, in hexadecimal digits, 32 bytes at least (`openssl rand -hex 32`). The backend has the same one |
 | `EVERCHAT_GATEWAY_URL`, `EVERCHAT_GATEWAY_KEY` | the address for the models, and its key |
-| `EVERCHAT_PROVIDER_KEY` | the key of the `provider`, 8 characters at least. Not needed with none |
+| `EVERCHAT_PROVIDER_KEY` | the key of the `provider`, 8 characters at least ([section 9](#9-functions-of-your-own)). Not needed with none |
 
 All but the user's name are secrets, the address for the models too: keep them
 where your system keeps secrets. To try the host on one machine, write them with
@@ -209,49 +210,6 @@ RDS writes. The process finds its credentials for AWS as every program with
 AWS's SDK does; on ECS that is the task's role, not the execution role. It needs
 `secretsmanager:GetSecretValue` on the secret, and `kms:Decrypt` if the secret
 has a key of your own.
-
-### Functions of your own
-
-With `provider`, each chat can call functions of a service that you run. It speaks
-MCP over HTTP, the version 2026-07-28. The host sends it `EVERCHAT_PROVIDER_KEY` as
-the bearer token of each request.
-
-- `name` stands before each function: the model calls `guide.search`.
-- `url` is an `https:` address, or `http:` for the same machine only. Put no key in
-  it: a key belongs in the variable.
-- `functions` names what a chat may use, 1 to 100. The model never sees any other
-  tool of the service, and cannot call it. So a new tool there does nothing until
-  you name it here and start the host again.
-
-Every chat has the same functions. Each call says which tenant and which chat asks,
-in its `_meta`: `io.everchat/tenant` and `io.everchat/chat`, two UUIDs.
-
-> **This is enough only for functions whose answers are the same for everyone**, such
-> as a search in your help texts. It does not prove which person asks, and whoever
-> holds the key can call for any chat. Do not offer a function that reads or changes a
-> person's own things: that waits for a proof of the person, which EverChat does not
-> have yet.
-
-When your service refuses a call with a reason (a tool result with `isError`), the
-model's program gets that reason. A function that needs an approval is left out,
-since nobody can give one in a hosted chat. For each function that is left out, or
-that your service does not have, the host prints one line on its standard error.
-
-Your service may be down, slow or changed while the host runs:
-
-- The host starts and serves without it. It asks for the list of functions when a
-  chat loads, at most once a minute for all chats, and waits 5 seconds at most.
-- When there is no answer, the chats keep the last list that worked, and the host
-  asks again after 30 seconds at the earliest. A host that has had no list since its
-  start loads its chats without these functions. A chat gets them when it loads
-  again, which is after 6 minutes with no work.
-- A call has 30 seconds. A call that fails is an error in the model's program, and
-  the chat goes on.
-- When the list changed, the host prints one line, and each chat has the new list from
-  its next load. Each change costs a new prompt cache in every chat, so put no date
-  and no count in a description. The order of your list does not matter.
-- At one time, your service gets at most 4 calls of a chat, 16 of a tenant and 64 of
-  the host. The others wait their turn inside their 30 seconds.
 
 ## 5. Run the host
 
@@ -481,7 +439,143 @@ The host refuses the two routes to a web page. The whole interface is in
 [host.md](host.md): sections 3 and 4 for a client, "The backend's routes", and
 section 6 for the tokens.
 
-## 9. Later
+## 9. Functions of your own
+
+A chat can call functions of a service that you run, the **provider**: for example
+a search in your help texts. The provider is an MCP server over HTTP. With none, a
+chat has the memory and the date.
+
+`tools/providerexample.ts` is a small one that works, with a search and a read over a
+few made-up texts. Start it next to a host on one machine, and copy it for your own:
+
+```sh
+(set -a; . ./secrets.env; exec just provider-example)   # needs EVERCHAT_PROVIDER_KEY there
+```
+
+### The config and the key
+
+```json
+{
+  "provider": {
+    "name": "guide",
+    "url": "https://tools.acme.test/mcp",
+    "functions": ["search", "read"]
+  }
+}
+```
+
+- `name` stands before each function: the model's program calls `guide.search`.
+- `url` is an `https:` address, or `http:` for the same machine only.
+- `functions` names what a chat may use, 1 to 100. The model never sees any other
+  tool of the service, and cannot call it. So a new tool there does nothing until
+  you name it here and start the host again. Begin with functions that only read.
+
+The key is a secret that you make, such as `openssl rand -hex 32`. The host reads it
+from `EVERCHAT_PROVIDER_KEY` and sends it as the bearer token of each request; the
+service refuses a request without it. Put no key in `url`: the host takes the key out
+of what the service answers, but only the one from the variable. On ECS it is one more
+entry of `secrets` ([section 7](#7-on-amazon-ecs)):
+
+```json
+{ "name": "EVERCHAT_PROVIDER_KEY", "valueFrom": "<ARN>" }
+```
+
+The host reads it once, at its start. For a new key, let the service take both the old
+and the new one until the host has started with the new one.
+
+### The service
+
+**The protocol's version** is 2026-07-28, and no older one. With the official SDK for
+TypeScript, `@modelcontextprotocol/server` (tried with 2.4.0), that is a matter of
+the entry point:
+
+| Entry point | With EverChat |
+| --- | --- |
+| `createMcpHandler`, with its defaults | works. It serves clients of the older versions at the same address too |
+| a server that you connect to the older transport yourself (`WebStandardStreamableHTTPServerTransport`, or the one for Node) | does not work: the host says `It did not connect with the protocol's version 2026-07-28`. Give the same server to `createMcpHandler` |
+
+**The names and the descriptions** of the functions stand at the start of each request to
+the model, in the chats of all tenants. So:
+
+- put nothing secret in them: the model may repeat them to anyone;
+- put nothing in them that changes by itself: no date, no count, no version. Each
+  change costs a new prompt cache in every chat. The order of your list does not
+  matter.
+
+**One list for all.** Every chat of the deployment has the same functions. When someone
+may not do something, refuse the call: a tool result with `isError` and a reason. The
+model's program gets that reason.
+
+**Who asks.** Each call has two UUIDs in its `_meta`: `io.everchat/tenant` and
+`io.everchat/chat`. The model neither sees nor sets them.
+
+> **This is enough only for functions whose answers are the same for everyone**, such
+> as a search in your help texts. It does not prove which person asks, and whoever
+> holds the key can call for any chat. Do not offer a function that reads or changes a
+> person's own things: that waits for a proof of the person, which EverChat does not
+> have yet.
+
+What the service answers goes to the model as it is, and the model may follow an order
+that it reads there. So be careful with texts that your users wrote.
+
+### The limits
+
+| What | Limit |
+| --- | --- |
+| a function's name, with `guide.` before it | 64 characters |
+| a description | 1,024 characters |
+| the functions as the model reads them, all together | 32,768 characters |
+| a load of the list | 5 seconds, 4 MiB |
+| a call, with its wait for a turn | 30 seconds |
+| the answer to a call | 1 MiB |
+| calls at one time | 4 of a chat, 16 of a tenant, 64 of the host. The others wait their turn |
+
+A structured result counts twice when the service sends the same as text beside it, as
+MCP advises. For a long text, use a function with no output schema.
+
+A function past one of the first three is left out. So is one that needs an approval,
+since nobody can give one in a hosted chat, and one that the service does not have. The
+host prints one line for each on its standard error.
+
+### When the service is down, slow or changed
+
+- The host starts and serves without it. It asks for the list of functions when a
+  chat loads, at most once a minute for all chats.
+- When there is no answer, the chats keep the last list that worked, and the host
+  asks again after 30 seconds at the earliest. A host that has had no list since its
+  start loads its chats without these functions. A chat gets them when it loads
+  again, which is after 6 minutes with no work.
+- A call that fails is an error in the model's program, with what was wrong. The chat
+  goes on, and the next call works once the service is back.
+- When the host ends in the middle of a call, its request to the service is closed.
+  The next host does not send the call again. It tells the model that the call may or
+  may not have finished, and the model may then call again.
+- When the list changed, the host prints one line, and each chat has the new list from
+  its next load.
+
+### Where the person is in your app
+
+The model does not know which page of your app the person has open. Your page can tell it,
+with one short line in the text of the message:
+
+```json
+{ "text": "[Page: Team settings, /team/settings]\n\nHow do I invite someone?" }
+```
+
+Say in the config's `instructions` what it means: `A first line such as [Page: ...] was
+added by the app. It names the page that the person has open.`
+
+For EverChat this line is part of the message. It stays in the chat's log for ever, and
+it reads as the person's own words:
+
+- make it from your app's own names of its pages, not from texts that other people wrote,
+  and put nothing secret in it;
+- keep it short: it costs tokens in each message;
+- a client that shows the log gets it with the text, so take it off there if the person
+  should not see it;
+- it proves nothing: a person can write such a line too.
+
+## 10. Later
 
 **A new release.** When it changes the schema (`skeema diff` shows it), apply the
 files first, then deploy the new host. A host checks the tables only at its

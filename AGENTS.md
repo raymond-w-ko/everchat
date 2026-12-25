@@ -74,12 +74,14 @@ Each of the three cut out of `local` holds less than its row says:
 `openai` has the wire for OpenAI and none for Anthropic, `sqlite` an
 entry for Bun only (`./bun`), and `codemode` two engines, `./thread`
 (the engine in a worker thread) and `./inline` (the engine in the
-caller's own thread), but none in a separate Worker. So do the two new
-ones: `server` is the host with no lease and no provider, and `mcp` has
-the client and its connection over HTTP (`./http`), which `local` uses for
-its connectors and `host` for its provider. And `wakeups` has
-only its first module, `./time`: the check of a zone and the parse of a
-wake-up's time. `mariadb` has the store on MariaDB (`./store`:
+caller's own thread), but none in a separate Worker. `server` is the host
+alone: the lease is in `mariadb`, and the provider in `host`. `mcp` has the
+client (`.`: the load of a server's functions, their checks, a call) and its
+connection over HTTP (`./http`), which `local` uses for its connectors and
+`host` for its provider. `wakeups` has all of the wake-ups for the local use:
+the times (`./time`), the source of their messages (`./source`), the firer
+(`./firer`), the model's functions (`./functions`) and the person's command
+(`./commands`); a hosted chat has none. `mariadb` has the store on MariaDB (`./store`:
 `checkedStore`, which runs the start's check of the schema, `./check`, and
 the check of the stage's name, and then gives the take of the lease of the
 deployment, `./lease`, whose fence is the first statement of each write,
@@ -89,8 +91,9 @@ TLS (`./client`), whose login may change while the host runs; `aws` has
 the login from AWS Secrets Manager; the store's user's rights are
 `schema/mariadb-admin/grants.sql`, and the hosted entry that serves it is
 `packages/host/src/main.ts` (`just host <config>`). `host` holds that
-entry, and `stack` the stack of a host's chat, which the entry and
-`everchat serve` of `local` share.
+entry and the load of its provider's functions (`src/provider.ts`), and
+`stack` the stack of a host's chat, which the entry and `everchat serve` of
+`local` share.
 `cloudflare` does not exist yet.
 
 Run the full check (see "Checks") before you say that a change is done.
@@ -127,7 +130,10 @@ The rest:
   `tools/schema.ts` is the recipe `just schema`, and with `--check` a step
   of `just check`; `tools/schema.test.ts` is its tests.
   `tools/containerimage.test.ts` checks, with no Docker, what gets into the
-  container image.
+  container image. `tools/mcpexample.ts` is an example of a connector for the
+  local use (`just mcp-example`), and `tools/providerexample.ts` one of a
+  provider for hosted chats (`just provider-example`; its tests,
+  `tools/providerexample.test.ts`, and `packages/host/tests/hosted.test.ts`).
   `tools/golden.ts` makes `packages/local/tests/golden.json` from the old
   code. `tools/probe.ts` sends real requests to a vendor (see "Model access
   through the author's inference gateway"). `tools/sample.ts` makes a chat

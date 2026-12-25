@@ -96,7 +96,7 @@ The code is `packages/core/src/turn.ts`.
 | For | one person, on their own machine | many tenants, behind a company's own backend |
 | Interface | a terminal; `everchat serve` adds a web page for development | HTTP and WebSocket |
 | Database | SQLite, one file | MariaDB 10.11 or 11.8 |
-| Functions | shell, files, MCP servers, reminders, the memory | the memory and the date, for now |
+| Functions | shell, files, MCP servers, reminders, the memory | the memory, the date, and those of the company's own service, over MCP |
 | Entry | `packages/local/src/main.ts` | `packages/host/src/main.ts` |
 
 ```mermaid
@@ -114,6 +114,7 @@ flowchart LR
   end
   lp --> gateway[Inference gateway]
   hp --> gateway
+  hp -->|calls functions, over MCP| provider[Company's provider]
   gateway --> model[Model]
 ```
 
@@ -141,6 +142,7 @@ flowchart TD
   host --> stack
   host --> openai
   host --> mariadb
+  host --> mcp
   host --> aws
   aws --> mariadb
   mariadb --> sqlite
@@ -169,11 +171,13 @@ breaks these borders.
   of a call in the terminal, the web page for development, and the hosted
   process on MariaDB with its lease, where a backend makes chats and reads
   their token use over HTTP. The hosted process has a container image, a health
-  check, and a password that can change while it runs;
+  check, and a password that can change while it runs. Its chats can call
+  functions of the company's own, whose answers are the same for everyone,
+  such as a search in help texts (`tools/providerexample.ts` is an example);
   [deploy.md](deploy.md) is the guide to deploy it.
 - **Not built yet:**
-  - in a hosted deployment: functions of the company's own, and approval of
-    a call;
+  - in a hosted deployment: a proof of the person, which functions that read
+    or change a person's own things wait for, and approval of a call;
   - subagents, hooks, images, Anthropic's API, and the Cloudflare build.
 - **Not done yet:** a first real deployment. The image and the guide were tried
   on a MariaDB in Docker only.

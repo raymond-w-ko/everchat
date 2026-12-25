@@ -132,6 +132,19 @@
 //   the host starts and its health is good, one load serves two chats, and
 //   each message gets its reply with two requests to the model, the fault
 //   being an error in the program.
+// - The example provider (`tools/providerexample.ts`) as a process: in the
+//   chats of two tenants, a search, a read of what the search found, the
+//   answer, and the example's own lines, each with its tenant and chat; with a
+//   config that names the search alone, the read fails in the program and
+//   never comes to the provider.
+// - The example killed under a host that serves, and started again at its
+//   port: meanwhile each message gets its one reply, the fault in the program's
+//   result, also in a chat of another tenant that loads then; after, the same
+//   chats call it with no restart.
+// - A call of a provider in flight when its host ends, by SIGTERM and by
+//   SIGKILL: the provider hears the end of the request; the next host goes on
+//   with the turn and does not send the call again; the model reads that the
+//   program was cut, and its next program's call is answered.
 // - A store that a host cannot use at its start: seven faults, over TCP and
 //   TLS (an authority that did not sign, a name that the certificate has
 //   not, ...) and by a socket, each with its own line and with no user,
@@ -192,6 +205,8 @@ const ENTRY = path.join(import.meta.dir, "../src/main.ts")
 const HELD_ENTRY = path.join(import.meta.dir, "held.ts")
 // The entry with the tests' client of AWS Secrets Manager.
 const QUICK_ENTRY = path.join(import.meta.dir, "quick.ts")
+// The repository's example of a provider.
+const EXAMPLE = path.join(import.meta.dir, "../../../tools/providerexample.ts")
 const ROTATED_ENTRY = path.join(import.meta.dir, "rotated.ts")
 
 // The administrator's files, and the tables whose rows are of a chat.
@@ -225,11 +240,26 @@ const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
 // The fake vendor: each request gets a reply of text, in OpenAI's frames:
 // the answer to the newest of the cases' messages (`MESSAGES`) in the
 // request, so that each reply's text is known before the case runs.
-const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the refused message", "the deploy's message", "the crash's message", "the long message", "the provider's message"]
-// The message whose answer comes after a program that calls the provider.
+const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the refused message", "the deploy's message", "the crash's message", "the long message", "the provider's message", "the help question", "the cut call's message"]
+// The messages whose answer comes after programs that call the provider.
 const PROVIDED = "the provider's message"
+const HELP = "the help question"
+const CUT_CALL = "the cut call's message"
 const PROGRAM = `const found = await guide.search({ q: "x" })
 return found + "; " + await guide.read({}).catch((error) => error.message)`
+const SEARCH = `return await guide.search({ query: "password" })`
+const READ = `return await guide.read({ id: "reset-password" })`
+// The programs of a turn, by its message: the next one after those that the
+// request has the results of, or none, and then the answer comes. As a model
+// does, the second program of `HELP` reads what the first one found, and there
+// is none when it found nothing.
+const programOf = (said: string, body: string): string | undefined => {
+  const results = (JSON.parse(body) as { input: Array<{ type?: string; output?: unknown }> }).input.filter((one) => one.type === "custom_tool_call_output").map((one) => JSON.stringify(one.output))
+  if (said === `the answer to ${PROVIDED}`) return [PROGRAM][results.length]
+  if (said === `the answer to ${CUT_CALL}`) return [SEARCH, SEARCH][results.length]
+  if (said === `the answer to ${HELP}`) return results.length === 0 ? SEARCH : results.length === 1 && results[0]!.includes("reset-password") ? READ : undefined
+  return undefined
+}
 const answerTo = (body: string): string => {
   const newest = MESSAGES.map((said) => ({ said, at: body.lastIndexOf(said) })).filter((one) => one.at >= 0).sort((x, y) => y.at - x.at)[0]
   return newest === undefined ? "no message of the cases" : `the answer to ${newest.said}` + (newest.said === LONG ? " and more of it".repeat(200) : "")
@@ -293,8 +323,10 @@ const vendor = () => {
         refusals += 1
         return Response.json({ error: { type: key, code: key, message: `the key ${key} is refused` } }, { status: refusals === 1 ? 503 : 401 })
       }
-      if (said === `the answer to ${PROVIDED}` && !body.includes("custom_tool_call_output")) {
-        const output = [{ id: "ctc_1", type: "custom_tool_call", call_id: "call_1", name: "run", input: PROGRAM }]
+      const input = programOf(said, body)
+      if (input !== undefined) {
+        const id = crypto.randomUUID()
+        const output = [{ id: "ctc_" + id, type: "custom_tool_call", call_id: "call_" + id, name: "run", input }]
         const program = { type: "response.completed", response: { id: "resp_1", status: "completed", output, usage, service_tier: "default" } }
         return new Response(frame(program), { status: 200, headers: { "content-type": "text/event-stream" } })
       }
@@ -830,6 +862,154 @@ for (const server of PATHS) {
       expect(await results(second, c)).toContain("guide.search: the call failed (the server answered with the HTTP status 503).")
       expect(await stop(second, "SIGTERM")).toBe(130)
     }, SLOW)
+
+    // The example provider as a process, on `port` of 127.0.0.1: its address,
+    // its lines once they hold `count` calls, and its end, as of a machine
+    // that is gone.
+    const example = async (port: number) => {
+      const proc = Bun.spawn(["setpriv", "--pdeathsig", "KILL", "--", process.execPath, EXAMPLE, "--port", String(port)], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "inherit",
+        env: { PATH: process.env.PATH, EVERCHAT_PROVIDER_KEY: PROVIDER_KEY }
+      })
+      const kill = async () => {
+        proc.kill("SIGKILL")
+        await proc.exited
+      }
+      open.push(kill)
+      const out = reading(proc.stdout)
+      return { url: (await out.seen("\n")).split("\n")[0]!, kill, all: out.all }
+    }
+
+    // The log of a chat after a message `text` and its turn, from message
+    // `from` on: the kind and the text of each.
+    const answered = async (h: Host, chat: string, auth: string, text: string, key: string, from = 0) => {
+      const got = await send(h, chat, auth, text, key)
+      expect(got.status).toBe(200)
+      await ended(h, chat, auth, got.body.n as number)
+      const log = await messages(h, chat, auth)
+      if (!Array.isArray(log)) throw new Error(`no messages: ${log}`)
+      return log.slice(from).map((one) => [one.kind, one.text])
+    }
+    const FOUND = JSON.stringify({ found: [{ id: "reset-password", title: "Reset your password" }] }, null, 2)
+    const HELPED: Array<Array<string>> = [["user", HELP], ["tool", SEARCH], ["echo", FOUND], ["tool", READ], ["echo", expect.stringMatching(/^Reset your password\n\nOpen Settings/)], ["asst", `the answer to ${HELP}`]]
+
+    test("the example provider, two tenants: a search, a read of what it found, the answer; the provider hears each call with its own tenant and chat; a host whose config names the search alone refuses the read, which the provider never gets", async () => {
+      const provider = await example(await serverPort())
+      const at = await place()
+      const config = (functions: ReadonlyArray<string>) => changed(at, "example-" + functions.length, (config) => {
+        config.provider = { name: "guide", url: provider.url, functions }
+      })
+      const tenants = await Promise.all([crypto.randomUUID(), crypto.randomUUID()].map(async (tenant) => {
+        const [chat, other] = (await chatsOf(at, tenant, 2)) as [string, string]
+        return { tenant, chat, other, auth: await token(tenant, [chat, other]) }
+      }))
+      const first = await host(at, config(["search", "read"]))
+      for (const { auth, chat } of tenants) expect(await answered(first, chat, auth, HELP, "key-1")).toEqual(HELPED)
+      expect(await stop(first, "SIGTERM")).toBe(130)
+      expect(await first.err).toBe("")
+
+      const second = await host(at, config(["search"]))
+      const { auth, other, tenant } = tenants[0]!
+      const log = await answered(second, other, auth, HELP, "key-1")
+      expect(log).toEqual([...HELPED.slice(0, 4), ["echo", expect.stringContaining("guide.read does not exist. Available: search.")], HELPED[5]!])
+      expect(log[4]![1]).not.toContain("Open Settings")
+      const bodies = fake!.asked.filter((one) => one.chat === other).map((one) => one.body)
+      expect(bodies.map((body) => [body.includes("Searches the help texts."), body.includes("Reads one help text whole.")])).toEqual([[true, false], [true, false], [true, false]])
+      expect(await stop(second, "SIGTERM")).toBe(130)
+      expect(await second.err).toBe("")
+
+      await provider.kill()
+      expect((await provider.all).trimEnd().split("\n").slice(1)).toEqual([
+        ...tenants.flatMap(({ chat, tenant }) => ["search", "read"].map((name) => `function=${name} tenant=${tenant} chat=${chat}`)),
+        `function=search tenant=${tenant} chat=${other}`
+      ])
+    }, SLOW)
+
+    test("the example provider goes down under a host that serves, and comes back: each message gets its one reply meanwhile, with the fault in the program's result, also in a chat of another tenant that loads while it is down; then the same chats call it again", async () => {
+      const port = await serverPort()
+      const provider = await example(port)
+      const at = await place()
+      const config = changed(at, "example", (config) => {
+        config.provider = { name: "guide", url: provider.url, functions: ["search", "read"] }
+      })
+      const [tenantA, tenantB] = [crypto.randomUUID(), crypto.randomUUID()]
+      const [a] = (await chatsOf(at, tenantA, 1)) as [string]
+      const [b] = (await chatsOf(at, tenantB, 1)) as [string]
+      const chats = [[a, await token(tenantA, [a])], [b, await token(tenantB, [b])]] as const
+      const h = await host(at, config)
+      expect(await answered(h, a, chats[0][1], HELP, "key-1")).toEqual(HELPED)
+
+      await provider.kill()
+      const failed = [["user", HELP], ["tool", SEARCH], ["echo", expect.stringContaining("guide.search: the call failed (the request got no answer).")], ["asst", `the answer to ${HELP}`]]
+      expect(await answered(h, a, chats[0][1], HELP, "key-2", 6)).toEqual(failed)
+      expect(await answered(h, b, chats[1][1], HELP, "key-1")).toEqual(failed)
+      expect(await healthOf(h.address!)).toEqual([200, { status: "serving" }])
+      expect([a, b].map((chat) => fake!.asked.filter((one) => one.chat === chat).length)).toEqual([5, 2])
+
+      const back = await example(port)
+      expect(await answered(h, a, chats[0][1], HELP, "key-3", 10)).toEqual(HELPED)
+      expect(await answered(h, b, chats[1][1], HELP, "key-2", 4)).toEqual(HELPED)
+      expect(await stop(h, "SIGTERM")).toBe(130)
+      expect(await h.err).toBe("")
+      await back.kill()
+      expect((await back.all).trimEnd().split("\n").slice(1)).toEqual(
+        ([[tenantA, a], [tenantB, b]] as const).flatMap(([tenant, chat]) => ["search", "read"].map((name) => `function=${name} tenant=${tenant} chat=${chat}`))
+      )
+    }, SLOW)
+
+    for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+      test(`a call of the provider in flight when its host ends by ${signal}: the provider hears the end of the call; the next host goes on with the turn at its start, sends that call no second time by itself, and tells the model that it was cut; the model's next program calls again, and the message gets its one reply`, async () => {
+        const arrived = Promise.withResolvers<void>()
+        const gone = Promise.withResolvers<void>()
+        const provider = provide({
+          tools: [tool("search")],
+          call: () => (provider.calls.length > 1 ? { content: [{ type: "text", text: "found" }] } : new Promise(() => {})),
+          front: async (request) => {
+            if (provider.calls.length === 0 && ((await request.clone().json()) as { method: string }).method === "tools/call") {
+              request.signal.addEventListener("abort", () => gone.resolve())
+              arrived.resolve()
+            }
+            return undefined
+          }
+        })
+        open.push(provider.stop)
+        const at = await place()
+        const config = changed(at, "provider-cut", (config) => {
+          config.provider = { name: "guide", url: provider.url, functions: ["search"] }
+        })
+        const tenant = crypto.randomUUID()
+        const [chat] = (await chatsOf(at, tenant, 1)) as [string]
+        const auth = await token(tenant, [chat])
+        const a = await host(at, config)
+        expect((await send(a, chat, auth, CUT_CALL, "key-1")).status).toBe(200)
+        expect(await within(arrived.promise, 15_000)).toBe(undefined)
+        const b = begin(at, config)
+        expect(await within(b.told(WAITING), 15_000)).toBe(WAITING)
+        await stop(a, signal)
+        expect(await within(gone.promise, 15_000)).toBe(undefined)
+        const served = await within(b.ready, 15_000)
+        if (served === "late") throw new Error("B did not take the lease")
+        // No send: these only read.
+        const all = await ended(served, chat, auth, 1)
+        expect(all.filter((event) => event.type === "end").map((event) => event.status)).toEqual(["done"])
+        const log = await messages(served, chat, auth)
+        if (!Array.isArray(log)) throw new Error(`no messages: ${log}`)
+        expect(log.map((one) => [one.kind, one.text])).toEqual([
+          ["user", CUT_CALL],
+          ["tool", SEARCH],
+          ["echo", expect.stringMatching(/^The program was cut when EverChat stopped\. It may or may not have finished\.[^]*guide\.search/)],
+          ["tool", SEARCH],
+          ["echo", "found"],
+          ["asst", `the answer to ${CUT_CALL}`]
+        ])
+        expect(provider.calls.map((one) => [one.name, one._meta["io.everchat/tenant"], one._meta["io.everchat/chat"]])).toEqual([["search", tenant, chat], ["search", tenant, chat]])
+        expect(fake!.asked.filter((one) => one.chat === chat).length).toBe(3)
+        expect(await stop(served, "SIGTERM")).toBe(130)
+        expect(await served.err).toBe(WAITING)
+      }, SLOW)
+    }
 
     test("a backend over HTTP: it makes the chats of two new tenants while the host serves, a repeat makes no second one, a tenant cannot take the other's UUID; the token use of a turn is read by its tenant alone, and is the same after a restart", async () => {
       const at = await place()
