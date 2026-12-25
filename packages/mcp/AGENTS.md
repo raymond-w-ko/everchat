@@ -7,16 +7,20 @@ The root `AGENTS.md` holds the rules for every file.
   functions from outside of a chat. It loads a server's definitions, checks
   them, and gives a chat's stack their declarations and their entries, of
   the core's shape; an entry calls the server's tool. The local connectors
-  use it now, and the provider of a hosted deployment later. Its entry: `.`
-  (`packages/mcp/src/client.ts`): `load`, its shapes and `DEFAULTS` (see
-  "The load and the call").
+  use it now, and the provider of a hosted deployment later. Its entries:
+  - `.` (`packages/mcp/src/client.ts`): `load`, its shapes, `DEFAULTS`,
+    `HOSTED_LIMITS`, and `withMeta` with the keys `TENANT` and `CHAT` (see
+    "The load and the call");
+  - `./http` (`packages/mcp/src/http.ts`): `httpTransport`, the connection
+    to a server over HTTP, with `LOCAL_ANSWERS` and `HOSTED_ANSWERS` (see
+    "The connection over HTTP").
 - The tests of one module sit next to it, in `packages/mcp/src/`.
 
 ## What it is not
 
-- No transport of its own: the caller gives one. Only `packages/local`
-  imports the transport of a program on stdio; a hosted deployment gives
-  its own.
+- No transport of a program on stdio: only `packages/local` imports it.
+  `load` takes the transport that the caller gives; for a server over HTTP,
+  that is `httpTransport`, for the local program and for a host.
 - No store and no terminal: what a chat keeps, its stack keeps; what the
   person sees, the program that holds the client shows.
 - No part of the core: the core does not know this package, and a chat
@@ -109,6 +113,14 @@ a sentence). It never fails, and no server can stop it:
   server (256), the first by name. The declaration that the model reads
   holds the shown schemas ("The shown schema"), never the schemas as they
   came (H1);
+- a function's name, `<server>.<member>`, has at most `NAME_MAX` (64)
+  characters, which is what the column `fn` of a call's row holds; a longer
+  one refuses the tool, with a sentence that gives the name and its length;
+- a server of another version of the protocol gives the refusal "It did not
+  connect with the protocol's version 2026-07-28.", over HTTP with the
+  status 400 when it answered with that. Another failure of a server over
+  HTTP gives why ("It did not connect: the server answered with the HTTP
+  status 401.");
 - a tool's setting (`Setting`: its own in `tools`, else its server's
   `approval`, else `auto`; a value that is no setting counts as `ask`):
   `deny` leaves it out with no refusal; `ask` lets it in with
@@ -145,14 +157,25 @@ time: the scope's end takes as long as the slowest close, not their sum.
   under the bound of the check's work. A fault is a `FunctionError` with
   each fault's path and sentence;
 - the SDK's `callTool`, with the tool's own name, under `call` (60,000
-  ms), and with a signal that the interruption of the entry's effect
-  aborts: when the program ends or is stopped, the request ends and the
+  ms), a limit of the whole call, also when the SDK sends it again for a
+  server that answers with a state to send back; and with a signal that the
+  limit and the interruption of the entry's effect abort: when the time is
+  over, or the program ends or is stopped, the request ends and the
   server is told it is cancelled. Calls on one connection run side by
   side, with no lock. Its options carry `toolDefinition`, a definition of
   EverChat's own (`{ name, inputSchema: { type: "object" } }`, G9): the SDK
   scans and compiles nothing of the server's, and asks no list again after
   a refusal of a header;
-- each error is a `FunctionError` with the server's or the SDK's text: a
+- the caller's values: `withMeta(entries, meta)` gives entries whose calls
+  carry `meta` in their `_meta`, beside the SDK's own keys. A hosted chat's
+  are its tenant's UUID (`io.everchat/tenant`, `TENANT`) and its own
+  (`io.everchat/chat`, `CHAT`). They are bound to the entries and not to
+  the load, so one load can serve many chats. The model does not see them,
+  and a program cannot set them: they are in no declaration, and a `_meta`
+  in a program's arguments is an argument. The local program calls no
+  `withMeta`, and its calls carry none;
+- each error is a `FunctionError` with the server's or the SDK's text (over
+  HTTP, see "The connection over HTTP"): a
   result with `isError`, a refusal of the protocol (an unknown tool), the
   time limit, a connection that is gone (it names the server); a cause with
   no text (a null prototype) gives the ordinary sentence of a failed call.
@@ -184,9 +207,14 @@ time: the scope's end takes as long as the slowest close, not their sum.
   the list is joined only until it is past `max`);
 - nothing here writes the store: the call's row is `calls.ts`'s.
 
-Four known limits. The SDK reads a whole answer into memory before any
-bound here can act, so `hard` bounds what the program and the store get,
-not what the process reads. An error's text past `max` has no way to the
+The limits of a hosted chat are `HOSTED_LIMITS`, which its host gives to
+`load`: 5,000 ms for a load, 30,000 ms for a call, 1 MiB for a result
+(`hard`). The local program keeps `DEFAULTS`.
+
+Four known limits. On stdio, the SDK reads a whole answer into memory before
+any bound here can act, so `hard` bounds what the program and the store get,
+not what the process reads (over HTTP, the connection bounds that too). An
+error's text past `max` has no way to the
 rest: an error is a message, and a failed call keeps no whole text. And
 EverChat sends no `Mcp-Param-*` header (G10): the `x-mcp-header` of a
 tool's schema is not read, so a server over HTTP that asks for such a
@@ -194,8 +222,48 @@ header refuses the call, and the program gets that refusal. And the
 candidates of a load (each form, shown schema and compiled check) are held
 to the load's end, with no bound of their bytes: at the default `load`, 256
 tools of 4,000 to 16,000 properties gave a peak of 549 to 671 MB
-(ec-ghh1t); the person names the servers. The bound of a hosted
-provider's answers, and of its load's memory, is the server plan's.
+(ec-ghh1t); the person names the servers. The bytes of a hosted
+provider's answers are bounded (`HOSTED_ANSWERS`); the memory of its load
+is not, beyond that.
+
+## The connection over HTTP
+
+`http.ts` says each rule at its place; this is their summary.
+`httpTransport(url, headers, answers)` is the SDK's transport over HTTP,
+with fixed headers and no sign-in flow, behind a transport of EverChat's
+own. The local connectors use it, and a host uses it for its provider.
+
+- **The bytes of an answer are bounded while they are read** (`Answers`):
+  past the bound nothing more is read, the server's stream is closed, and
+  the request fails with the bound in its sentence. `call` is the bound of
+  each answer to a call, `list` of all the answers of a load together (the
+  discovery and every page). A hosted chat's (`HOSTED_ANSWERS`): 1 MiB and
+  4 MiB. The local program's (`LOCAL_ANSWERS`): 128 MiB each, two times
+  `HARD`, so that a result past `HARD` still fails with its size. What
+  counts is the whole message, after its decompression: a server that gives
+  a structured result and the same as a text sends it two times, and both
+  count.
+- **No text of an HTTP error, and no header, leaves it.** Each failed
+  request is an `HttpError` in EverChat's own words, with the status at
+  most: "the server answered with the HTTP status 500". The body and the
+  headers of such an answer are not read, also when the body is an error of
+  the protocol. The error of a tool (`isError`) and an error of the protocol
+  that come with the status 200 are no HTTP errors: their texts reach the
+  program, with the rule below.
+- **A header's value is taken out of what the server says**: of each text
+  and key of each message (a result, an error, a definition), before the
+  client sees it. In its place stands `TAKEN`, "[a header's value, taken
+  out]". It looks for each header's value of at least `SECRET` (8)
+  characters, and for the part after its scheme (`Bearer <key>`). Limits
+  that you meet: a value in another encoding, or cut in two, is not found;
+  a header's value that is no key (a date, a name) is taken out too; and a
+  key in the address is not looked for, so put a key in a header.
+- **A request ends with its answer.** An answer that ends with no result
+  fails at once, and nothing asks for a stream again. A request that is cut
+  (a time limit, an interruption, a load that is given up) closes its POST:
+  in the version 2026-07-28 that is how a server hears that it is cancelled.
+
+The tests, `http.test.ts`, run real servers on 127.0.0.1.
 
 ## The form of a schema
 
@@ -429,9 +497,11 @@ built-in module, and must not reach `packages/local/`, `packages/openai/`,
 core's row there forbids `packages/mcp/`, so the core does not reach it.
 The type program `packages/mcp/tsconfig.json`: its files are checked with
 no Bun and no Node types. The program lists the core's file of
-declarations, `packages/core/tsconfig.core.d.ts`; a source that needs a
-global beyond it gets a file of the package's own, never a declaration in
-a source file. The type program passes what that file names, the core's
+declarations, `packages/core/tsconfig.core.d.ts`, and the package's own,
+`packages/mcp/tsconfig.mcp.d.ts` (`fetch`, `URL` and the web standards
+beside it, for `http.ts`); a source that needs another global gets it
+there, never by a declaration in a source file. The type program passes
+what those files name, the core's
 `node:crypto` too, and refuses only a module that none names: the list of
 built-ins of `tools/graph.ts`, which gives the package's files none, is
 what refuses each module of Bun or of Node there. Its tests may import any

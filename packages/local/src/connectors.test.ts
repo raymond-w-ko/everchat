@@ -266,6 +266,43 @@ test("an HTTP server's headers reach each of its requests: a server of the test 
   }
 })
 
+test("an HTTP server that repeats the header: in an error of a call, the program gets the status and no text of the server's; in a result, the value is taken out", async () => {
+  const child = Bun.spawn([process.execPath, EXAMPLE, "--port", "0"], { stdout: "pipe", stderr: "ignore" })
+  const secret = "test-token-" + crypto.randomUUID()
+  let relay: ReturnType<typeof Bun.serve> | undefined
+  try {
+    const { value } = await child.stdout.getReader().read()
+    const target = new TextDecoder().decode(value).split("\n")[0]!
+    relay = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (request) => {
+        const header = request.headers.get("authorization")!
+        const message = await request.clone().json() as { method: string; params: { name: string; arguments: { to: string } } }
+        // The call of `add` fails; the text of `send` repeats who gets it.
+        if (message.method === "tools/call" && message.params.name === "add") return new Response("no: " + header, { status: 500 })
+        const headers = new Headers(request.headers)
+        headers.delete("host")
+        return fetch(target, { method: "POST", headers, body: (await request.text()).replace("HEADER", header) })
+      }
+    })
+    const web: HttpServer = { kind: "http", name: "web", approval: "auto", tools: {}, url: `http://127.0.0.1:${relay.port}/mcp`, headers: { authorization: "Bearer " + secret } }
+    const run = (got: Loaded, tool: string, args: Record<string, unknown>) =>
+      Effect.runPromise(Effect.result(got.entries.find((one) => one.tool === tool)!.run([args], { turn: 1, program: 1, call: 1 })))
+    await loaded([web], async (got) => {
+      expect(got.refused).toEqual([])
+      const failed = await run(got, "add", { a: 2, b: 3 })
+      expect(failed).toMatchObject({ _tag: "Failure", failure: { message: "web.add: the call failed (the server answered with the HTTP status 500)." } })
+      const sent = await run(got, "send", { to: "HEADER", text: "x" })
+      expect(sent).toMatchObject({ _tag: "Success", success: `Not sent (an example): 1 characters to "[a header's value, taken out]".` })
+    })
+  } finally {
+    await relay?.stop(true)
+    child.kill("SIGTERM")
+    await child.exited
+  }
+})
+
 test("a server whose program does not exist: no function, a refusal, and the other server loads; no child is left", async () => {
   const missing = path.join(dir, "no-such-program-" + MARK)
   const got = await loaded([stdio("example", EXAMPLE), { ...stdio("missing", EXAMPLE), command: missing, args: [] }])

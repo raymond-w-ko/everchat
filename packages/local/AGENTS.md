@@ -242,7 +242,9 @@ How to test them:
   `packages/local/src/connectors.ts` makes each server's transport: a
   program on stdio is started as a child, with its `command`, `args` and
   `cwd` (the work directory when none); an HTTP address is reached with its
-  `url` and `headers`. `everchat inspect` and `everchat serve` start none.
+  `url` and `headers`, through the client's own transport
+  (`httpTransport` of `@everchat/mcp/http`; `packages/mcp/AGENTS.md`, "The
+  connection over HTTP"). `everchat inspect` and `everchat serve` start none.
   The SDK starts each program on stdio two times for a load (its version
   probe runs on a sibling process), so a server with effects at its start
   has them twice. A program on stdio shares EverChat's session and
@@ -299,6 +301,14 @@ How to test them:
   of the list; `ask` leaves it out too, until approval is built; with none,
   `auto`: the tool is in the list, and a program calls it with no
   question.
+- An HTTP server that fails, or that repeats a header: the program and the
+  log get the status and EverChat's own words, never the text of the HTTP
+  error; and a header's value of 8 characters or more is taken out of each
+  result, error and definition. So put a key in `headers`, not in the
+  `url`: in the address it is not looked for. EverChat reads at most 128 MiB
+  of one answer (`LOCAL_ANSWERS`).
+- A function whose name, `<server>.<tool>`, has more than 64 characters is
+  refused, with a warning in the log that gives the name.
 - A large result: more than 64 MiB (`HARD`) is refused with its size. More
   than 1,048,576 characters (`MAX`) is shortened: the program gets the
   head, a line that names `result(<call>, from, to)`, and the tail; the

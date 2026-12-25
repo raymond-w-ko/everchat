@@ -24,8 +24,10 @@
 //
 // An address over HTTP
 //
-// - The SDK's transport of its main entry, with the server's `url`, and its
-//   `headers` on each request. No sign-in flow.
+// - The client's own transport (`@everchat/mcp/http`), with the server's
+//   `url`, and its `headers` on each request. No sign-in flow. It bounds the
+//   bytes that it reads (`LOCAL_ANSWERS`), gives no text of an HTTP error,
+//   and takes a header's value out of what the server answers.
 //
 // The end: the client closes each transport when the load's scope closes,
 // and at once for a server whose load failed (packages/mcp/src/client.ts);
@@ -49,7 +51,7 @@
 
 import path from "node:path"
 import type { Server } from "@everchat/mcp"
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client"
+import { httpTransport, LOCAL_ANSWERS } from "@everchat/mcp/http"
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio"
 import { Effect, type Scope } from "effect"
 import type { Server as Configured } from "./config.ts"
@@ -79,7 +81,7 @@ export const connectors = (configured: ReadonlyArray<Configured>, work: string, 
           cwd: path.resolve(work, server.cwd ?? "."),
           stderr: "ignore"
         })
-        : new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: { ...server.headers } } })
+        : httpTransport(server.url, server.headers, LOCAL_ANSWERS)
   }))
 
 // The end of a launch's load: when the scope closes, every process that

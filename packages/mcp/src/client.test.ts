@@ -11,12 +11,13 @@ import { type Declaration, FunctionError, HOSTED, type JsonSchema, refusals, Sho
 import { given } from "@everchat/core/limit"
 import { renderDeclarations } from "@everchat/core/declarations"
 import { globalOf } from "@everchat/core/head"
+import { table } from "@everchat/core/tables"
 import { InMemoryTransport, SdkError, SdkErrorCode, type Transport } from "@modelcontextprotocol/client"
 import { McpServer, ProtocolError, ProtocolErrorCode, Server as Low } from "@modelcontextprotocol/server"
 import { serveStdio } from "@modelcontextprotocol/server/stdio"
 import { Effect, Exit, Fiber, Logger, Scope } from "effect"
 import { TestClock } from "effect/testing"
-import { type Checked, checkOf, DEFAULTS, DEPTH, FORM, FORM_SIZE, type Form, formOf, HEAD_RENDER, load, type Loaded, MARK, type Options, type Outside, PAGES, PAIRS, RENDER, resultOf, type Server, sizeOf, TAG, VERSION, WORK } from "./client.ts"
+import { type Checked, checkOf, DEFAULTS, DEPTH, FORM, FORM_SIZE, type Form, formOf, HEAD_RENDER, load, type Loaded, MARK, NAME_MAX, type Options, type Outside, PAGES, PAIRS, RENDER, resultOf, type Server, sizeOf, TAG, VERSION, WORK } from "./client.ts"
 
 // Fakes
 // -----
@@ -188,16 +189,28 @@ test("a description of 1,025 characters is refused, and the server's other tools
 
 test("a name outside the pattern is refused, and the server's other tools stay", async () => {
   const long = "n".repeat(129)
-  const fake = served([[tool("has space"), tool("ok_1.x-y"), tool(long), tool(""), tool("n".repeat(128))]])
+  const fake = served([[tool("has space"), tool("ok_1.x-y"), tool(long), tool("")]])
   const got = await loaded([server("s", fake)])
-  expect(names(got)).toEqual(["s.n" + "n".repeat(127), "s.ok_1_x_y"])
-  expect(got.entries.map((one) => one.tool)).toEqual(["n".repeat(128), "ok_1.x-y"])
+  expect(names(got)).toEqual(["s.ok_1_x_y"])
+  expect(got.entries.map((one) => one.tool)).toEqual(["ok_1.x-y"])
   const sentence = "Its name does not fit ^[A-Za-z0-9_.-]{1,128}$."
   expect(got.refused).toEqual([
     { server: "s", tool: "", reason: sentence },
     { server: "s", tool: "has space", reason: sentence },
     { server: "s", tool: "n".repeat(128) + "…", reason: sentence }
   ])
+})
+
+test("a function's name of NAME_MAX characters loads; one of a character more is refused with a sentence that gives the name; NAME_MAX is what the column fn of a call's row holds", async () => {
+  const most = "n".repeat(NAME_MAX - "s.".length)
+  const got = await loaded([server("s", served([[tool(most), tool(most + "n"), tool("ok")]]))])
+  expect(names(got)).toEqual(["s." + most, "s.ok"])
+  const reason = `Its function's name "s.${most}n" has 65 characters, and at most 64 fit.`
+  expect(got.refused).toEqual([{ server: "s", tool: most + "n", reason }])
+  expect(got.lines.map((one) => one.message)).toEqual([`A function from outside is refused: server "s", tool "${most}n": ${reason}`])
+  for (const name of ["everchat_call", "everchat_approval"] as const) {
+    expect(table(name).columns.find((one) => one.name === "fn")).toMatchObject({ type: { type: "varchar", length: NAME_MAX } })
+  }
 })
 
 test("an inputSchema that is no object schema: that server is refused whole and closed, and a second server loads all its tools", async () => {

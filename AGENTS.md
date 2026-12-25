@@ -76,7 +76,8 @@ entry for Bun only (`./bun`), and `codemode` two engines, `./thread`
 (the engine in a worker thread) and `./inline` (the engine in the
 caller's own thread), but none in a separate Worker. So do the two new
 ones: `server` is the host with no lease and no provider, and `mcp` has
-only the version of the protocol, with no client yet. And `wakeups` has
+the client and its connection over HTTP (`./http`), which only `local`
+uses yet. And `wakeups` has
 only its first module, `./time`: the check of a zone and the parse of a
 wake-up's time. `mariadb` has the store on MariaDB (`./store`:
 `checkedStore`, which runs the start's check of the schema, `./check`, and

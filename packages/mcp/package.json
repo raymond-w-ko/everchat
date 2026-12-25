@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/client.ts"
+    ".": "./src/client.ts",
+    "./http": "./src/http.ts"
   },
   "dependencies": {
     "@earendil-works/pi-schema": "1.5.2",

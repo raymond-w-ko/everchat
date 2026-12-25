@@ -3,9 +3,9 @@
 // their entries, of the core's shape, so that a program calls a server's
 // tool as it calls any other function. The local connectors use it now, and
 // the provider of a hosted deployment later; neither imports the other, and
-// the core does not know this package. It has no transport of its own: the
+// the core does not know this package. This file makes no transport: the
 // caller gives one (a program on stdio in the local build, or an address
-// over HTTP).
+// over HTTP, whose transport is http.ts).
 //
 // The load (`load`)
 // -----------------
@@ -52,7 +52,9 @@
 //   `deny`. Without `marked`, the key is not read.
 // - The function's name is `<server>.<member>`, the member the tool's name
 //   made an identifier (`toCodemodeIdentifier`); the entry keeps the tool's
-//   own name for the call.
+//   own name for the call. A function's name of more than `NAME_MAX`
+//   characters refuses the tool, with a sentence that gives the name: a
+//   call's row could not hold it.
 // - The list is sorted by name, by code units, so the same definitions give
 //   the same list byte for byte, in any order of the servers and their
 //   pages. Then the core's check of a list (`refusals`, functions.ts) runs
@@ -66,7 +68,9 @@
 //   within H4, and their sum within H9 (H6).
 // - Each refusal is also a warning of Effect's log, with the source `mcp`.
 //   Its reason is a sentence of this file, with the server's and the tool's
-//   names: never a text of the transport (an address, a header, a variable).
+//   names, and of a server over HTTP with why its request failed (an
+//   `HttpError` of http.ts: its status at most): never another text of the
+//   transport (an address, a header, a variable).
 //
 // The connections live in the caller's scope, and close with it, all at
 // one time: the scope's end runs every close side by side and waits for
@@ -91,19 +95,29 @@
 //   sees no call. A check whose work would pass `work` is not run: the call
 //   is refused, and nothing is sent.
 // - The call is the SDK's `callTool`, with the tool's own name, under a time
-//   limit (`call`), and with a signal that the interruption of the entry's
-//   effect aborts: when the program ends or is stopped, the request ends,
+//   limit (`call`) over the whole call, also when the SDK sends it again (a
+//   server may answer with a state to send back), and with a signal that
+//   the time limit and the interruption of the entry's effect abort: when
+//   the time is over, or the program ends or is stopped, the request ends,
 //   and the SDK tells the server it is cancelled. Calls on one connection
 //   may run at one time: there is no lock. Its options carry a definition
 //   of EverChat's own, `{ name, inputSchema: { type: "object" } }` (G9), so
 //   the SDK scans, compiles and asks again nothing of the server's. So no
 //   `Mcp-Param-*` header is sent (G10): a server over HTTP that asks for
 //   one refuses the call, and the program gets that refusal.
+// - A call may carry values of the caller's in its `_meta` (`withMeta`),
+//   beside the SDK's own: a hosted chat's say which tenant and which chat
+//   calls (`TENANT`, `CHAT`). They are bound to the entries, so one load can
+//   serve many chats. They are in no declaration and no argument: the model
+//   does not see them, and a program cannot set them (a `_meta` in its
+//   arguments is an argument). With no `withMeta`, as in the local program,
+//   a call carries none.
 // - An error is a `FunctionError` with the server's or the SDK's text: a
 //   result with `isError`, a refusal of the protocol (an unknown tool), the
 //   time limit, a connection that is gone (it names the server), a cause
 //   that has no text (a value with a null prototype: the ordinary sentence
-//   of a failed call). After a time limit the connection serves the next
+//   of a failed call). Over HTTP, a failed request has a sentence of
+//   http.ts in place of the SDK's text. After a time limit the connection serves the next
 //   call. Nothing connects again: the next load does. The text from
 //   outside in an error (the server's text, the SDK's, the faults of a
 //   check) is bounded too, by `quoted` (see "The cap").
@@ -138,8 +152,9 @@ import { type Caller, type Declaration, type Entry, FunctionError, type JsonSche
 import { bytes, given as givenOf, HARD, MAX, part } from "@everchat/core/limit"
 import { renderDeclarations, toCodemodeIdentifier } from "@everchat/core/declarations"
 import { globalOf } from "@everchat/core/head"
-import { type CallToolResult, Client, type JsonSchemaValidator, type jsonSchemaValidator, ProtocolError, SdkError, SdkErrorCode, type Transport } from "@modelcontextprotocol/client"
+import { type CallToolResult, Client, type JsonSchemaValidator, type jsonSchemaValidator, ProtocolError, SdkError, SdkErrorCode, type Transport, UnsupportedProtocolVersionError } from "@modelcontextprotocol/client"
 import { Effect, type Scope } from "effect"
+import { HttpError } from "./http.ts"
 
 // The version of the protocol that the client pins.
 export const VERSION = "2026-07-28"
@@ -169,15 +184,31 @@ export interface Server {
 // person's yes before each call, read only for a `marked` server.
 export const MARK = "io.everchat/approval"
 
+// The keys of a call's `_meta` that say who calls, in a hosted chat: the
+// UUID of the tenant, and the UUID of the chat, each as a text.
+export const TENANT = "io.everchat/tenant"
+export const CHAT = "io.everchat/chat"
+
+// The values that a call carries in its `_meta`.
+export type Meta = Readonly<Record<string, unknown>>
+
 // A function from outside: the core's entry, with the server, the tool's
 // own name, the `_meta` object of its definition (or undefined), and the
 // forms of its schemas that its checks use ("The form of a schema").
+// `carrying` gives the entry's `run` with values for each call's `_meta`
+// (`withMeta`); `run` itself sends none.
 export interface Outside extends Entry {
   readonly server: string
   readonly tool: string
   readonly meta: Readonly<Record<string, unknown>> | undefined
   readonly form: { readonly input: unknown; readonly output: unknown }
+  readonly carrying: (meta: Meta) => Entry["run"]
 }
+
+// The entries of a load for one caller: each call carries `meta` in its
+// `_meta`. The entries given stay as they are, and share the connection.
+export const withMeta = (entries: ReadonlyArray<Outside>, meta: Meta): ReadonlyArray<Outside> =>
+  entries.map((entry) => ({ ...entry, run: entry.carrying(meta) }))
 
 // A server or a tool that the load left out, and why, as a sentence.
 export interface Refused {
@@ -245,6 +276,15 @@ export const DEFAULTS = {
   hard: HARD,
   work: WORK
 } as const
+
+// The limits of a hosted chat, in place of those defaults: 5 s for a load,
+// 30 s for a call, 1 MiB for a result. The bytes that its connection reads
+// have their own bound (http.ts, `HOSTED_ANSWERS`).
+export const HOSTED_LIMITS = { load: 5_000, call: 30_000, hard: 1_048_576 } as const
+
+// The most characters of a function's name, `<server>.<member>`: the column
+// `fn` of a call's row holds as many (tables.ts of the core).
+export const NAME_MAX = 64
 
 // The check of a definition
 // -------------------------
@@ -1030,6 +1070,14 @@ class Failed {
   constructor(readonly reason: string) {}
 }
 
+// The error of a server over HTTP (http.ts), itself or as the cause of the
+// SDK's error of the version's discovery: the only text of a transport that
+// a refusal may give.
+const httpOf = (cause: unknown): HttpError | undefined => {
+  const one = cause instanceof SdkError ? cause.cause : cause
+  return one instanceof HttpError ? one : undefined
+}
+
 // The connection and every page of the list, as the SDK's codec gives
 // them. The pages are asked by the client's public `request`, not by
 // `listTools` (G8): that one scans each raw schema for `x-mcp-header`, with
@@ -1039,9 +1087,15 @@ const listOf = async (client: Client, transport: Transport, limit: number, signa
   try {
     await client.connect(transport, { timeout: limit, signal })
   } catch (cause) {
+    // Over HTTP, a server of another version answers the version's discovery
+    // with the status 400.
+    const http = httpOf(cause)
+    if (http !== undefined && http.status !== 400) throw new Failed(`It did not connect: ${http.message}.`)
+    const version = `It did not connect with the protocol's version ${VERSION}`
+    if (http !== undefined) throw new Failed(`${version}: ${http.message}.`)
     throw new Failed(
-      cause instanceof SdkError && cause.code === SdkErrorCode.EraNegotiationFailed
-        ? `It did not connect with the protocol's version ${VERSION}.`
+      cause instanceof UnsupportedProtocolVersionError || (cause instanceof SdkError && cause.code === SdkErrorCode.EraNegotiationFailed)
+        ? `${version}.`
         : "It did not connect."
     )
   }
@@ -1055,10 +1109,13 @@ const listOf = async (client: Client, transport: Transport, limit: number, signa
     try {
       got = await client.request({ method: "tools/list", ...(cursor === undefined ? {} : { params: { cursor } }) }, { timeout: limit, signal })
     } catch (cause) {
+      const http = httpOf(cause)
       throw new Failed(
         cause instanceof SdkError && cause.code === SdkErrorCode.InvalidResult
           ? "Its list of tools does not fit the protocol."
-          : "Its list of tools failed."
+          : http === undefined
+          ? "Its list of tools failed."
+          : `Its list of tools failed: ${http.message}.`
       )
     }
     for (const one of got.tools) tools.push(one)
@@ -1281,8 +1338,9 @@ export const resultOf = (
     return text.length > limits.max ? new Shortened(text, givenOf(call, text, limits.max)) : value
   })
 
-// The `run` of an entry: the check of the arguments, the call, the check of
-// the result, each against its form.
+// The `run` of an entry, for the values of its calls' `_meta` (none when
+// undefined): the check of the arguments, the call, the check of the
+// result, each against its form.
 const runOf = (
   client: Client,
   server: string,
@@ -1292,7 +1350,7 @@ const runOf = (
   limits: Limits
 ) => {
   const name = declaration.name
-  return (args: ReadonlyArray<unknown>, caller: Caller): Effect.Effect<unknown, FunctionError> =>
+  return (meta: Meta | undefined) => (args: ReadonlyArray<unknown>, caller: Caller): Effect.Effect<unknown, FunctionError> =>
     Effect.gen(function*() {
       if (args.length !== 1) {
         return yield* new FunctionError({ message: `Wrong arguments of ${name}: it takes one object, and was given ${args.length} arguments.` })
@@ -1310,13 +1368,20 @@ const runOf = (
         // EverChat's own definition (G9): the SDK scans and compiles
         // nothing of the server's, and asks no list again.
         try: (signal) =>
-          client.callTool({ name: tool, arguments: object as Record<string, unknown> }, {
+          client.callTool({ name: tool, arguments: object as Record<string, unknown>, ...(meta === undefined ? {} : { _meta: { ...meta } }) }, {
             timeout: limits.call,
             signal,
             toolDefinition: { name: tool, inputSchema: { type: "object" } }
           }),
         catch: (cause) => failure(name, server, limits, cause, client.transport === undefined)
-      })
+      }).pipe(
+        // The SDK's limit is of one request, and it may send a call again:
+        // this one is of the whole call. The sentence is the same.
+        Effect.timeoutOrElse({
+          duration: limits.call,
+          orElse: () => Effect.fail(failure(name, server, limits, new SdkError(SdkErrorCode.RequestTimeout, "Request timed out"), false))
+        })
+      )
       return yield* resultOf(name, server, forms.output, result, caller.call, limits)
     })
 }
@@ -1391,6 +1456,11 @@ const checked = (
           inputSchema: forms.input.shown as JsonSchema,
           ...(forms.output === undefined ? {} : { outputSchema: forms.output.shown as JsonSchema })
         }
+        if (declaration.name.length > NAME_MAX) {
+          refuse(`Its function's name "${shown(declaration.name)}" has ${declaration.name.length} characters, and at most ${NAME_MAX} fit.`)
+          continue
+        }
+        const run = runOf(client, server.name, name, declaration, forms, limits)
         // The declaration is rendered here, in the step, within H4.
         const own = refusals([declaration])
         const size = renderDeclarations({ globals: [{ ...globalOf(declaration), execute: () => undefined }] }).length
@@ -1401,7 +1471,8 @@ const checked = (
             tool: name,
             meta: one._meta,
             form: { input: forms.input.form, output: forms.output?.form },
-            run: runOf(client, server.name, name, declaration, forms, limits),
+            run: run(undefined),
+            carrying: run,
             ...(approval ? { approval: true } : {})
           },
           own,
