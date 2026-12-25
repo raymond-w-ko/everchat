@@ -22,6 +22,12 @@ The root `AGENTS.md` holds the rules for every file.
   store's `transition`) and, on MariaDB, that the store's user may update
   (`schema/mariadb-admin/grants.sql`; `grants.test.ts` of `mariadb` holds
   the two lists equal).
+- `packages/core/src/variables.ts` (the entry `./variables`): the names of the
+  environment's variables that hold a secret, of the local program and of the
+  hosted entry, and the list of all of them (`SECRETS`), which no command of
+  the shell gets. Both read their variables by these names. A new variable with a
+  secret goes there; a test of `host` fails when the entry reads one that is not
+  in the list.
 - A test goes with the code that it tests, so
   four tests named after a module of the core are in other packages:
   `sandbox.test.ts` in `codemode` (the engine of `thread.ts`),

@@ -45,8 +45,9 @@
 //   lists find them, and a process that takes the variable out of its
 //   environment, are left for the next launch's sweep of the ended tags.
 //
-// The command's environment is EverChat's own, without the inference
-// gateway's address and key: a command has no use for them.
+// The command's environment is EverChat's own, without its secrets, those of
+// the hosted entry too (`SECRETS` of the core's variables.ts): a command has
+// no use for them, and the model reads what it prints.
 //
 // This module uses `Bun.spawn` and not Effect's process modules. The hooks
 // need each command's shell to be a direct child with a known process
@@ -56,6 +57,7 @@ import { Context, Effect, Layer } from "effect"
 import * as fs from "node:fs"
 import { HARD } from "@everchat/core/limit"
 import { Store, type StoreError } from "@everchat/core/store"
+import { SECRETS } from "@everchat/core/variables"
 
 // This module's diagnostics name it as their source (diagnostics.ts).
 const diagnostic = Effect.annotateLogs("source", "shell")
@@ -68,9 +70,6 @@ export const SECONDS = 600
 
 // How a process's environment carries a run tag.
 const CARRIES = new RegExp("(?:^|[\\0 ])" + TAG + "=([^\\0 ]+)")
-
-// Variables that a command does not get.
-const SECRET = /^EVERCHAT_GATEWAY_/
 
 export interface Options {
   readonly cwd?: string | undefined // the work directory; the program's own when not given
@@ -199,7 +198,7 @@ export class Shell extends Context.Service<Shell, {
         const hard = options.hard ?? HARD
         const env: Record<string, string> = { [TAG]: tag }
         for (const [name, value] of Object.entries(process.env)) {
-          if (value !== undefined && name !== TAG && !SECRET.test(name)) {
+          if (value !== undefined && name !== TAG && !SECRETS.has(name)) {
             env[name] = value
           }
         }

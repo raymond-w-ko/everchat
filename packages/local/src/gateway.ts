@@ -25,10 +25,10 @@ import { Effect, Layer, Redacted, Schema } from "effect"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { KEY_VARIABLE, URL_VARIABLE } from "@everchat/core/variables"
 import { address, Gateway, GatewayError } from "@everchat/openai/gateway"
 
-export const URL_VARIABLE = "EVERCHAT_GATEWAY_URL"
-export const KEY_VARIABLE = "EVERCHAT_GATEWAY_KEY"
+export { KEY_VARIABLE, URL_VARIABLE }
 
 // The inference gateway file's path, from a home directory.
 export const file = (home: string): string => path.join(home, ".config", "ai", "proxy.json")

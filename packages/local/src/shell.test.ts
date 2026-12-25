@@ -6,6 +6,7 @@ import { Effect, Fiber, Layer } from "effect"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { newFile, options, write } from "../tests/help.ts"
+import { SECRETS } from "@everchat/core/variables"
 import { SCANS, Shell, sweep, TAG, tagged } from "./shell.ts"
 import { storeLayer } from "@everchat/sqlite/bun"
 import { Store } from "@everchat/core/store"
@@ -61,23 +62,31 @@ test("a character that comes in two reads stays whole", async () => {
   }))
 })
 
-test("a command does not get the gateway's address and key, and it carries the run tag", async () => {
+test("a command gets no secret of EverChat's environment, the hosted entry's too, and it carries the run tag and every other variable", async () => {
   const file = newFile()
   // A tag of its own: the end of a launch kills every process of this user
   // that carries its tag, also another run's of this test.
   const tag = "the-tag-" + crypto.randomUUID()
-  process.env.EVERCHAT_GATEWAY_KEY = "secret-key"
-  process.env.EVERCHAT_GATEWAY_URL = "http://secret"
+  // The names as a person writes them, and the list: none is left out of it.
+  const names = ["EVERCHAT_GATEWAY_KEY", "EVERCHAT_GATEWAY_URL", "EVERCHAT_HOST_SECRET", "EVERCHAT_MARIADB_PASSWORD", "EVERCHAT_MARIADB_USER", "EVERCHAT_PROVIDER_KEY"]
+  expect([...SECRETS].sort()).toEqual(names)
+  const before = names.map((name) => process.env[name])
+  for (const name of names) process.env[name] = "secret of " + name
+  process.env.EVERCHAT_SHELL_TEST = "kept"
   try {
     await withShell(file, Effect.gen(function*() {
       const out = yield* run("env")
-      expect(out).not.toContain("secret")
+      expect(names.filter((name) => out.includes(name))).toEqual([])
       expect(out).toContain(TAG + "=" + tag + "\n")
+      expect(out).toContain("EVERCHAT_SHELL_TEST=kept\n")
       expect(out).toContain("PATH=")
     }), { runTag: tag })
   } finally {
-    delete process.env.EVERCHAT_GATEWAY_KEY
-    delete process.env.EVERCHAT_GATEWAY_URL
+    delete process.env.EVERCHAT_SHELL_TEST
+    names.forEach((name, at) => {
+      if (before[at] === undefined) delete process.env[name]
+      else process.env[name] = before[at]
+    })
   }
 })
 

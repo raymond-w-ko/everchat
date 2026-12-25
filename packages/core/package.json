@@ -25,6 +25,7 @@
     "./store": "./src/store.ts",
     "./tables": "./src/tables.ts",
     "./turn": "./src/turn.ts",
+    "./variables": "./src/variables.ts",
     "./wake": "./src/wake.ts"
   },
   "dependencies": {
