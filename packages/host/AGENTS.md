@@ -16,7 +16,7 @@ every file, and says why the package is there ("Be modular").
 - `packages/host/src/provider.ts`: the provider of a deployment: its part of
   the config, and the load of its functions for a chat ("The provider"). Its
   tests, `src/provider.test.ts`, load from a server of `tests/provider.ts`, a
-  fake provider over HTTP on 127.0.0.1.
+  fake provider over HTTP on 127.0.0.1, with the TestClock for each limit.
 - `packages/host/tests/held.ts`: the entry (its `run`) with its start held
   in the bind, and again after the take of the lease, each until its
   standard input gives a line or ends, and with no interruption of that
@@ -69,7 +69,9 @@ every file, and says why the package is there ("Be modular").
   its bind); the instructions in the requests that the vendor gets, changed
   over a restart, and none; a provider that two tenants' chats call, with
   each call's tenant and chat, a refusal's reason, a function that the config
-  does not name, and the line of one that is not there; the database away while the host serves (503
+  does not name, and the line of one that is not there; a provider that is down
+  at the start, and one whose calls alone fail (the health, the replies, and no
+  request more to the model); the database away while the host serves (503
   busy on each route, the health 200, then the host goes on); the password
   of the store's user changed while the host serves, its connections ended
   and a turn in flight (`tests/rotated.ts`: 503 busy until the secret has
@@ -239,12 +241,25 @@ alone, and no module of the client is loaded.
 - `url` is `https:`, or `http:` for `localhost`, 127.0.0.0/8 and `::1`. The key
   goes as the bearer token, from the environment. It is taken out of what the
   provider answers; a key in the address would not be.
-- **One list for all chats.** Each load of a chat asks for the list, with no
-  name of a chat, and with `HOSTED_LIMITS` and `HOSTED_ANSWERS`: 5 s for the
-  load, 30 s for a call, 1 MiB for an answer. So the head is the same in all
-  chats while the definitions stay the same. A provider that does not answer
-  costs a load its 5 s, and the chat has the built-in functions alone until it
-  loads again.
+- **One list for all chats**, asked for with no name of a chat, with
+  `HOSTED_LIMITS` and `HOSTED_ANSWERS`: 5 s for a load, 30 s for a call, 1 MiB
+  for an answer. So the head is the same in all chats while the definitions stay
+  the same, in whatever order they come.
+- **The kept list.** The process keeps the last list that worked, with its
+  connection, in memory only (the root `AGENTS.md`, "All state in the chat's
+  database", says why). A list younger than `FRESH` (60 s) is taken as it is;
+  else one load at a time asks, for all chats, in a fiber of the process, so a
+  chat that stops waiting ends nothing. After a load that failed none begins for
+  `RETRY` (30 s), and the chats get the kept list; with none, the built-in
+  functions alone. Nothing is asked before the first chat loads. A list's
+  connection closes when a newer list is there and its last chat is unloaded,
+  and nobody waits for that close.
+- **The calls at one time** (`CALLS`): 4 of a chat, 16 of a tenant, 64 of the
+  process. Past a cap a call waits its turn, inside its 30 s; one that got no
+  turn was not sent, and its error says so. `docs/host.md`, section 8, "The
+  provider's numbers", says why these numbers.
+- **No fault of the provider is a fault of the host**: the load gives no error,
+  so no chat's load fails for it, and a call's fault is an error in the program.
 - **Who calls.** Each call has the tenant's and the chat's UUID in its
   `_meta` (`io.everchat/tenant`, `io.everchat/chat`), which the program cannot
   set. They are no proof of a person, and whoever holds the key can call for
@@ -256,8 +271,9 @@ alone, and no module of the client is loaded.
 - **Left out**, each with one line on the standard error (the source
   `provider`): what the client refuses; a function that needs an approval,
   since no route can answer one; a name of the config that the provider does
-  not have; or all of them, when the provider gave no list. A line comes
-  again only after a load without its cause.
+  not have. A line comes again only after a list without its cause. A load that
+  failed has one line until one works, and a list that changed has one, with
+  what is new, changed and gone.
 - Each name of the config that a chat did not get is an absent function
   (`packages/core/AGENTS.md`): a turn that began with it, before a crash,
   gets an error that names it, and goes on. A name that the config itself

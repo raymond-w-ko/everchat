@@ -128,6 +128,10 @@
 //   of two tenants' chats calls one, with its own tenant and chat, and gets
 //   the reason of another's refusal; what is left out has one line on the
 //   standard error for both chats; the key is the provider's alone.
+// - A provider that is down (503), first for all, then for its calls alone:
+//   the host starts and its health is good, one load serves two chats, and
+//   each message gets its reply with two requests to the model, the fault
+//   being an error in the program.
 // - A store that a host cannot use at its start: seven faults, over TCP and
 //   TLS (an authority that did not sign, a name that the certificate has
 //   not, ...) and by a socket, each with its own line and with no user,
@@ -787,6 +791,44 @@ for (const server of PATHS) {
         expect.stringContaining(`the function \\"list\\" of the provider \\"guide\\" is left out: The provider does not have it.`)
       ])
       expect(told + JSON.stringify(fake!.asked)).not.toContain(PROVIDER_KEY)
+    }, SLOW)
+
+    test("a provider that is down, at the host's start and then at the calls alone: the host starts, its health is good, and each message gets its one reply, with the fault as an error in the program and no request more to the model; one load of the list for two chats, and one line", async () => {
+      let down: "all" | "calls" = "all"
+      const provider = provide({
+        tools: [tool("search"), tool("read")],
+        front: async (request) => (down === "all" || ((await request.clone().json()) as { method: string }).method === "tools/call" ? new Response(null, { status: 503 }) : undefined)
+      })
+      open.push(provider.stop)
+      const at = await place()
+      const config = changed(at, "provider-down", (config) => {
+        config.provider = { name: "guide", url: provider.url, functions: ["search", "read"] }
+      })
+      const tenant = crypto.randomUUID()
+      const [a, b, c] = (await chatsOf(at, tenant, 3)) as [string, string, string]
+      const auth = await token(tenant, [a, b, c])
+      const results = async (h: Host, chat: string) => {
+        expect((await send(h, chat, auth, PROVIDED, "key-1")).status).toBe(200)
+        await ended(h, chat, auth, 1)
+        const log = await messages(h, chat, auth)
+        if (!Array.isArray(log)) throw new Error(`no messages: ${log}`)
+        expect(log.map((one) => one.kind)).toEqual(["user", "tool", "echo", "asst"])
+        expect(fake!.asked.filter((one) => one.chat === chat).length).toBe(2)
+        return log[2]!.text
+      }
+      const first = await host(at, config)
+      expect(await healthOf(first.address!)).toEqual([200, { status: "serving" }])
+      expect(provider.asked).toEqual([])
+      for (const chat of [a, b]) expect(await results(first, chat)).toContain("guide.search")
+      expect(provider.asked.length).toBe(1)
+      expect(await stop(first, "SIGTERM")).toBe(130)
+      expect((await first.err).split("\n").filter((line) => line.includes("provider"))).toEqual([
+        expect.stringContaining(`the provider \\"guide\\" gave no function: It did not connect: the server answered with the HTTP status 503.`)
+      ])
+      down = "calls"
+      const second = await host(at, config)
+      expect(await results(second, c)).toContain("guide.search: the call failed (the server answered with the HTTP status 503).")
+      expect(await stop(second, "SIGTERM")).toBe(130)
     }, SLOW)
 
     test("a backend over HTTP: it makes the chats of two new tenants while the host serves, a repeat makes no second one, a tenant cannot take the other's UUID; the token use of a turn is read by its tenant alone, and is the same after a restart", async () => {

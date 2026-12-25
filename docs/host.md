@@ -159,10 +159,30 @@ engine for each program (`packages/codemode/src/thread.ts:184-190`; [Q5, Q8, Q13
 of the deployment that speaks MCP over HTTP (`packages/host/src/provider.ts`;
 `packages/host/AGENTS.md`, "The provider"). A chat then has, after the hosted set, the
 functions that the config names, and no other: a tool of the provider that the config does
-not name is never shown to the model and cannot be called. Each load of a chat asks for
-the list, at most 5 s. The list is the same for all chats, and the head and the sandbox get
-it from one value. A function that needs an approval is left out (section 7, "No
-approval"). `everchat serve` has no provider.
+not name is never shown to the model and cannot be called. The list is the same for all
+chats, and the head and the sandbox get it from one value. A function that needs an
+approval is left out (section 7, "No approval"). `everchat serve` has no provider.
+
+**A provider that is down, slow or changed** (ec-16.4). The process keeps the last list
+that worked, in memory only (the root `AGENTS.md`, "All state in the chat's database"), and
+each load of a chat takes it. The numbers are in section 8, "The provider's numbers".
+
+- A list younger than a minute is taken as it is; an older one is asked for again, by one
+  load for all chats at a time. That load belongs to the process: a chat whose own load is
+  stopped at its deadline stops waiting at once, and the others go on.
+- A chat waits for one load at most, so 5 s at most, and that wait is inside `lock` and
+  `request` (section 2, "The deadline of the work under the lock"). It ends at once when the
+  deadline comes. No unload and no stopped load waits for the provider's connection, which
+  is the process's too. So the sums of section 2 hold as they are.
+- After a load that failed, none begins for 30 s, and the chats get the kept list, however
+  old it is. With no kept list, a chat loads with the hosted set alone, and gets the
+  provider's functions at a later load. The host starts, answers its health and serves with
+  the provider down: it asks nothing before the first chat loads.
+- The same list gives the same head, byte for byte, in whatever order the provider sends
+  its functions or the keys of their schemas. A list that changed is one line on the
+  standard error, and is in a chat's head only from that chat's next load.
+- The calls at one time have a cap for a chat, for a tenant and for the process. Past it a
+  call waits its turn, inside its 30 s.
 
 Each call carries the tenant's and the chat's UUID. **This identity is enough only for
 functions whose answers are the same for everyone**, such as a search in help texts. It
@@ -171,7 +191,10 @@ any chat. A function that reads or changes a person's own things waits for a pro
 person, which does not exist yet.
 
 A provider's fault is an error in the program, never a stop of the turn: a call that is
-refused gives the provider's reason. A turn that goes on after a crash keeps the head that
+refused gives the provider's reason. It is no fault of the store either: the load of the
+list gives no error, so it fails no load of a chat, stops no turn loop, and adds nothing to
+the counts of section 2 ("A loop that stopped"). By itself it causes no request to the
+model: the program ends with its result, as after any call. A turn that goes on after a crash keeps the head that
 it began with and gets the functions of the new load. A function that is gone by then gives
 the program an error that names it.
 
@@ -690,6 +713,8 @@ The process holds, one time for all chats:
 - the values of the author's inference gateway: `gatewayLayer` deletes its key from the environment once read
   (`packages/local/src/gateway.ts:60-66`), so a second build in the process cannot find
   it (ec-f7m3i Q1, item 1; Q2). The caller builds it one time and gives it to each stack;
+- the last list of the provider's functions, its connection, and the places of the calls
+  at one time (section 1, "The functions of a provider");
 - the engine's WebAssembly file, which the library keeps by its path
   (`packages/codemode/src/thread.ts:188-189`);
 - the host: its channels, its secret, its limits.
@@ -2155,6 +2180,27 @@ the host, and to `serverOptions`, as its own constant at the defaults' values, `
 1,024 and `store` 5,000 (`packages/local/src/serve.ts`, `LIMITS`), since
 `@everchat/server` exports no defaults; so the host's limits are those that the stack and
 the file use.
+
+**The provider's numbers** (ec-16.2, ec-16.4). They are no fields of `HostOptions.limits`,
+since the host does not know the provider: the stack's caller does. They are constants, of
+`packages/host/src/provider.ts` (`FRESH`, `RETRY`, `CALLS`) and of `@everchat/mcp`
+(`HOSTED_LIMITS`, `HOSTED_ANSWERS`).
+
+| Limit | Value | Why this number | Past it |
+| --- | --- | --- | --- |
+| `HOSTED_LIMITS.load`: a load of the list | 5 s | a quarter of `lock`, so a chat's load still has time for the store | the load failed: the kept list, or none |
+| `FRESH`: how long a list is taken as it is | 60 s | a start that loads many chats asks once; a change of the provider is still seen soon | the next load of a chat asks again |
+| `RETRY`: after a load that failed | 30 s | a provider that hangs costs the chats one wait of 5 s in 35 s, not one for each load | the next load of a chat asks again |
+| `HOSTED_LIMITS.call`: a call, its wait for a turn included | 30 s | the design's (`docs/design.md`, "Limits for hosted programs") | an error in the program |
+| `CALLS.chat`: calls at one time, of a chat | 4 | a quarter of its tenant's, so one chat does not hold up the others of its tenant | the call waits its turn |
+| `CALLS.tenant`: of a tenant's chats together | 16 | a quarter of the process's, so one tenant cannot use all | the call waits its turn |
+| `CALLS.process`: of the process | 64 | Bun sends at most 256 requests of a process at one time (measured, Bun 1.5.0), and the requests to the model take the same places: 192 are left for them. And 64 answers of 1 MiB are 64 MiB | the call waits its turn |
+| `HOSTED_LIMITS.hard`, `HOSTED_ANSWERS`: the bytes of an answer to a call; of all the answers of a load | 1 MiB; 4 MiB | the memory that all chats share | an error in the program; the load failed |
+
+A call takes its chat's place first, then its tenant's, then the process's, each in the
+order of the calls that wait. So a tenant has at most 16 calls that run or wait in the
+process's queue, however many its chats make. When four tenants are at their cap, the
+process is full, and the call of a fifth one waits its turn. Not proved: these numbers under a real load.
 
 **The numbers of the server** (lead, ec-fhomd, rulings 4 and 8). `serve` cannot read the
 options of the server that its caller built, so `serverOptions(limits)` of the `.` entry

@@ -387,6 +387,13 @@ config file by hand, and the program only reads it. Do not keep state in
 other files, in other directories, or only in memory, unless you write down
 why.
 
+One exception, in memory only: the hosted entry keeps the last list of
+functions that its provider gave (`packages/host/src/provider.ts`). It is a
+copy of what the provider says, not state of the program: each process asks
+for it again, and an old list from a database would give a new process
+functions that nobody has checked since. What a restart loses: with the
+provider down, the chats have none of its functions until it is back.
+
 The schema (the rest of its rules: `docs/schema.html`; the SQLite file: `packages/sqlite/AGENTS.md`):
 
 - Design the schema before the code that uses it. Each table has a written

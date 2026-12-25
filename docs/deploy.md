@@ -235,9 +235,23 @@ in its `_meta`: `io.everchat/tenant` and `io.everchat/chat`, two UUIDs.
 When your service refuses a call with a reason (a tool result with `isError`), the
 model's program gets that reason. A function that needs an approval is left out,
 since nobody can give one in a hosted chat. For each function that is left out, or
-that your service does not have, the host prints one line on its standard error. A
-service that does not answer when a chat loads costs it at most 5 seconds, and the
-chat goes on without these functions until it loads again.
+that your service does not have, the host prints one line on its standard error.
+
+Your service may be down, slow or changed while the host runs:
+
+- The host starts and serves without it. It asks for the list of functions when a
+  chat loads, at most once a minute for all chats, and waits 5 seconds at most.
+- When there is no answer, the chats keep the last list that worked, and the host
+  asks again after 30 seconds at the earliest. A host that has had no list since its
+  start loads its chats without these functions. A chat gets them when it loads
+  again, which is after 6 minutes with no work.
+- A call has 30 seconds. A call that fails is an error in the model's program, and
+  the chat goes on.
+- When the list changed, the host prints one line, and each chat has the new list from
+  its next load. Each change costs a new prompt cache in every chat, so put no date
+  and no count in a description. The order of your list does not matter.
+- At one time, your service gets at most 4 calls of a chat, 16 of a tenant and 64 of
+  the host. The others wait their turn inside their 30 seconds.
 
 ## 5. Run the host
 

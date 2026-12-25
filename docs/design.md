@@ -262,9 +262,10 @@ Where the research recommends something else, this document holds:
 ## Functions, approval, programs
 
 - **A hosted chat gets a common set of functions and the functions of a provider, which is
-  a service outside EverChat that the deployment runs. EverChat asks the provider at each
-  load, with the tenant's and the chat's UUID, and validates the definitions, the
-  arguments and the results. The provider adds the secrets.** [Q21, Q28] Reason: a fixed
+  a service outside EverChat that the deployment runs. EverChat asks the provider for
+  one list for all chats when a chat loads, sends the tenant's and the chat's UUID with
+  each call, and validates the definitions, the arguments and the results. The provider
+  adds the secrets.** [Q21, Q28; ec-16, decisions 2 and 3] Reason: a fixed
   list cannot carry the secrets of each tenant and person; with the provider, EverChat
   holds no secret of a tenant and no credential of a person, only its own credentials. The
   costs: one more request for each call, and a function fails while the provider is down.
@@ -272,8 +273,13 @@ Where the research recommends something else, this document holds:
   EverChat must refuse or limit".
 - **The provider speaks MCP, the version of 2026-07-28 over HTTP. The repository gets a
   small example provider, so that a person can see it work. If the provider does not
-  answer at a load, the chat loads without its functions.** [Q48, Q49] Reason: in that
-  version one call is one `POST`, with no session to keep across an unload; a provider can
+  answer at a load, the chat gets the last list that worked, which the process keeps in
+  memory; with none, as in a new process, it loads without the provider's functions, and
+  gets them at a later load.** [Q48, Q49; ec-16, decision 4] Reason: a chat that loads
+  without its functions has none until it unloads, and its head changes twice, each time
+  with a new prompt cache; with the kept list, only the calls fail while the provider is
+  down (`docs/host.md`, section 1, "The functions of a provider"). In the
+  version of 2026-07-28 one call is one `POST`, with no session to keep across an unload; a provider can
   use any library for MCP servers, and the local connectors use the same client. Evidence:
   `docs/research/function-sources.md`, "The Model Context Protocol (MCP), version
   2026-07-28" and "The wire to an outside provider (hosted)" (W1).
