@@ -20,14 +20,14 @@ const member = (dir: string, dependencies: Array<string>, devDependencies: Array
 
 // The packages of today's workspace, with their `workspace:*` dependencies,
 // and a few of their entries: local, mariadb, openai and sqlite export a
-// test's file; host, the hosted entry, imports server, aws, mariadb, openai
-// and stack, and no package imports it; only host imports aws; local and host import stack (the stack
+// test's file; host, the hosted entry, imports server, aws, mariadb, mcp,
+// openai and stack, and no package imports it; only host imports aws; local and host import stack (the stack
 // of a host's chat), which imports neither of them, nor mariadb.
 const MEMBERS = [
   member("aws", ["mariadb"], [], { "./credentials": "src/credentials.ts" }),
   member("codemode", ["core"], ["sqlite"], { "./thread": "src/thread.ts" }),
   member("core", [], ["local", "sqlite"], { "./memory": "src/memory.ts", "./store": "src/store.ts" }),
-  member("host", ["aws", "core", "mariadb", "openai", "server", "stack"], [], {}),
+  member("host", ["aws", "core", "mariadb", "mcp", "openai", "server", "stack"], [], {}),
   member("local", ["codemode", "core", "mcp", "openai", "server", "sqlite", "stack", "wakeups"], [], { "./shell": "src/shell.ts", "./testing": "tests/help.ts" }),
   member("mariadb", ["core", "sqlite"], [], { "./store": "src/mariadb.ts", "./testing": "tests/server.ts" }),
   member("mcp", ["core"], [], { ".": "src/client.ts" }),
@@ -115,8 +115,8 @@ const TABLE: ReadonlyArray<Row> = [
   {
     name: "a path with a space",
     paths: ["packages/mcp/src/a b.ts"],
-    line: "land: check, test (changed mcp; importers core local server wakeups), test-build (local reached)",
-    steps: [["check"], ["test", "packages/core/", "packages/local/", "packages/mcp/", "packages/server/", "packages/wakeups/"], ["test-build"]]
+    line: `land: check, test (changed mcp; importers core host local server wakeups), test-build (local reached), ${HOSTED_LINE}`,
+    steps: [["check"], ["test", "packages/core/", "packages/host/", "packages/local/", "packages/mcp/", "packages/server/", "packages/wakeups/"], ["test-build"], HOSTED]
   },
   {
     name: "local: the packages whose tests import it, and not host",
