@@ -6,13 +6,13 @@
 // packages/local/src/stacks.test.ts.
 
 import { expect, test } from "bun:test"
-import { Context, Effect, Exit, Layer, PubSub, Scope } from "effect"
+import { Context, Effect, Exit, Layer, PubSub, Scope, Stream } from "effect"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { Ask, AskDelay } from "@everchat/core/ask"
 import { Cache } from "@everchat/core/cache"
-import { Functions, HOSTED } from "@everchat/core/functions"
+import { type Entry, FunctionError, Functions, HOSTED } from "@everchat/core/functions"
 import { head } from "@everchat/core/head"
 import { LIMIT } from "@everchat/core/limit"
 import { Memory } from "@everchat/core/memory"
@@ -23,7 +23,7 @@ import { OpenAI } from "@everchat/openai"
 import { fakeWire, reply, wireError } from "@everchat/openai/testing"
 import { chatsLayer } from "@everchat/sqlite/bun"
 import { newFile, PICK, rows } from "@everchat/sqlite/testing"
-import { CALLS, DEADLINE, engineOptions, hostedStack, MAX, WORKER } from "./stack.ts"
+import { CALLS, type ChatName, DEADLINE, engineOptions, hostedStack, MAX, type Provided, WORKER } from "./stack.ts"
 
 const TENANT_A = "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a"
 const TENANT_B = "0b0b0b0b-0b0b-4b0b-8b0b-0b0b0b0b0b0b"
@@ -63,8 +63,9 @@ interface Chat {
 }
 
 // A host's file: `Chats` over a new SQLite file, the stack with `options`,
-// and `open`, which makes a chat of a tenant and builds its stack over the
-// store that `Chats.store` gives, in the case's scope.
+// and `open`, which makes a chat of a tenant (or takes the one with the UUID
+// `again`) and builds its stack over the store that `Chats.store` gives, in
+// the case's scope.
 const hosted = <A, E>(
   options: {
     readonly wire: Layer.Layer<VendorWire>
@@ -73,18 +74,19 @@ const hosted = <A, E>(
     readonly calls?: number | undefined
     readonly deadline?: number | undefined
     readonly rules?: string
+    readonly provider?: (chat: ChatName) => Effect.Effect<Provided>
   },
-  body: (open: (tenant: string) => Effect.Effect<Chat, unknown, Scope.Scope>) => Effect.Effect<A, E, Scope.Scope>,
+  body: (open: (tenant: string, again?: string) => Effect.Effect<Chat, unknown, Scope.Scope>) => Effect.Effect<A, E, Scope.Scope>,
   file = newFile()
 ) =>
   Effect.runPromise(Effect.gen(function*() {
     const chats = Context.get(yield* Layer.build(chatsLayer(file)), Chats)
-    const stack = yield* hostedStack({ compactor: COMPACTOR, hub: options.hub ?? 1_024, max: options.max, calls: options.calls, deadline: options.deadline, rules: options.rules, wire: options.wire, worker: WORKER })
-    const open = (tenant: string) =>
+    const stack = yield* hostedStack({ compactor: COMPACTOR, hub: options.hub ?? 1_024, max: options.max, calls: options.calls, deadline: options.deadline, rules: options.rules, wire: options.wire, worker: WORKER, provider: options.provider })
+    const open = (tenant: string, again?: string) =>
       Effect.gen(function*() {
-        const uuid = yield* chats.make(tenant, crypto.randomUUID(), PICK)
+        const uuid = again ?? (yield* chats.make(tenant, crypto.randomUUID(), PICK))
         const store = yield* chats.store(tenant, uuid, launchOf())
-        const context = yield* Layer.build(stack(store))
+        const context = yield* Layer.build(stack(store, { tenant, chat: uuid }))
         return { uuid, store, context, turns: Context.get(context, Turns) }
       })
     return yield* body(open)
@@ -189,6 +191,78 @@ test("the rules of the options are at the end of the head of every request, a tu
   const expected = JSON.stringify(head(HOSTED, "Answer in French."))
   expect(expected).not.toBe(JSON.stringify(head(HOSTED)))
   expect(wire.sent.filter((asked) => JSON.stringify(asked.head) !== expected)).toEqual([])
+}, 20_000)
+
+// A provider's functions
+const guide = (member: string, run: Entry["run"]): Entry => ({
+  declaration: { name: "guide." + member, description: "Does " + member + ".", inputSchema: { type: "object", properties: { q: { type: "string" } } } },
+  run
+})
+
+test("a provider's functions are in the head of every request, a turn's and a compaction's, after the hosted set, and a program calls them; the load gets each chat's own tenant and UUID; an error of a function reaches the program with its reason", async () => {
+  const asked: Array<ChatName> = []
+  const provider = (chat: ChatName): Effect.Effect<Provided> => {
+    asked.push(chat)
+    return Effect.succeed({
+      entries: [
+        guide("read", () => Effect.fail(new FunctionError({ message: "guide.read: the server gave an error: no such text" }))),
+        guide("search", (args) => Effect.succeed(`${chat.chat} found ${JSON.stringify(args)}`))
+      ],
+      absent: []
+    })
+  }
+  const wire = model(`const found = await guide.search({ q: "x" })
+    const read = await guide.read({ q: "y" }).catch((error) => error.message)
+    return found + "; " + read`)
+  const uuids = await hosted({ wire: wire.layer, provider }, (open) =>
+    Effect.gen(function*() {
+      const chats = [yield* open(TENANT_A), yield* open(TENANT_B)]
+      for (const chat of chats) yield* say(chat, "search " + "and more ".repeat(80))
+      yield* until(() => wire.sent.filter(isCompaction).length >= 2)
+      return chats.map((chat) => chat.uuid)
+    }))
+  expect(asked).toEqual([{ tenant: TENANT_A, chat: uuids[0]! }, { tenant: TENANT_B, chat: uuids[1]! }])
+  const expected = JSON.stringify(head([...HOSTED, guide("read", () => Effect.void).declaration, guide("search", () => Effect.void).declaration]))
+  expect(wire.sent.filter((one) => JSON.stringify(one.head) !== expected)).toEqual([])
+  for (const uuid of uuids) {
+    const [, second] = turnsOf(wire.sent).filter((one) => one.session === uuid)
+    expect(back(second)).toBe(`${uuid} found [{"q":"x"}]; guide.read: the server gave an error: no such text`)
+  }
+}, 20_000)
+
+test("a turn that a crash cut goes on with the head that it began with and the functions of the new load: a function that is gone gives the program an error that names it, the turn ends, and the next turn has the new head; so too when all of the provider's functions are gone", async () => {
+  const both: Provided = { entries: [guide("read", () => Effect.succeed("a text")), guide("search", () => Effect.succeed("found"))], absent: [] }
+  for (const after of [{ entries: both.entries.slice(0, 1), absent: ["guide.search"] }, { entries: [], absent: ["guide.read", "guide.search"] }] satisfies ReadonlyArray<Provided>) {
+    const file = newFile()
+    const never = fakeWire((asked) => done(asked))
+    never.wire.send = (asked) => (never.sent.push(asked), Stream.never)
+    const uuid = await hosted({ wire: never.layer, provider: () => Effect.succeed(both) }, (open) =>
+      Effect.gen(function*() {
+        const chat = yield* open(TENANT_A)
+        yield* chat.turns.say("search")
+        yield* until(() => never.sent.length === 1)
+        return chat.uuid
+      }), file)
+    const wire = model("return await guide.search({}).catch((error) => error.message)", "return await guide.search({})")
+    const states = await hosted({ wire: wire.layer, provider: () => Effect.succeed(after) }, (open) =>
+      Effect.gen(function*() {
+        const chat = yield* open(TENANT_A, uuid)
+        yield* chat.turns.idle
+        yield* say(chat, "again")
+        return (yield* stateOf(chat.store)).events.filter((event) => event["type"] === "end").map((event) => event["status"])
+      }), file)
+    const [first, second, third, next] = turnsOf(wire.sent)
+    const gone = "guide.search is not there now: it was left out when this chat was loaded. Go on without it."
+    expect([back(second), back(third)]).toEqual([gone, expect.stringContaining(gone)])
+    expect(states).toEqual(["done", "done"])
+    const old = JSON.stringify(head([...HOSTED, ...both.entries.map((one) => one.declaration)]))
+    expect([first, second, third].map((one) => JSON.stringify(one?.head) === old)).toEqual([true, true, true])
+    expect(JSON.stringify(next?.head)).toBe(JSON.stringify(head([...HOSTED, ...after.entries.map((one) => one.declaration)])))
+    expect(rows<{ fn: string; status: string }>(file, "select fn, status from everchat_call where parent is not null order by n")).toEqual([
+      { fn: "guide.search", status: "failed" },
+      { fn: "guide.search", status: "failed" }
+    ])
+  }
 }, 20_000)
 
 // (c)

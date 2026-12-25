@@ -13,6 +13,10 @@ every file, and says why the package is there ("Be modular").
   executable `everchat`. Its head comment says its
   config, its environment, its start, what it prints, and its end. Its
   tests: `src/main.test.ts` (no server), and `tests/hosted.test.ts`.
+- `packages/host/src/provider.ts`: the provider of a deployment: its part of
+  the config, and the load of its functions for a chat ("The provider"). Its
+  tests, `src/provider.test.ts`, load from a server of `tests/provider.ts`, a
+  fake provider over HTTP on 127.0.0.1.
 - `packages/host/tests/held.ts`: the entry (its `run`) with its start held
   in the bind, and again after the take of the lease, each until its
   standard input gives a line or ends, and with no interruption of that
@@ -63,7 +67,9 @@ every file, and says why the package is there ("Be modular").
   `retry-after` for all else), that serves, and that ends; a wrong stage or
   schema where the port is taken (its own line, so the host never came to
   its bind); the instructions in the requests that the vendor gets, changed
-  over a restart, and none; the database away while the host serves (503
+  over a restart, and none; a provider that two tenants' chats call, with
+  each call's tenant and chat, a refusal's reason, a function that the config
+  does not name, and the line of one that is not there; the database away while the host serves (503
   busy on each route, the health 200, then the host goes on); the password
   of the store's user changed while the host serves, its connections ended
   and a turn in flight (`tests/rotated.ts`: 503 busy until the secret has
@@ -99,11 +105,12 @@ every file, and says why the package is there ("Be modular").
 ## Its imports
 
 It may import the core, `server`, `mariadb`, `aws`, `openai`, `stack`,
-`effect` and `@effect/platform-bun`; not `local` and not `wakeups`
+`mcp` (loaded only when the config has a provider), `effect` and `@effect/platform-bun`; not `local` and not `wakeups`
 (`tools/graph.ts`, the row of `@everchat/host`). Of the built-in modules
 its sources take `node:net` (the check of an IP address) and `node:os` (the
 host's name of a launch). Its tests import no other package of the
-workspace as a development package. No package imports `host`, so a change
+workspace as a development package; the fake provider is made with
+`@modelcontextprotocol/server`, one of its `devDependencies`. No package imports `host`, so a change
 of it reaches only its own tests; and `local` reaches neither `host` nor
 `packages/mariadb/` (local's row of `tools/graph.ts`).
 
@@ -116,8 +123,8 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
 - Its config (JSON, `Schema`, no field more): `store` (the config of
   `@everchat/mariadb/config`, with the required `stage`, the name that the
   database must have: `packages/mariadb/AGENTS.md`, "The stage"), `listen`
-  (`host`, `port`), `origins`, and two optional ones, `login` and
-  `instructions`.
+  (`host`, `port`), `origins`, and three optional ones, `login`,
+  `instructions` and `provider` ("The provider").
   `listen.host` is a host's name (labels of letters, digits and `-`, as
   DNS has them) or an IP address, IPv6 with no zone, and nothing else:
   no user, no password, no port, no scheme, no path. A fault names the
@@ -159,7 +166,9 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   `EVERCHAT_MARIADB_USER`, `EVERCHAT_MARIADB_PASSWORD` (the store's
   `Credentials`; with a `login` in the config they are not needed, and not
   used), `EVERCHAT_HOST_SECRET` (the
-  secret of tokens, hex, 32 bytes at least), and `EVERCHAT_GATEWAY_URL` and
+  secret of tokens, hex, 32 bytes at least), `EVERCHAT_PROVIDER_KEY` (the
+  provider's key, 8 characters at least; needed with a `provider` in the
+  config, and not used with none), and `EVERCHAT_GATEWAY_URL` and
   `EVERCHAT_GATEWAY_KEY` (the inference gateway, both needed: a deployment
   has no person's home, so the entry does not read the terminal's file of
   the gateway).
@@ -212,6 +221,47 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
 - A turn that the end of the last process cut (a deploy, a crash) goes on
   at the start of the next one, once it holds the lease (section 2, "The
   turns that the last process left").
+
+## The provider
+
+`provider` of the config, `{ name, url, functions }`, gives the chats the
+functions of a service that the deployment runs, over MCP
+(`src/provider.ts`, whose head comment says each rule; the client is
+`packages/mcp/AGENTS.md`'s). With none, a chat has the built-in functions
+alone, and no module of the client is loaded.
+
+- **What a chat may use, the config alone says.** `functions` names the
+  tools; every other one is refused, never shown to the model, and costs no
+  line. The marks of a provider's definitions add nothing.
+- A name that the sandbox or a built-in function has is refused at the start,
+  as a fault of the config (the core's `refusals` over `HOSTED` and the
+  config's names); the load checks the names again.
+- `url` is `https:`, or `http:` for `localhost`, 127.0.0.0/8 and `::1`. The key
+  goes as the bearer token, from the environment. It is taken out of what the
+  provider answers; a key in the address would not be.
+- **One list for all chats.** Each load of a chat asks for the list, with no
+  name of a chat, and with `HOSTED_LIMITS` and `HOSTED_ANSWERS`: 5 s for the
+  load, 30 s for a call, 1 MiB for an answer. So the head is the same in all
+  chats while the definitions stay the same. A provider that does not answer
+  costs a load its 5 s, and the chat has the built-in functions alone until it
+  loads again.
+- **Who calls.** Each call has the tenant's and the chat's UUID in its
+  `_meta` (`io.everchat/tenant`, `io.everchat/chat`), which the program cannot
+  set. They are no proof of a person, and whoever holds the key can call for
+  any chat. So this is enough only for functions whose answers are the same
+  for everyone; one that reads or changes a person's own things waits for a
+  proof of the person, which does not exist yet.
+- A refusal of the provider (a result with `isError`) is an error of the
+  function, with the provider's reason, which the program can catch.
+- **Left out**, each with one line on the standard error (the source
+  `provider`): what the client refuses; a function that needs an approval,
+  since no route can answer one; a name of the config that the provider does
+  not have; or all of them, when the provider gave no list. A line comes
+  again only after a load without its cause.
+- Each name of the config that a chat did not get is an absent function
+  (`packages/core/AGENTS.md`): a turn that began with it, before a crash,
+  gets an error that names it, and goes on. A name that the config itself
+  lost gets the engine's own error.
 
 ## The container image
 

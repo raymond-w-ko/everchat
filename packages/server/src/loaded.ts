@@ -188,9 +188,15 @@ export interface LaunchFields {
   readonly version: string
 }
 
+// A chat's name: its tenant's UUID and its own, in lower case.
+export interface ChatName {
+  readonly tenant: string
+  readonly chat: string
+}
+
 export interface LoaderOptions {
   // The stack of one loaded chat over its store.
-  readonly stack: (store: typeof Store.Service) => Layer.Layer<Turns | Memory, unknown>
+  readonly stack: (store: typeof Store.Service, chat: ChatName) => Layer.Layer<Turns | Memory, unknown>
   readonly launch: LaunchFields
   readonly limits: Limits
   readonly registry: Registry<LoadedChat>
@@ -814,7 +820,7 @@ export const makeLoader = (options: LoaderOptions): Effect.Effect<Loader, never,
             held.store = yield* stoppable(restore, Scope.provide(held.scope)(chats.store(channel.tenant, channel.uuid, { ...options.launch, runTag })))
             const store = held.store
             yield* stoppable(restore, ask(channel, store, purpose))
-            const context = yield* stoppable(restore, Effect.provideService(Layer.buildWithScope(options.stack(noted(store, held)), held.scope), BeforeSend, beforeSend)).pipe(
+            const context = yield* stoppable(restore, Effect.provideService(Layer.buildWithScope(options.stack(noted(store, held), { tenant: channel.tenant, chat: channel.uuid }), held.scope), BeforeSend, beforeSend)).pipe(
               Effect.mapError((cause) => new StackFailed({ cause }))
             )
             const chat: LoadedChat = { runTag, store, turns: Context.get(context, Turns), memory: Context.get(context, Memory) }

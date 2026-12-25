@@ -74,7 +74,8 @@ The options of `Host.layer`, as a type:
 interface HostOptions {
   // The stack of one loaded chat over its store. It gives the turn loop and the
   // memory. The caller builds process-wide values (`gatewayLayer`) one time, outside it.
-  readonly stack: (store: typeof Store.Service) => Layer.Layer<Turns | Memory, unknown>
+  // `chat`: its tenant's UUID and its own, `{ tenant, chat }`.
+  readonly stack: (store: typeof Store.Service, chat: ChatName) => Layer.Layer<Turns | Memory, unknown>
   // What each load records in its launch row; the host adds a new run tag each time.
   readonly launch: { readonly pid: number; readonly host: string; readonly cwd: string; readonly version: string }
   // The secret of the deployment: 32 bytes or more. The layer fails at its start on a
@@ -115,9 +116,11 @@ interface HostedOptions<E> {
   readonly rules?: string | undefined // the deployment's instructions, at the head's end (none)
   // For the tests: the wires in place of the gateway's. Built one time, as that one is.
   readonly wire?: Layer.Layer<VendorWire, E> | undefined
+  // The load of a provider's functions for one chat (below); none when not given.
+  readonly provider?: ((chat: ChatName) => Effect.Effect<Provided, never, Scope.Scope>) | undefined
 }
 // The stack of one chat over its store, as `HostOptions.stack` has it.
-type HostedStack = (store: typeof Store.Service) => Layer.Layer<Turns | Memory, unknown>
+type HostedStack = (store: typeof Store.Service, chat: ChatName) => Layer.Layer<Turns | Memory, unknown>
 const hostedStack: <E = GatewayError>(options: HostedOptions<E>) => Effect.Effect<HostedStack, E, Scope.Scope>
 ```
 
@@ -126,7 +129,7 @@ Load, step 2). It names the list of a chat's functions, `HOSTED`, one time for t
 process, and makes the head from it one time (`head`); it gives that head to the turn
 loop's layer and to the compactor's by their one option, `head`, and the list to
 `hostedLayer(declarations)` (`packages/stack/src/stack.ts`; ec-0di3a;
-ec-u3nf8).
+ec-u3nf8). With a `provider`, it makes the list and the head at each load of a chat.
 
 **The functions of a host's chat: the hosted set.** A chat of the host has no `shell` and
 no file functions (`read`, `write`, `edit`): only the functions that need no machine
@@ -151,6 +154,26 @@ stack), so that the
 operator's other answer, the local functions, changes one caller: the stack that
 `everchat serve` gives. The sandbox stays as the design wants it for a hosted chat: a new QuickJS
 engine for each program (`packages/codemode/src/thread.ts:184-190`; [Q5, Q8, Q13]).
+
+**The functions of a provider.** The hosted entry's config may name a provider, a service
+of the deployment that speaks MCP over HTTP (`packages/host/src/provider.ts`;
+`packages/host/AGENTS.md`, "The provider"). A chat then has, after the hosted set, the
+functions that the config names, and no other: a tool of the provider that the config does
+not name is never shown to the model and cannot be called. Each load of a chat asks for
+the list, at most 5 s. The list is the same for all chats, and the head and the sandbox get
+it from one value. A function that needs an approval is left out (section 7, "No
+approval"). `everchat serve` has no provider.
+
+Each call carries the tenant's and the chat's UUID. **This identity is enough only for
+functions whose answers are the same for everyone**, such as a search in help texts. It
+says which chat asks, and proves no person: whoever holds the provider's key can call for
+any chat. A function that reads or changes a person's own things waits for a proof of the
+person, which does not exist yet.
+
+A provider's fault is an error in the program, never a stop of the turn: a call that is
+refused gives the provider's reason. A turn that goes on after a crash keeps the head that
+it began with and gets the functions of the new load. A function that is gone by then gives
+the program an error that names it.
 
 ## 2. The life of a chat in the host
 
@@ -1865,9 +1888,10 @@ modules, by a dynamic import, as `everchat inspect` loads the inspector's
   (`head(declarations)`, `packages/stack/src/stack.ts`;
   `packages/core/src/head.ts:103-109`), so the head of a host's chat has the name `NAME`,
   EverChat (`packages/core/src/prompt.ts:20`), and no rules, where the terminal's launch
-  takes the config's `name` and `rules` (ec-j5q4x). A host's chat has
-  no function from an MCP server: its set stays `HOSTED`, and no result of a host's chat
-  is a shortened result of a function from outside (lead, ec-q8d7n).
+  takes the config's `name` and `rules` (ec-j5q4x). A chat of `everchat serve` has
+  no function from an MCP server: its set stays `HOSTED`, and none of its results
+  is a shortened result of a function from outside (lead, ec-q8d7n). A chat of the hosted
+  entry may have those of a provider (section 1, "The functions of a provider").
 - **No approval.** The core has approval by a person: a call of a function whose entry
   has `approval: true` (`packages/core/src/functions.ts`, `Entry` and `Functions.approval`)
   does not run and is `pending` at once (`packages/codemode/src/calls.ts:78-91`,
@@ -1875,7 +1899,9 @@ modules, by a dynamic import, as `everchat inspect` loads the inspector's
   (`packages/core/src/approval.ts:86-105, 233`), which only the terminal's stack builds,
   with its `/approvals`, `/approve <n>` and `/deny <n>` (`packages/local/src/main.ts`,
   `layer`; `packages/local/src/terminal.ts:51-55`). The stack of a host's chat has none
-  of it: no entry of `HOSTED` has `approval`, so its `Functions.approval` is empty;
+  of it: no entry of `HOSTED` has `approval`, and the hosted entry leaves out a function
+  of its provider that needs one (its call would wait for ever), so its
+  `Functions.approval` is empty;
   `hostedStack` builds neither `Approvals.layer` nor `Approvals.source`
   (`packages/stack/src/stack.ts`); and no route of the host answers an approval.
   So in a host's chat no call is `pending`, no row of `everchat_approval` is written, and

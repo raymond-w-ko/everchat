@@ -1,9 +1,9 @@
 // The client of MCP servers: the functions from outside of a chat. It loads
 // a server's definitions and gives a chat's stack their declarations and
 // their entries, of the core's shape, so that a program calls a server's
-// tool as it calls any other function. The local connectors use it now, and
-// the provider of a hosted deployment later; neither imports the other, and
-// the core does not know this package. This file makes no transport: the
+// tool as it calls any other function. The local connectors use it, and the
+// hosted entry for its provider; neither imports the other, and the core
+// does not know this package. This file makes no transport: the
 // caller gives one (a program on stdio in the local build, or an address
 // over HTTP, whose transport is http.ts).
 //
@@ -148,7 +148,7 @@
 // - Nothing here writes the store: the call's row is calls.ts's.
 
 import { compile, lit, map, obj, opt, str, unknown, type Validator } from "@earendil-works/pi-schema"
-import { type Caller, type Declaration, type Entry, FunctionError, type JsonSchema, refusals, Shortened } from "@everchat/core/functions"
+import { type Caller, type Declaration, type Entry, FUNCTION_NAME_MAX, FunctionError, type JsonSchema, refusals, Shortened } from "@everchat/core/functions"
 import { bytes, given as givenOf, HARD, MAX, part } from "@everchat/core/limit"
 import { renderDeclarations, toCodemodeIdentifier } from "@everchat/core/declarations"
 import { globalOf } from "@everchat/core/head"
@@ -283,8 +283,8 @@ export const DEFAULTS = {
 export const HOSTED_LIMITS = { load: 5_000, call: 30_000, hard: 1_048_576 } as const
 
 // The most characters of a function's name, `<server>.<member>`: the column
-// `fn` of a call's row holds as many (tables.ts of the core).
-export const NAME_MAX = 64
+// `fn` of a call's row holds as many.
+export const NAME_MAX = FUNCTION_NAME_MAX
 
 // The check of a definition
 // -------------------------

@@ -86,7 +86,7 @@ import type { Sent, Turns } from "@everchat/core/turn"
 import { type Channel, makeRegistry, type Registry } from "./channel.ts"
 import { utf8 } from "./fit.ts"
 import { type Limits, limits as makeLimits, type LimitsRefused } from "./limits.ts"
-import { type Again, type LaunchFields, type LoadedChat, type LoadedFull, makeLoader, type StackFailed } from "./loaded.ts"
+import { type Again, type ChatName, type LaunchFields, type LoadedChat, type LoadedFull, makeLoader, type StackFailed } from "./loaded.ts"
 import { makeRate, type TooMany } from "./rate.ts"
 import { makeReads, type ReadPlaces } from "./reads.ts"
 
@@ -95,7 +95,8 @@ export { TooMany } from "./rate.ts"
 export interface HostOptions {
   // The stack of one loaded chat over its store. It gives the turn loop and
   // the memory. The caller builds process-wide values one time, outside it.
-  readonly stack: (store: typeof Store.Service) => Layer.Layer<Turns | Memory, unknown>
+  // `chat`: which chat it is, for a stack whose functions say who calls.
+  readonly stack: (store: typeof Store.Service, chat: ChatName) => Layer.Layer<Turns | Memory, unknown>
   // What each load records in its launch row; the host adds a new run tag each time.
   readonly launch: LaunchFields
   // The secret of the deployment: 32 bytes or more.

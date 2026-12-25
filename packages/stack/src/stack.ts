@@ -37,8 +37,9 @@
 //
 // The hosted set. A host's chat has no machine: its functions are the
 // core's `hostedLayer` (`zoom`, `date`, `result`), and the turn loop and the
-// compactor show `HOSTED` in the head: one value, made once for the process
-// and given to the three layers (functions.ts, "One list for each stack").
+// compactor show `HOSTED` in the head: one value, given to the three layers
+// (functions.ts, "One list for each stack"), and made once for the process
+// when there is no provider (below).
 // There is no shell, no function of
 // the files and no work directory, and the output limit is `noFileLayer`:
 // a long result is shortened and names `result(id)`, and no file is
@@ -46,6 +47,20 @@
 // deployment's instructions, the same for each chat (none: the head of
 // `HOSTED` alone). A program that calls `shell`, `read`, `write` or `edit` gets the
 // sandbox's error for a name that is not there, and nothing runs.
+//
+// The provider's functions. With `options.provider`, a host's chat has the
+// functions of a provider too, after `HOSTED`. This package knows no MCP:
+// the caller gives a function that loads them (the hosted entry:
+// `packages/host/src/provider.ts`), and the stack runs it at each chat's
+// load, in the chat's scope, with the chat's name (its tenant's UUID and its
+// own). What it gives is one value (`Provided`): the list, from which both the
+// head and the sandbox's functions are made, and the names of the functions
+// that are not there now. A turn that goes on after a crash keeps the head
+// of its row, and may call one of those: the program then gets an error that
+// says so, and the turn goes on (functions.ts, "An absent function"). An
+// entry with `approval` has no place here: nothing in a host's chat answers
+// an approval, so the caller leaves it out. With no `provider`, the list and
+// the head are the process's one value, as above.
 //
 // The hub. The turn loop's hub has the capacity `hub` (`Turns.layer`'s
 // option): a full hub drops its oldest event, so a turn never waits for a
@@ -91,7 +106,7 @@ import { Ask } from "@everchat/core/ask"
 import { Cache } from "@everchat/core/cache"
 import * as Compactor from "@everchat/core/compactor"
 import * as Diagnostics from "@everchat/core/diagnostics"
-import { type Declaration, HOSTED, hostedLayer } from "@everchat/core/functions"
+import { type Declaration, type Entry, HOSTED, hostedLayer } from "@everchat/core/functions"
 import { head } from "@everchat/core/head"
 import { noFileLayer } from "@everchat/core/limit"
 import { Memory } from "@everchat/core/memory"
@@ -137,10 +152,26 @@ export interface HostedOptions<E> {
   readonly wire: Layer.Layer<VendorWire, E>
   // The program of the sandbox's worker thread.
   readonly worker: URL
+  // The load of a provider's functions for one chat (the head comment); none
+  // when not given.
+  readonly provider?: ((chat: ChatName) => Effect.Effect<Provided, never, Scope.Scope>) | undefined
+}
+
+// A chat, as the host names it: its tenant's UUID and its own.
+export interface ChatName {
+  readonly tenant: string
+  readonly chat: string
+}
+
+// The functions of a provider for one chat, in the head's order, and the
+// names of those that it may have and that are not there now.
+export interface Provided {
+  readonly entries: ReadonlyArray<Entry>
+  readonly absent: ReadonlyArray<string>
 }
 
 // The stack of one chat over its store, as `HostOptions.stack` has it.
-export type HostedStack = (store: typeof Store.Service) => Layer.Layer<Turns | Memory, unknown>
+export type HostedStack = (store: typeof Store.Service, chat: ChatName) => Layer.Layer<Turns | Memory, unknown>
 
 // The turn loop of the layer below, whose `say` and `stop` run with the
 // loggers of the chat's stack (the head comment).
@@ -173,12 +204,14 @@ export const hostedStack = <E>(options: HostedOptions<E>): Effect.Effect<HostedS
     // One time for the process: the wires.
     const wires = yield* Layer.build(options.wire)
     const wire = Layer.succeedContext(wires as Context.Context<VendorWire>)
-    // One time for the process: the chats' functions, for the head and the
-    // sandbox, and the head made from them, for the turns and the
-    // compactions.
-    const declarations: ReadonlyArray<Declaration> = HOSTED
-    const made = head(declarations, options.rules)
-    return (store) => {
+    // The chats' functions, for the head and the sandbox, and the head made
+    // from them, for the turns and the compactions: with no provider, one
+    // time for the process; with one, at each chat's load.
+    const listed = (given: Provided) => {
+      const declarations: ReadonlyArray<Declaration> = [...HOSTED, ...given.entries.map((one) => one.declaration)]
+      return { ...given, declarations, made: head(declarations, options.rules) }
+    }
+    const over = (store: typeof Store.Service, { absent, declarations, entries, made }: ReturnType<typeof listed>) => {
       const base = Diagnostics.layer.pipe(Layer.provideMerge(Layer.succeed(Store, store)))
       const inner = Ask.layer.pipe(Layer.provide(Layer.merge(Cache.layer, wire)))
       const ask = Layer.effect(
@@ -191,9 +224,15 @@ export const hostedStack = <E>(options: HostedOptions<E>): Effect.Effect<HostedS
       ).pipe(Layer.provide(inner), Layer.provideMerge(base))
       const memory = Memory.layer.pipe(Layer.provide(Compactor.layer({ pick: options.compactor, head: made })), Layer.provideMerge(ask))
       const limits = noFileLayer().pipe(Layer.provideMerge(memory))
-      const functions = hostedLayer(declarations).pipe(Layer.provideMerge(limits))
+      const functions = hostedLayer(declarations, entries, absent).pipe(Layer.provideMerge(limits))
       const sandbox = threadLayer(engine).pipe(Layer.provideMerge(functions))
       const turns = Turns.layer({ head: made, hub: options.hub }).pipe(Layer.provideMerge(sandbox))
       return ownLogs.pipe(Layer.provideMerge(turns))
     }
+    const { provider } = options
+    if (provider === undefined) {
+      const own = listed({ entries: [], absent: [] })
+      return (store) => over(store, own)
+    }
+    return (store, chat) => Layer.unwrap(Effect.map(provider(chat), (given) => over(store, listed(given))))
   })

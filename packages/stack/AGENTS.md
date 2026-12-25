@@ -10,7 +10,13 @@ file, and says why the package is there ("Be modular").
   the bounds of one program, the cap of one answer, the hub, and `rules`,
   the text of a deployment's instructions at the head's end); the caller
   gives the wire (`wire`) and the program of the sandbox's worker
-  (`worker`). `WORKER`, the hosted entry's worker program, next to it;
+  (`worker`). `WORKER`, the hosted entry's worker program, next to it.
+  With `provider`, a function of a chat's name (its tenant's UUID and its
+  own) that the caller gives, each load of a chat asks it for a provider's
+  functions (`Provided`: the entries, and the names of those that are not
+  there now). The head and the sandbox get them from that one value, after
+  the hosted set. This package knows no MCP; the hosted entry's is
+  `packages/host/src/provider.ts`, and `everchat serve` gives none.
   `LIMITS`, the host's two limits that are needed before the host is made
   (the hub, the store). Its tests: `src/stack.test.ts`, over SQLite and a
   fake wire (`@everchat/openai/testing`).

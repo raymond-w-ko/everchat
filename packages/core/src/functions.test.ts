@@ -56,6 +56,28 @@ test("the hosted set declares zoom, date and result, in this order, and runs eac
   }))
 })
 
+test("a provider's functions come after the hosted set, in the list and by name; an absent one is a name with no declaration, whose call fails with a sentence that names it; an absent name that a list cannot hold, or that is there, dies", async () => {
+  const search: Entry = { declaration: { name: "guide.search", description: "Searches.", inputSchema: { type: "object" } }, run: (args) => Effect.succeed(args) }
+  const list = [...HOSTED, search.declaration]
+  const build = (absent: ReadonlyArray<string>) => {
+    const memory = Memory.layer.pipe(Layer.provideMerge(storeLayer(newFile(), options())), Layer.provide(compactor(() => "a summary")))
+    return Effect.runPromiseExit(Effect.gen(function*() {
+      const functions = yield* Functions
+      return { declarations: functions.declarations, names: functions.names, search: yield* call("guide.search", { q: "x" }), read: yield* fails("guide.read", { id: "x" }) }
+    }).pipe(Effect.provide(hostedLayer(list, [search], absent).pipe(Layer.provideMerge(memory)))))
+  }
+  assert.deepEqual(await build(["guide.read"]), Exit.succeed({
+    declarations: list,
+    names: ["zoom", "date", "result", "guide.search", "guide.read"],
+    search: [{ q: "x" }],
+    read: "guide.read is not there now: it was left out when this chat was loaded. Go on without it."
+  }))
+  for (const wrong of ["guide.then", "guide.search", "zoom.x"]) {
+    const exit = await build([wrong])
+    assert.equal(Exit.isFailure(exit) && Cause.hasDies(exit.cause), true)
+  }
+})
+
 test("result gives a call's whole output from the store, and says when there is none", async () => {
   const file = newFile()
   await withHosted(file, Effect.gen(function*() {

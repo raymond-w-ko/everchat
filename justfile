@@ -117,7 +117,8 @@ hooks:
 # environment gives the store's user and password
 # (EVERCHAT_MARIADB_USER, EVERCHAT_MARIADB_PASSWORD) when the config names no
 # secret of AWS Secrets Manager for them, the host's secret
-# of tokens (EVERCHAT_HOST_SECRET), and the inference gateway's address and
+# of tokens (EVERCHAT_HOST_SECRET), the provider's key when the config has a
+# provider (EVERCHAT_PROVIDER_KEY), and the inference gateway's address and
 # key (EVERCHAT_GATEWAY_URL, EVERCHAT_GATEWAY_KEY). With the gateway's
 # address it sends real requests: a real run needs the owner's yes first
 # (AGENTS.md); the tests give a fake vendor's.

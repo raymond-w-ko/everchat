@@ -7,7 +7,8 @@ The root `AGENTS.md` holds the rules for every file.
   functions from outside of a chat. It loads a server's definitions, checks
   them, and gives a chat's stack their declarations and their entries, of
   the core's shape; an entry calls the server's tool. The local connectors
-  use it now, and the provider of a hosted deployment later. Its entries:
+  use it, and the hosted entry for its provider
+  (`packages/host/src/provider.ts`). Its entries:
   - `.` (`packages/mcp/src/client.ts`): `load`, its shapes, `DEFAULTS`,
     `HOSTED_LIMITS`, and `withMeta` with the keys `TENANT` and `CHAT` (see
     "The load and the call");

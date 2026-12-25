@@ -16,6 +16,7 @@
 !packages/core/src
 !packages/host/src
 !packages/mariadb/src
+!packages/mcp/src
 !packages/openai/src
 !packages/server/src
 !packages/sqlite/src

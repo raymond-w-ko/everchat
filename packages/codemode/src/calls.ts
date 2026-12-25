@@ -35,6 +35,9 @@ const text = (value: unknown): string => (typeof value === "string" ? value : va
 // second one is dropped, as JavaScript drops an argument that a function
 // does not name: no error.
 //
+// An absent function (functions.ts: a name with no declaration) is a global
+// too, `spread`: its call gets a row, and fails with the core's sentence.
+//
 // The arguments are always a list, for the function (`Functions.call`) and
 // in the row's `input`: a schema function's is `[object]`. A call whose
 // arguments came in another form (a spread function's that is no list, a
@@ -63,8 +66,8 @@ export const functionCalls = (at: { readonly turn: number; readonly call: number
     const working = new Map<number, string>()
     const broken = (op: string) => new FunctionError({ message: "EverChat's database failed (" + op + ")." })
 
-    const globals = functions.declarations.map((one) => ({ name: one.name, spread: spreads(one) }))
-    const spread = new Map(globals.map((one) => [one.name, one.spread]))
+    const spread = new Map(functions.declarations.map((one) => [one.name, spreads(one)]))
+    const globals = functions.names.map((name) => ({ name, spread: spread.get(name) ?? true }))
 
     // The call's arguments as a list, or the error of a call whose
     // arguments came in another form.

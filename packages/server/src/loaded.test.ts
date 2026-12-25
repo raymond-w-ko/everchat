@@ -141,6 +141,23 @@ const run = <A, E>(body: (file: string) => Effect.Effect<A, E, Chats | Scope.Sco
   return Effect.runPromise(clock ? ran.pipe(Effect.provide(TestClock.layer())) : ran)
 }
 
+test("a load gives the stack the chat's name: its tenant's UUID and its own", async () => {
+  const w = world()
+  const names: Array<unknown> = []
+  const got = await run(() =>
+    Effect.gen(function*() {
+      const real = yield* Chats
+      const registry = makeRegistry<LoadedChat>(LIMITS)
+      const stack = stackOf(w)
+      const loader = yield* makeLoader({ stack: (store, chat) => (names.push(chat), stack(store)), launch: LAUNCH, limits: LIMITS, registry })
+      const s: Setup = { real, registry, loader }
+      const chats = [yield* chatOf(s), yield* chatOf(s, TENANT_B)]
+      for (const { channel } of chats) yield* load(s, channel)
+      return chats.map((one) => one.uuid)
+    }))
+  expect(names).toEqual([{ tenant: TENANT_A, chat: got[0] }, { tenant: TENANT_B, chat: got[1] }])
+})
+
 // The load and the unload under the channel's lock, as the routes run them.
 const load = (s: Setup, channel: Channel<LoadedChat>) => Semaphore.withPermit(channel.lock, s.loader.load(channel))
 const unload = (s: Setup, channel: Channel<LoadedChat>) => Semaphore.withPermit(channel.lock, s.loader.unload(channel))

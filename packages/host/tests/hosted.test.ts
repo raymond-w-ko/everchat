@@ -123,6 +123,11 @@
 //   the code field, for a try that is sent again and for the last one: the
 //   key is in no answer of a route, no line of the host and no row; the
 //   turn's note and its end have the status and the host's own words.
+// - A provider of the config (`tests/provider.ts`): the head of each request
+//   has the functions that the config names and no other; the program of each
+//   of two tenants' chats calls one, with its own tenant and chat, and gets
+//   the reason of another's refusal; what is left out has one line on the
+//   standard error for both chats; the key is the provider's alone.
 // - A store that a host cannot use at its start: seven faults, over TCP and
 //   TLS (an authority that did not sign, a name that the certificate has
 //   not, ...) and by a socket, each with its own line and with no user,
@@ -172,6 +177,7 @@ import { make, STAGE } from "@everchat/mariadb/testing/schema"
 import { makeBackendToken, makeToken } from "@everchat/server/backend"
 import { COMPACTOR } from "../src/main.ts"
 import { authority } from "./certs.ts"
+import { provide, tool } from "./provider.ts"
 
 const GIVEN = process.env[VARIABLE]
 const PATHS = serverPaths(process.env)
@@ -215,7 +221,11 @@ const named = () => "t_" + crypto.randomUUID().replaceAll("-", "").slice(0, 16)
 // The fake vendor: each request gets a reply of text, in OpenAI's frames:
 // the answer to the newest of the cases' messages (`MESSAGES`) in the
 // request, so that each reply's text is known before the case runs.
-const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the refused message", "the deploy's message", "the crash's message", "the long message"]
+const MESSAGES = ["hello from A", "hello from B", "the first message", "the second message", "the third message", "the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the refused message", "the deploy's message", "the crash's message", "the long message", "the provider's message"]
+// The message whose answer comes after a program that calls the provider.
+const PROVIDED = "the provider's message"
+const PROGRAM = `const found = await guide.search({ q: "x" })
+return found + "; " + await guide.read({}).catch((error) => error.message)`
 const answerTo = (body: string): string => {
   const newest = MESSAGES.map((said) => ({ said, at: body.lastIndexOf(said) })).filter((one) => one.at >= 0).sort((x, y) => y.at - x.at)[0]
   return newest === undefined ? "no message of the cases" : `the answer to ${newest.said}` + (newest.said === LONG ? " and more of it".repeat(200) : "")
@@ -243,6 +253,7 @@ const reply = (said: string) => [
 // `held(said).release()`.
 const REFUSED = "the refused message"
 const GATEWAY_KEY = "test-key"
+const PROVIDER_KEY = "the-key-of-the-provider"
 const HELD = ["the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the deploy's message", "the crash's message"]
 const vendor = () => {
   const holds = new Map(HELD.map((said) => [`the answer to ${said}`, { arrived: Promise.withResolvers<void>(), released: Promise.withResolvers<void>(), came: false }]))
@@ -277,6 +288,11 @@ const vendor = () => {
         const key = request.headers.get("authorization")!.replace(/^Bearer /, "")
         refusals += 1
         return Response.json({ error: { type: key, code: key, message: `the key ${key} is refused` } }, { status: refusals === 1 ? 503 : 401 })
+      }
+      if (said === `the answer to ${PROVIDED}` && !body.includes("custom_tool_call_output")) {
+        const output = [{ id: "ctc_1", type: "custom_tool_call", call_id: "call_1", name: "run", input: PROGRAM }]
+        const program = { type: "response.completed", response: { id: "resp_1", status: "completed", output, usage, service_tier: "default" } }
+        return new Response(frame(program), { status: 200, headers: { "content-type": "text/event-stream" } })
       }
       const hold = holds.get(said)
       if (hold !== undefined && !hold.came) {
@@ -505,6 +521,7 @@ for (const server of PATHS) {
           HOME: at.root,
           EVERCHAT_GATEWAY_URL: fake!.address,
           EVERCHAT_GATEWAY_KEY: GATEWAY_KEY,
+          EVERCHAT_PROVIDER_KEY: PROVIDER_KEY,
           EVERCHAT_MARIADB_USER: USER,
           EVERCHAT_MARIADB_PASSWORD: PASSWORD,
           EVERCHAT_HOST_SECRET: SECRET_HEX,
@@ -726,6 +743,50 @@ for (const server of PATHS) {
       // crash; the second took the lease after the first released it.
       expect((await launchesOf(at)).sort()).toEqual(["1 exit", "1 exit", "2 exit", "2 exit"])
       expect(await leaseOf(at)).toBe("2 ended")
+    }, SLOW)
+
+    test("a provider: the chats of two tenants call the functions that the config names, each with its own tenant and chat; a refusal reaches the program with its reason; a function that the config does not name is not shown; what is left out has one line; the key goes to the provider alone", async () => {
+      const provider = provide({
+        tools: [tool("search"), tool("read"), tool("send", { description: "Sends a letter." })],
+        call: ({ name, _meta }) =>
+          name === "read"
+            ? { isError: true, content: [{ type: "text", text: "you may not read this" }] }
+            : { content: [{ type: "text", text: `found for ${String(_meta["io.everchat/chat"])}` }] }
+      })
+      open.push(provider.stop)
+      const at = await place()
+      const config = changed(at, "provider", (config) => {
+        config.provider = { name: "guide", url: provider.url, functions: ["search", "read", "list"] }
+      })
+      const [tenantA, tenantB] = [crypto.randomUUID(), crypto.randomUUID()]
+      const chats = [[tenantA, (await chatsOf(at, tenantA, 1))[0]!], [tenantB, (await chatsOf(at, tenantB, 1))[0]!]] as const
+      const h = await host(at, config)
+      for (const [tenant, chat] of chats) {
+        const auth = await token(tenant, [chat])
+        expect((await send(h, chat, auth, PROVIDED, "key-1")).status).toBe(200)
+        await ended(h, chat, auth, 1)
+        const log = await messages(h, chat, auth)
+        if (!Array.isArray(log)) throw new Error(`no messages: ${log}`)
+        expect(log.map((one) => [one.kind, one.text])).toEqual([
+          ["user", PROVIDED],
+          ["tool", PROGRAM],
+          ["echo", `found for ${chat}; guide.read: the server gave an error: you may not read this`],
+          ["asst", `the answer to ${PROVIDED}`]
+        ])
+        const bodies = fake!.asked.filter((one) => one.chat === chat).map((one) => one.body)
+        expect(bodies.length).toBe(2)
+        for (const body of bodies) expect([body.includes("Does search."), body.includes("Does read."), body.includes("Sends a letter.")]).toEqual([true, true, false])
+      }
+      expect(provider.calls.map((one) => [one.name, one._meta["io.everchat/tenant"], one._meta["io.everchat/chat"]])).toEqual(
+        chats.flatMap(([tenant, chat]) => [["search", tenant, chat], ["read", tenant, chat]])
+      )
+      expect([...provider.keys]).toEqual(["Bearer " + PROVIDER_KEY])
+      expect(await stop(h, "SIGTERM")).toBe(130)
+      const told = await h.err
+      expect(told.split("\n").filter((line) => line.includes("provider"))).toEqual([
+        expect.stringContaining(`the function \\"list\\" of the provider \\"guide\\" is left out: The provider does not have it.`)
+      ])
+      expect(told + JSON.stringify(fake!.asked)).not.toContain(PROVIDER_KEY)
     }, SLOW)
 
     test("a backend over HTTP: it makes the chats of two new tenants while the host serves, a repeat makes no second one, a tenant cannot take the other's UUID; the token use of a turn is read by its tenant alone, and is the same after a restart", async () => {

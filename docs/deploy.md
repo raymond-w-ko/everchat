@@ -180,6 +180,7 @@ The config is JSON. You write it, and the host only reads it. It holds no secret
 | `origins` | the origins of the web pages that may use the host, at most 64 |
 | `login` | optional: `{ "aws": { "secret": "<name or ARN>", "region": "<region>" } }` takes the user and the password from AWS Secrets Manager |
 | `instructions` | optional: your own instructions for every chat, at most 32,768 bytes |
+| `provider` | optional: `{ "name": "guide", "url": "https://tools.acme.test/mcp", "functions": ["search", "read"] }`, a service that gives every chat [functions of your own](#functions-of-your-own) |
 
 A field that is not in this list is refused. `packages/host/AGENTS.md` and
 `packages/mariadb/AGENTS.md` hold each rule.
@@ -196,6 +197,7 @@ deletes it from its environment:
 | `EVERCHAT_MARIADB_USER`, `EVERCHAT_MARIADB_PASSWORD` | the store's user. Not needed with `login` |
 | `EVERCHAT_HOST_SECRET` | the secret that signs the tokens, in hexadecimal digits, 32 bytes at least (`openssl rand -hex 32`). The backend has the same one |
 | `EVERCHAT_GATEWAY_URL`, `EVERCHAT_GATEWAY_KEY` | the address for the models, and its key |
+| `EVERCHAT_PROVIDER_KEY` | the key of the `provider`, 8 characters at least. Not needed with none |
 
 All but the user's name are secrets, the address for the models too: keep them
 where your system keeps secrets. To try the host on one machine, write them with
@@ -207,6 +209,35 @@ RDS writes. The process finds its credentials for AWS as every program with
 AWS's SDK does; on ECS that is the task's role, not the execution role. It needs
 `secretsmanager:GetSecretValue` on the secret, and `kms:Decrypt` if the secret
 has a key of your own.
+
+### Functions of your own
+
+With `provider`, each chat can call functions of a service that you run. It speaks
+MCP over HTTP, the version 2026-07-28. The host sends it `EVERCHAT_PROVIDER_KEY` as
+the bearer token of each request.
+
+- `name` stands before each function: the model calls `guide.search`.
+- `url` is an `https:` address, or `http:` for the same machine only. Put no key in
+  it: a key belongs in the variable.
+- `functions` names what a chat may use, 1 to 100. The model never sees any other
+  tool of the service, and cannot call it. So a new tool there does nothing until
+  you name it here and start the host again.
+
+Every chat has the same functions. Each call says which tenant and which chat asks,
+in its `_meta`: `io.everchat/tenant` and `io.everchat/chat`, two UUIDs.
+
+> **This is enough only for functions whose answers are the same for everyone**, such
+> as a search in your help texts. It does not prove which person asks, and whoever
+> holds the key can call for any chat. Do not offer a function that reads or changes a
+> person's own things: that waits for a proof of the person, which EverChat does not
+> have yet.
+
+When your service refuses a call with a reason (a tool result with `isError`), the
+model's program gets that reason. A function that needs an approval is left out,
+since nobody can give one in a hosted chat. For each function that is left out, or
+that your service does not have, the host prints one line on its standard error. A
+service that does not answer when a chat loads costs it at most 5 seconds, and the
+chat goes on without these functions until it loads again.
 
 ## 5. Run the host
 

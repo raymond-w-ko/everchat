@@ -49,6 +49,11 @@
 //               one: the head has no such part. The config is read once,
 //               so a change takes a restart, and holds from each chat's
 //               next load. It is no secret
+//     provider  optional: `{ name, url, functions }`, a service that gives
+//               the chats functions of the deployment's own, over MCP:
+//               `./provider.ts` says each field, and what the provider may
+//               and may not be trusted with. None: the chats have the
+//               built-in functions alone
 //
 // - The environment, read once at the start, each variable then deleted
 //   from it (so that no child of the process, the sandbox's worker too,
@@ -57,7 +62,9 @@
 //   store's user and password, needed when the config has no `login`, and
 //   not used when it has one; `EVERCHAT_HOST_SECRET`, the host's secret of
 //   tokens, as hexadecimal digits, 32 bytes at least, which the backend
-//   that makes the tokens shares (`@everchat/server/backend`); and
+//   that makes the tokens shares (`@everchat/server/backend`);
+//   `EVERCHAT_PROVIDER_KEY`, the key of the provider, needed when the config
+//   has a `provider`, and not used when it has none; and
 //   `EVERCHAT_GATEWAY_URL` and `EVERCHAT_GATEWAY_KEY`, the address and the
 //   key of the author's inference gateway (`gatewayFromEnv`). A deployment
 //   has no person's home, so the entry does not read the terminal's file of
@@ -72,7 +79,7 @@
 // each read: a new one takes a restart.
 //
 // Its start, in this order: the config; the secret; the gateway; the
-// schema's files; the store's checks (`checkedFromConfig`: the client, the
+// provider's key; the schema's files; the store's checks (`checkedFromConfig`: the client, the
 // start's check of the schema, the check that the database is of the
 // config's stage); the HTTP server, which listens from here on; the lease of
 // the deployment (`@everchat/mariadb/lease`: while another process holds
@@ -160,6 +167,7 @@ import { openaiLayer } from "@everchat/openai"
 import { address, Gateway, GatewayError } from "@everchat/openai/gateway"
 import { type Health, type HostOptions, serve, serverOptions, withHealth } from "@everchat/server"
 import { hostedStack, LIMITS, WORKER } from "@everchat/stack"
+import { type Provider, providerFunctions, ProviderSchema } from "./provider.ts"
 
 // The version of the entry, in each launch's row.
 export const VERSION = "0.1.0"
@@ -181,9 +189,14 @@ export const PASSWORD_VARIABLE = "EVERCHAT_MARIADB_PASSWORD"
 export const SECRET_VARIABLE = "EVERCHAT_HOST_SECRET"
 export const URL_VARIABLE = "EVERCHAT_GATEWAY_URL"
 export const KEY_VARIABLE = "EVERCHAT_GATEWAY_KEY"
+export const PROVIDER_VARIABLE = "EVERCHAT_PROVIDER_KEY"
 
 // The least bytes of the secret.
 export const SECRET_MIN = 32
+
+// The least characters of the provider's key: a shorter one is not taken out
+// of what the provider answers (`SECRET` of `@everchat/mcp/http`).
+export const PROVIDER_KEY_MIN = 8
 
 // The most origins.
 export const ORIGINS_MAX = 64
@@ -206,6 +219,7 @@ export interface Hosted {
   readonly origins: ReadonlyArray<string>
   readonly login?: LoginSource | undefined
   readonly instructions?: string | undefined
+  readonly provider?: Provider | undefined
 }
 
 // Where the store's login comes from, when not from the environment.
@@ -245,7 +259,8 @@ const HostedSchema = Schema.Struct({
   login: Schema.optionalKey(LoginSchema),
   instructions: Schema.optionalKey(
     Schema.String.check(Schema.makeFilter((text) => (Buffer.byteLength(text) <= RULES_MAX ? undefined : `Expected a text of at most ${RULES_MAX} bytes`)))
-  )
+  ),
+  provider: Schema.optionalKey(ProviderSchema)
 })
 
 const format = SchemaIssue.makeFormatterStandardSchemaV1({
@@ -351,6 +366,18 @@ export const gatewayFromEnv = (env: Record<string, string | undefined> = process
     return Gateway.of({ address: yield* address(url), key: Redacted.make(key) })
   })
 
+// The provider's key of the environment, read and deleted, also with no
+// `provider` in the config, which then uses none.
+export const providerKeyFromEnv = (provider: Provider | undefined, env: Record<string, string | undefined> = process.env): Effect.Effect<Redacted.Redacted<string> | undefined, HostRefused> =>
+  Effect.suspend(() => {
+    const key = take(env, PROVIDER_VARIABLE)
+    if (provider === undefined) return Effect.succeed(undefined)
+    if (key === undefined || key.length < PROVIDER_KEY_MIN || !/^[\x21-\x7e]+$/.test(key)) {
+      return Effect.fail(new HostRefused({ reason: `set ${PROVIDER_VARIABLE} to the key of the config's provider: ${PROVIDER_KEY_MIN} characters at least, in ASCII, no space` }))
+    }
+    return Effect.succeed(Redacted.make(key))
+  })
+
 // Why the server could not listen: the platform's code of the error (such
 // as `EADDRINUSE`), never its message, which may hold the host.
 export const listenFault = (error: unknown): string => {
@@ -439,6 +466,7 @@ export const hosting = (file: string | undefined, seams: Seams = SEAMS): Effect.
     )
     const secret = yield* secretFromEnv()
     const gateway = yield* gatewayFromEnv()
+    const providerKey = yield* providerKeyFromEnv(config.provider)
     const texts = yield* schemaTexts
     // For the host's whole life: the store reads them again.
     const credentials = yield* Layer.build(seams.credentials(config.login))
@@ -468,7 +496,8 @@ export const hosting = (file: string | undefined, seams: Seams = SEAMS): Effect.
     const serving = Effect.gen(function*() {
       const port = (http.address as { readonly port: number }).port
       const wire = openaiLayer.pipe(Layer.provide(Layer.succeed(Gateway, gateway)))
-      const stack = yield* hostedStack({ compactor: COMPACTOR, hub: LIMITS.hub, rules: config.instructions, wire, worker: WORKER })
+      const provider = config.provider === undefined || providerKey === undefined ? undefined : yield* providerFunctions(config.provider, providerKey)
+      const stack = yield* hostedStack({ compactor: COMPACTOR, hub: LIMITS.hub, rules: config.instructions, wire, worker: WORKER, provider })
       yield* Layer.build(
         serve({ stack, launch: { pid: process.pid, host: os.hostname(), cwd: process.cwd(), version: VERSION }, secret, origins: config.origins, limits: LIMITS, again: seams.again }).pipe(
           Layer.provide(Layer.succeed(Chats, Context.get(store, Chats))),

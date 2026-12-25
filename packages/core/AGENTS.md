@@ -50,7 +50,16 @@ How it is built (`packages/core/src/sandbox.ts`,
   that a host's chat has (one that needs only the memory and the store) also
   gets its place in `HOSTED` in `packages/core/src/functions.ts`:
   `hostedLayer` builds the functions of a host's chat from it, in its order,
-  and that order is part of the prompt cache's key of a host's chat.
+  and that order is part of the prompt cache's key of a host's chat. The
+  functions of a hosted deployment's provider come after them
+  (`hostedLayer(declarations, more, absent)`).
+- An absent function is a name that a program may know from an older head,
+  and whose function is not there now: a turn that goes on after a restart
+  keeps the head of its row and gets the functions of the new load. `make`
+  takes such names (`absent`). They are in `Functions.names` and in no
+  declaration, so no head shows them; a call gets a row, fails with "<name> is
+  not there now: ..." and never stops the turn. A name that the stack does
+  not know of gets the engine's own error ("<namespace> is not defined").
 
 ## One system prompt for every kind of request
 

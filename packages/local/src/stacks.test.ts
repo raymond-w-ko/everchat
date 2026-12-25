@@ -50,7 +50,7 @@ const hosted = <A, E>(
       Effect.gen(function*() {
         const uuid = yield* chats.make(tenant, crypto.randomUUID(), PICK)
         const store = yield* chats.store(tenant, uuid, launchOf())
-        const context = yield* Layer.build(stack(store))
+        const context = yield* Layer.build(stack(store, { tenant, chat: uuid }))
         return { uuid, store, turns: Context.get(context, Turns) }
       })
     return yield* body(open)

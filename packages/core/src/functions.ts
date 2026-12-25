@@ -19,8 +19,8 @@
 //
 // This file is the core's part: the service, and the functions that need
 // only the memory and the store (`zoom`, `date`, `result`). They are the
-// whole list of a chat that has no machine, a host's chat (`HOSTED`,
-// `hostedLayer`; docs/host.md, "The functions of a host's chat: the hosted
+// list of a chat that has no machine, a host's chat, but for the functions
+// of its provider (`HOSTED`, `hostedLayer`; docs/host.md, "The functions of a host's chat: the hosted
 // set"). The functions that need the shell, the files or the work
 // directory, and the layer of a local chat's list, are in
 // `packages/local/src/localfunctions.ts`.
@@ -60,6 +60,13 @@
 //   of one name too);
 // - the rendered input type and the rendered output type of a declaration
 //   with schemas are each at most `TYPE_MAX` characters.
+//
+// An absent function: a name that a program may still know, and whose
+// function is not there now (a turn that goes on after a restart keeps its
+// old head, and gets the functions of the new load). A stack that knows such
+// names gives them to `make`: they are in no declaration, so the head does
+// not have them, and a call of one fails with a sentence that says so. The
+// program can catch it, and the turn goes on.
 //
 // Not here yet: the functions for agents (to start one, to tell one
 // something), and `zoom` of an agent's chat.
@@ -172,6 +179,10 @@ export const RESERVED_WORDS: ReadonlyArray<string> = [
 // type, of a declaration with schemas: the renderer's own bound of a
 // `tools` entry, which a global does not get.
 export const TYPE_MAX = DEFAULT_INPUT_SCHEMA_MAX_CHARS
+
+// The most characters of a function's name from outside: what the column
+// `fn` of a call's row holds (tables.ts).
+export const FUNCTION_NAME_MAX = 64
 
 // A function that a list cannot hold: its name, and why, as a sentence.
 export interface Refusal {
@@ -400,7 +411,8 @@ export class Functions extends Context.Service<Functions, {
   // The declarations of the functions, in the order that the head shows
   // them.
   readonly declarations: ReadonlyArray<Declaration>
-  // The functions that a program can call.
+  // The names that a program can call: each declaration's, in that order,
+  // then those of the absent functions, whose calls fail.
   readonly names: ReadonlyArray<string>
   // The names of the functions that need a person's yes before each run
   // (`Entry.approval`): a program's call of one does not run, and waits
@@ -444,9 +456,10 @@ export const mismatches = (declarations: ReadonlyArray<Declaration>, entries: Re
 // a defect of the code, as is a list that `refusals` refuses. Then `make`
 // throws, so the layer that calls it dies at its build, with the names in
 // its message. The refusals come first: `mismatches` reads each
-// declaration's name, which a refused entry may not have.
-export const make = (declarations: ReadonlyArray<Declaration>, entries: ReadonlyArray<Entry>) => {
-  const refused = refusals(declarations)
+// declaration's name, which a refused entry may not have. `absent`: the
+// names of the absent functions (the head comment), held to the same rules.
+export const make = (declarations: ReadonlyArray<Declaration>, entries: ReadonlyArray<Entry>, absent: ReadonlyArray<string> = []) => {
+  const refused = refusals([...declarations, ...absent.map((name) => ({ name, description: "", signature: "()" }))])
   if (refused.length > 0) {
     throw new Error("The list of functions is refused: " + refused.map((one) => `"${one.name}": ${one.reason}`).join(" "))
   }
@@ -454,8 +467,11 @@ export const make = (declarations: ReadonlyArray<Declaration>, entries: Readonly
   if (differ.length > 0) {
     throw new Error("The functions are not the list of the head: " + differ.join(" "))
   }
-  const names: ReadonlyArray<string> = declarations.map((one) => one.name)
+  const names: ReadonlyArray<string> = [...declarations.map((one) => one.name), ...absent]
   const byName = new Map(entries.map((one) => [one.declaration.name, one.run]))
+  for (const name of absent) {
+    byName.set(name, () => Effect.fail(new FunctionError({ message: name + " is not there now: it was left out when this chat was loaded. Go on without it." })))
+  }
   const approval: ReadonlySet<string> = new Set(entries.filter((one) => one.approval === true).map((one) => one.declaration.name))
   return Functions.of({
     declarations,
@@ -554,14 +570,15 @@ export const core = Effect.gen(function*() {
   return { zoom, date, result }
 })
 
-// The functions of a host's chat (`HOSTED`, in its order), over
-// `declarations`, the list of the stack's head: it dies at its build when
-// that list is not `HOSTED` (`make`).
-export const hostedLayer = (declarations: ReadonlyArray<Declaration>): Layer.Layer<Functions, never, Store | Memory> =>
+// The functions of a host's chat (`HOSTED`, in its order, then `more`, a
+// provider's), over `declarations`, the list of the stack's head: it dies at
+// its build when that list is not theirs (`make`). `absent`: the provider's
+// functions that are not there.
+export const hostedLayer = (declarations: ReadonlyArray<Declaration>, more: ReadonlyArray<Entry> = [], absent: ReadonlyArray<string> = []): Layer.Layer<Functions, never, Store | Memory> =>
   Layer.effect(
     Functions,
     Effect.gen(function*() {
       const entries = yield* core
-      return make(declarations, HOSTED.map((one) => entries[one.name]))
+      return make(declarations, [...HOSTED.map((one) => entries[one.name]), ...more], absent)
     })
   )
