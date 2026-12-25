@@ -254,9 +254,11 @@ own. The local connectors use it, and a host uses it for its provider.
   and key of each message (a result, an error, a definition), before the
   client sees it. In its place stands `TAKEN`, "[a header's value, taken
   out]". It looks for each header's value of at least `SECRET` (8)
-  characters, and for the part after its scheme (`Bearer <key>`). Limits
+  characters, and for the part after its scheme (`Bearer <key>`), but not
+  for the headers of `PLAIN`, which hold no key (`accept`, `content-type`,
+  `mcp-protocol-version`, `user-agent` and their like). Limits
   that you meet: a value in another encoding, or cut in two, is not found;
-  a header's value that is no key (a date, a name) is taken out too; and a
+  another header's value that is no key (a date, a name) is taken out too; and a
   key in the address is not looked for, so put a key in a header.
 - **A request ends with its answer.** An answer that ends with no result
   fails at once, and nothing asks for a stream again. A request that is cut

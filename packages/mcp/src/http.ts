@@ -28,7 +28,9 @@
 //   of the protocol, a definition, at any depth, a key of an object too. What
 //   is looked for: each header's value of at least `SECRET` characters (a
 //   shorter one is no key, and its text may be anywhere, as "1"), and the
-//   part after its scheme (`Bearer <key>`). Limits: a value is found as it
+//   part after its scheme (`Bearer <key>`). The headers of `PLAIN` are left
+//   out: they hold no key, and their values are words of the protocol, as
+//   its version. Limits: a value is found as it
 //   was sent, so not in another encoding (base64, percent escapes), nor cut
 //   in two; a value that is no key is taken out too; and a key in the
 //   address is not looked for: a key belongs in a header.
@@ -62,6 +64,11 @@ export const HOSTED_ANSWERS: Answers = { list: 4_194_304, call: 1_048_576 }
 export const SECRET = 8
 export const TAKEN = "[a header's value, taken out]"
 
+// The headers whose values stay, by their names in small letters.
+const PLAIN: ReadonlySet<string> = new Set([
+  "accept", "accept-encoding", "accept-language", "cache-control", "content-type", "mcp-protocol-version", "origin", "user-agent"
+])
+
 // Why a request failed, as a sentence's end in EverChat's own words. With
 // `status` when the server answered with one that is no success.
 export class HttpError extends Error {
@@ -89,7 +96,8 @@ interface Open {
 // before its part does.
 const secretsOf = (headers: Readonly<Record<string, string>>): ReadonlyArray<string> => {
   const found = new Set<string>()
-  for (const header of Object.values(headers)) {
+  for (const [name, header] of Object.entries(headers)) {
+    if (PLAIN.has(name.toLowerCase())) continue
     // The value as it is sent, and the part after its scheme.
     const value = header.trim()
     for (const one of [value, value.replace(/^\S+\s+/, "")]) if (one.length >= SECRET) found.add(one)

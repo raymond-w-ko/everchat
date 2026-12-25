@@ -259,6 +259,19 @@ test("a definition that repeats the header has it taken out of what the model re
   }
 })
 
+test("a header that holds no key by its name, in any case, stays in what the server says: a config that names the protocol's version still loads", async () => {
+  const server = serve({ front: on("tools/call", (message) => result(message, text("application/json"))) })
+  try {
+    const headers = { ...HEADERS, "MCP-Protocol-Version": VERSION, Accept: "application/json" }
+    const { got } = await inside(server.url, { headers }, async (_, entry) => {
+      expect(await run(entry)).toEqual({ value: "application/json" })
+    })
+    expect(got.refused).toEqual([])
+  } finally {
+    await server.stop()
+  }
+})
+
 // The bounds
 // ----------
 
