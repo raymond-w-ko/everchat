@@ -299,8 +299,11 @@ test("the secrets of a server over HTTP: each value that a header takes from a v
     [
       { "X-Upstream": "${T}" },
       { T: "username=one-of-many; password = \"two of many\",signature='three-of-many' four-of-many;session_id=five-of=many-more; csrf_token=" },
-      ["username=one-of-many; password = \"two of many\",signature='three-of-many' four-of-many;session_id=five-of=many-more; csrf_token=", "two of many", "username=one-of-many", "one-of-many", "username", "password", "signature=", "three-of-many", "four-of-many", "session_id=five-of=many-more", "five-of=many-more", "session_id", "many-more", "csrf_token=", "csrf_token"]
+      ["username=one-of-many; password = \"two of many\",signature='three-of-many' four-of-many;session_id=five-of=many-more; csrf_token=", "two of many", "username=one-of-many", "one-of-many", "password", "three-of-many", "four-of-many", "session_id=five-of=many-more", "five-of=many-more", "many-more", "csrf_token=", "csrf_token"]
     ],
+    // A name is none, before a text in quotes too; a padding in quotes is one.
+    [{ "X-Upstream": "${T}" }, { T: "username=\"one-of-many\", username='two-of-many',opaque=\"the-key-1==\"" }, ["username=\"one-of-many\", username='two-of-many',opaque=\"the-key-1==\"", "one-of-many", "the-key-1==", "two-of-many", "the-key-1"]],
+    [{ "X-Upstream": "${T}" }, { T: "id=the-key-1=\"x\" the-key-2=\"" }, ["id=the-key-1=\"x\" the-key-2=\"", "id=the-key-1=", "id=the-key-1", "the-key-1=", "the-key-1", "the-key-2=", "the-key-2"]],
     // A `=` at a piece's end, a padding or not, and a space after a `=`.
     [{ "X-Upstream": "${T}" }, { T: "client=abc; token= value012345=" }, ["client=abc; token= value012345=", "client=abc", "value012345=", "value012345"]],
     [{ "X-Upstream": "${T}" }, { T: "the-key-1=;the-key-2=" }, ["the-key-1=;the-key-2=", "the-key-1=", "the-key-1", "the-key-2=", "the-key-2"]],
@@ -308,7 +311,7 @@ test("the secrets of a server over HTTP: each value that a header takes from a v
     [{ "X-Upstream": "${T}" }, { T: "id=the-key-1==" }, ["id=the-key-1==", "id=the-key-1", "the-key-1==", "the-key-1"]],
     // Two words that are no scheme and no name: each is a part.
     [{ "X-Phrase": "${T}" }, { T: "correcthorse batterystaple" }, ["correcthorse batterystaple", "correcthorse", "batterystaple"]],
-    [{ cookie: "${ALL}" }, { ALL: "session_id=; theme_name=dark" }, ["session_id=; theme_name=dark", "dark", "session_id=", "session_id", "theme_name=dark", "theme_name"]],
+    [{ cookie: "${ALL}" }, { ALL: "session_id=; theme_name=dark" }, ["session_id=; theme_name=dark", "dark", "session_id=", "session_id", "theme_name=dark"]],
     [{ cookie: "theme=dark; s=${S}" }, { S: "s-41" }, ["s-41", "theme=dark; s=s-41", "dark", "theme=dark"]],
     [{ Cookie: "${ALL}" }, { ALL: "s=abc=; id=\"q 7\"; flag" }, ["s=abc=; id=\"q 7\"; flag", "abc=", "q 7", "flag"]],
     [{ Authorization: "Bearer ${T}" }, { T: "a.b-c==" }, ["a.b-c==", "Bearer a.b-c=="]],

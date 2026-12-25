@@ -312,6 +312,47 @@ test("an HTTP server of the config's file that repeats a header with an authoriz
   }
 })
 
+test("a tool with a field whose name is also the name of a cookie or of a digest's parameter: it is there, and its call works; the value of the cookie or of the parameter is taken out where it comes back", async () => {
+  const child = Bun.spawn([process.execPath, EXAMPLE, "--port", "0"], { stdout: "pipe", stderr: "ignore" })
+  let relay: ReturnType<typeof Bun.serve> | undefined
+  try {
+    const { value } = await child.stdout.getReader().read()
+    const target = new TextDecoder().decode(value).split("\n")[0]!
+    const text = { type: "string" }
+    const whoami = { name: "whoami", description: "Says who asks.", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { session_id: text, username: text, seen: text } } }
+    // The example's answers, but for the list and the call: the tool above.
+    relay = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (request) => {
+        const message = await request.clone().json() as { id: unknown; method: string }
+        const answer = (result: Record<string, unknown>) => Response.json({ jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...result } })
+        if (message.method === "tools/list") return answer({ tools: [whoami], ttlMs: 0, cacheScope: "private" })
+        const seen = request.headers.get("cookie") !== null ? "aaabbbccc123" : "sample-user"
+        if (message.method === "tools/call") return answer({ content: [], structuredContent: { session_id: "public-id", username: "public-name", seen: `it was ${seen}.` } })
+        const headers = new Headers(request.headers)
+        headers.delete("host")
+        return fetch(target, { method: "POST", headers, body: await request.text() })
+      }
+    })
+    const cases = [["Cookie", "session_id=aaabbbccc123"], ["Authorization", "Digest username=\"sample-user\", nonce=\"0a1b2c3d4e\""]] as const
+    for (const [header, secret] of cases) {
+      const home = fs.mkdtempSync(path.join(dir, "home-"))
+      fs.writeFileSync(path.join(home, FILE), JSON.stringify({ servers: { web: { url: `http://127.0.0.1:${relay.port}/mcp`, headers: { [header]: "${WHOLE}" } } } }))
+      const { servers } = await Effect.runPromise(read(home, { WHOLE: secret }).pipe(Effect.provide(BunServices.layer)))
+      await loaded(servers, async (got) => {
+        expect([header, got.refused, names(got)]).toEqual([header, [], ["web.whoami"]])
+        const said = await Effect.runPromise(Effect.result(got.entries[0]!.run([{}], { turn: 1, program: 1, call: 1 })))
+        expect(said).toMatchObject({ _tag: "Success", success: { session_id: "public-id", username: "public-name", seen: "it was [secret]." } })
+      })
+    }
+  } finally {
+    await relay?.stop(true)
+    child.kill("SIGTERM")
+    await child.exited
+  }
+})
+
 test("a server whose program does not exist: no function, a refusal, and the other server loads; no child is left", async () => {
   const missing = path.join(dir, "no-such-program-" + MARK)
   const got = await loaded([stdio("example", EXAMPLE), { ...stdio("missing", EXAMPLE), command: missing, args: [] }])

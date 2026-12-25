@@ -290,10 +290,11 @@ and in a header with `key`, `token`, `secret`, `auth`, `password`, `passwd`,
 
 The parts of a value are the same for every header (`partsOf` of
 `packages/local/src/config.ts`): each piece of 8 characters or more between
-white space, `;`, `,` and quotes, and what stands before and after a `=` in it,
-with and without the `=` at its end. A harmless name such as `session_id` is one
-too, and only the known schemes (`Bearer`) are none. A shorter part is a secret
-only as a cookie's or an authorization's value.
+white space, `;`, `,` and quotes, and what stands after a `=` in it, with and
+without the `=` at its end. The name in `name=value` is none, so a tool may have a
+field of that name; but what has nothing but `=` after it is a key with its
+padding. The known schemes (`Bearer`) are none. A shorter part is a secret only as
+a cookie's or an authorization's value.
 
 - **In a text, a secret is taken out**, and `TAKEN`, "[secret]", stands in its
   place: in the text of a result, in each text of a structured result, in the

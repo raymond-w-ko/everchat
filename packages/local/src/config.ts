@@ -66,8 +66,8 @@
 // A value that a header takes from a variable is a secret of its server
 // (`secrets`), whatever its length: the client keeps it out of what the server
 // answers (secrets.ts of `@everchat/mcp`). So is each part of it, in every
-// header, but the scheme before a credential (`Bearer`); a name such as
-// `session_id` is one too (`partsOf`). A part of fewer than `PART_MIN` characters
+// header, but the scheme before a credential (`Bearer`) and the name in a
+// `name=value` (`partsOf`). A part of fewer than `PART_MIN` characters
 // counts only as a cookie's or an authorization's value: anywhere else it may be a
 // word of any answer, and it would refuse each one.
 // A text that the file itself holds is a secret by the same rules in a header
@@ -315,13 +315,15 @@ const unquoted = (text: string) => /^".*"$/s.test(text) ? text.slice(1, -1).repl
 // The parts of `value`, of any header: each text in double quotes, and each
 // piece between white space, `;`, `,` and quotes. Of a piece with a `=` also
 // what is after the first one, both without the `=` at their ends too, and what
-// is between two. Nothing here tells a name or a padding from a key: to take
-// out a harmless word too costs nothing, and a wrong guess shows a key.
+// is between two. What is before the first one is a name (`name=value`, or
+// `name="value"`), which a tool's field may have too, and no part; but with
+// nothing but `=` after it, it is a key with its padding (`<key>==`).
 const partsOf = (value: string): ReadonlyArray<string> => [
   ...[...value.matchAll(/"(?:[^"\\]|\\.)*"/gs)].map(([one]) => unquoted(one)),
-  ...value.split(/[\s;,"']+/).flatMap((piece) => {
+  // Without each name that stands right before a text in quotes.
+  ...value.replace(/(?:(?<![^\s;,"'])[^\s;,"'=]+=)?("(?:[^"\\]|\\.)*"|'[^']*')/gs, "$1").split(/[\s;,"']+/).flatMap((piece) => {
     const after = piece.slice(piece.indexOf("=") + 1)
-    return [piece, piece.replace(/=+$/, ""), after, after.replace(/=+$/, ""), ...piece.split("=")]
+    return [piece, piece.replace(/=+$/, ""), after, after.replace(/=+$/, ""), ...piece.split("=").slice(1)]
   })
 ].filter((one) => one.length >= PART_MIN && !SCHEME.test(one))
 
