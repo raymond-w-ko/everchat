@@ -66,15 +66,14 @@
 // A value that a header takes from a variable is a secret of its server
 // (`secrets`), whatever its length: the client keeps it out of what the server
 // answers (secrets.ts of `@everchat/mcp`). So is each part of it, in every
-// header: what is between white space, `;`, `,`, `=` and quotes, and a text in
-// double quotes whole. No part: the scheme before a credential (`Bearer`), and
-// the name of a parameter or of a cookie. A part of fewer than `PART_MIN`
-// characters counts only as a cookie's or an authorization's value: anywhere
-// else it may be a word of any answer, and it would refuse each one.
+// header, but the scheme before a credential (`Bearer`); a name such as
+// `session_id` is one too (`partsOf`). A part of fewer than `PART_MIN` characters
+// counts only as a cookie's or an authorization's value: anywhere else it may be a
+// word of any answer, and it would refuse each one.
 // A text that the file itself holds is a secret by the same rules in a header
 // whose name says so (`SECRET_HEADER`: `cookie`, or one with `key`, `token`,
-// `secret`, `auth`, `pass` or `cred` in it, in any letter case), and none in any
-// other header. Neither is a variable of the `url`.
+// `secret`, `auth`, `password`, `passwd`, `passphrase` or `cred` in it, in any
+// letter case), and none in any other header. Neither is a variable of the `url`.
 //
 // A fault stops the start: a file that cannot be read, a link to no file,
 // that is not JSON or not one object, a field of a wrong type or out of its
@@ -303,36 +302,28 @@ const replace = (
 const PART_MIN = 8
 
 // The headers whose whole value is a secret, also when the file holds it.
-const SECRET_HEADER = /^cookie$|key|token|secret|auth|pass|cred/i
+const SECRET_HEADER = /^cookie$|key|token|secret|auth|password|passwd|passphrase|cred/i
 
-// The headers that hold an authorization, the forwarded ones too: the first
-// word of a value is its scheme, whatever it is.
+// The headers that hold an authorization, the forwarded ones too.
 const AUTHORIZATION = /authorization$/i
 
-// The schemes of an authorization, where another header holds one.
+// The schemes of an authorization, which are no secret.
 const SCHEME = /^(?:apikey|aws4-hmac-sha256|basic|bearer|digest|dpop|gnap|hawk|hoba|mutual|negotiate|ntlm|oauth|privatetoken|scram-sha-(?:1|256)|signature|token|vapid)$/i
 
 const unquoted = (text: string) => /^".*"$/s.test(text) ? text.slice(1, -1).replace(/\\(.)/gs, "$1") : text
 
-// The parts of `value`, of any header (the head comment): each text in double
-// quotes, and each piece that stays when it is cut, but a scheme and a name. A
-// name stands before a `=` with a value; a piece before a last `=` is one of
-// base64, unless it is a cookie with no value (`a=;`).
-const partsOf = (value: string, authorization: boolean): ReadonlyArray<string> => {
-  const parts = [...value.matchAll(/"(?:[^"\\]|\\.)*"/gs)].map(([one]) => unquoted(one))
-  let before = ""
-  for (const { 0: whole, 1: piece, 2: after, index } of value.matchAll(/([^\s;,="']+)([\s;,="']*)/g)) {
-    const last = index + whole.length === value.length
-    const inValue = /[="']$/.test(before)
-    const isName = last
-      ? /^\s*=\s*$/.test(after!) && value.includes(";")
-      : /^(?:=$|=["']|\s+=|=\s*;)/.test(after!)
-    const isScheme = !last && /^\s+$/.test(after!) && (SCHEME.test(piece!) || (authorization && index === 0))
-    if (inValue || !(isName || isScheme)) parts.push(piece!)
-    before = after!
-  }
-  return parts
-}
+// The parts of `value`, of any header: each text in double quotes, and each
+// piece between white space, `;`, `,` and quotes. Of a piece with a `=` also
+// what is after the first one, both without the `=` at their ends too, and what
+// is between two. Nothing here tells a name or a padding from a key: to take
+// out a harmless word too costs nothing, and a wrong guess shows a key.
+const partsOf = (value: string): ReadonlyArray<string> => [
+  ...[...value.matchAll(/"(?:[^"\\]|\\.)*"/gs)].map(([one]) => unquoted(one)),
+  ...value.split(/[\s;,"']+/).flatMap((piece) => {
+    const after = piece.slice(piece.indexOf("=") + 1)
+    return [piece, piece.replace(/=+$/, ""), after, after.replace(/=+$/, ""), ...piece.split("=")]
+  })
+].filter((one) => one.length >= PART_MIN && !SCHEME.test(one))
 
 // The values of a cookie or of an authorization, each a secret whatever its
 // length: of each cookie; what follows the scheme, and of each parameter. One
@@ -352,7 +343,7 @@ const secretsIn = (name: string, text: string): ReadonlyArray<string> => {
   return [
     value,
     ...(authorization || /^cookie$/i.test(name) ? valuesOf(value, authorization) : []),
-    ...partsOf(value, authorization).filter((one) => one.length >= PART_MIN)
+    ...partsOf(value)
   ].map((one) => one.trim()).filter((one) => one !== "")
 }
 

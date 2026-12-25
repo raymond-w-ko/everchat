@@ -311,8 +311,8 @@ How to test them:
   characters, is refused (`packages/mcp/AGENTS.md`, "The secrets"). So write a key as
   `${NAME}` in `headers`, and write what is no secret as itself. A value in the
   file's own text is a secret too in a `cookie`, and in a header with `key`,
-  `token`, `secret`, `auth`, `pass` or `cred` in its name (any letter case); in
-  another header, and in the `url`, a key is not looked for. EverChat reads at most 128 MiB
+  `token`, `secret`, `auth`, `password`, `passwd`, `passphrase` or `cred` in its
+  name (any letter case); in another header, and in the `url`, a key is not looked for. EverChat reads at most 128 MiB
   of one answer (`LOCAL_ANSWERS`).
 - A function whose name, `<server>.<tool>`, has more than 64 characters is
   refused, with a warning in the log that gives the name.

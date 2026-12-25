@@ -285,11 +285,15 @@ guessed here from a length or from a header's name. A host gives its provider's
 key, which has 32 characters at least. The local program gives each value that a
 header of the config takes from a variable, whatever its length, with its
 parts; and by the same rules a value that the file itself holds, in a `cookie`
-and in a header with `key`, `token`, `secret`, `auth`, `pass` or `cred` in its
-name, in any letter case. The parts do not depend on the header: what stays when
-the value is cut at white space, `;`, `,`, `=` and quotes, but no scheme and no
-name of a parameter or of a cookie. A part of fewer than 8 characters is a secret
-only as a cookie's or an authorization's value (`packages/local/src/config.ts`).
+and in a header with `key`, `token`, `secret`, `auth`, `password`, `passwd`,
+`passphrase` or `cred` in its name, in any letter case.
+
+The parts of a value are the same for every header (`partsOf` of
+`packages/local/src/config.ts`): each piece of 8 characters or more between
+white space, `;`, `,` and quotes, and what stands before and after a `=` in it,
+with and without the `=` at its end. A harmless name such as `session_id` is one
+too, and only the known schemes (`Bearer`) are none. A shorter part is a secret
+only as a cookie's or an authorization's value.
 
 - **In a text, a secret is taken out**, and `TAKEN`, "[secret]", stands in its
   place: in the text of a result, in each text of a structured result, in the
@@ -309,9 +313,10 @@ only as a cookie's or an authorization's value (`packages/local/src/config.ts`).
   `dependentSchemas` or `dependentRequired`) and each key inside a `const` or an
   `enum` is data, and a secret there refuses the definition, also one that is
   spelled like a keyword. The check is of the form and of the shown schema, which
-  are all that goes on: what they leave out (`$defs` that nothing refers to,
-  `examples`, an object in `default`) is not looked at, and a schema with
-  `patternProperties` is refused as it is.
+  are all that goes on. So a secret in a part of a definition that EverChat drops
+  (an unused `$defs`, `examples`, an object in `default`) does not refuse the
+  definition: it reaches nobody. A schema with `patternProperties` is refused as
+  it is.
 
 The limits that stay. A secret is found only as it was given, so these are not
 found: one in another encoding (base64, percent escapes, or JSON inside a text

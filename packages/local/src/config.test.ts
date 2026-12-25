@@ -294,17 +294,22 @@ test("the secrets of a server over HTTP: each value that a header takes from a v
     [{ "X-Key": "${A}" }, { A: "a=1; b=2" }, ["a=1; b=2"]],
     [{ "X-Forwarded-Authorization": "${T}" }, { T: "Bearer the-key-1" }, ["Bearer the-key-1", "the-key-1"]],
     [{ "X-Forwarded-Authorization": "${T}" }, { T: "Bearer k1" }, ["Bearer k1", "k1"]],
-    [{ "X-Upstream": "${T}" }, { T: "Negotiate the-key-1==" }, ["Negotiate the-key-1==", "the-key-1"]],
+    [{ "X-Upstream": "${T}" }, { T: "Negotiate the-key-1==" }, ["Negotiate the-key-1==", "the-key-1==", "the-key-1"]],
     [{ "X-Upstream": "${T}" }, { T: "Bearer the-key-1, Token the-key-2" }, ["Bearer the-key-1, Token the-key-2", "the-key-1", "the-key-2"]],
     [
       { "X-Upstream": "${T}" },
       { T: "username=one-of-many; password = \"two of many\",signature='three-of-many' four-of-many;session_id=five-of=many-more; csrf_token=" },
-      ["username=one-of-many; password = \"two of many\",signature='three-of-many' four-of-many;session_id=five-of=many-more; csrf_token=", "two of many", "one-of-many", "three-of-many", "four-of-many", "many-more"]
+      ["username=one-of-many; password = \"two of many\",signature='three-of-many' four-of-many;session_id=five-of=many-more; csrf_token=", "two of many", "username=one-of-many", "one-of-many", "username", "password", "signature=", "three-of-many", "four-of-many", "session_id=five-of=many-more", "five-of=many-more", "session_id", "many-more", "csrf_token=", "csrf_token"]
     ],
+    // A `=` at a piece's end, a padding or not, and a space after a `=`.
+    [{ "X-Upstream": "${T}" }, { T: "client=abc; token= value012345=" }, ["client=abc; token= value012345=", "client=abc", "value012345=", "value012345"]],
+    [{ "X-Upstream": "${T}" }, { T: "the-key-1=;the-key-2=" }, ["the-key-1=;the-key-2=", "the-key-1=", "the-key-1", "the-key-2=", "the-key-2"]],
+    [{ "X-Upstream": "${T}" }, { T: "a=1; the-key-1=" }, ["a=1; the-key-1=", "the-key-1=", "the-key-1"]],
+    [{ "X-Upstream": "${T}" }, { T: "id=the-key-1==" }, ["id=the-key-1==", "id=the-key-1", "the-key-1==", "the-key-1"]],
     // Two words that are no scheme and no name: each is a part.
     [{ "X-Phrase": "${T}" }, { T: "correcthorse batterystaple" }, ["correcthorse batterystaple", "correcthorse", "batterystaple"]],
-    [{ cookie: "${ALL}" }, { ALL: "session_id=; theme_name=dark" }, ["session_id=; theme_name=dark", "dark"]],
-    [{ cookie: "theme=dark; s=${S}" }, { S: "s-41" }, ["s-41", "theme=dark; s=s-41", "dark"]],
+    [{ cookie: "${ALL}" }, { ALL: "session_id=; theme_name=dark" }, ["session_id=; theme_name=dark", "dark", "session_id=", "session_id", "theme_name=dark", "theme_name"]],
+    [{ cookie: "theme=dark; s=${S}" }, { S: "s-41" }, ["s-41", "theme=dark; s=s-41", "dark", "theme=dark"]],
     [{ Cookie: "${ALL}" }, { ALL: "s=abc=; id=\"q 7\"; flag" }, ["s=abc=; id=\"q 7\"; flag", "abc=", "q 7", "flag"]],
     [{ Authorization: "Bearer ${T}" }, { T: "a.b-c==" }, ["a.b-c==", "Bearer a.b-c=="]],
     [{ authorization: "${T}" }, { T: "Bearer a.b-c==" }, ["Bearer a.b-c==", "a.b-c=="]],
@@ -312,15 +317,15 @@ test("the secrets of a server over HTTP: each value that a header takes from a v
     [
       { AUTHORIZATION: "${T}" },
       { T: "Digest user=\"a \\\"b\\\", c\", id = 7,mac=x/y=" },
-      ["Digest user=\"a \\\"b\\\", c\", id = 7,mac=x/y=", "user=\"a \\\"b\\\", c\", id = 7,mac=x/y=", "a \"b\", c", "7", "x/y="]
+      ["Digest user=\"a \\\"b\\\", c\", id = 7,mac=x/y=", "user=\"a \\\"b\\\", c\", id = 7,mac=x/y=", "a \"b\", c", "7", "x/y=", "mac=x/y="]
     ],
     [{ authorization: "Digest key=${T}" }, { T: "\"k-1\"" }, ["\"k-1\"", "k-1", "Digest key=\"k-1\"", "key=\"k-1\""]],
     // A text of the file, in a header that is a secret by its name.
     [{ Authorization: "Bearer in-the-file" }, {}, ["Bearer in-the-file", "in-the-file"]],
     [{ COOKIE: "s=in-the-file" }, {}, ["s=in-the-file", "in-the-file"]],
-    [{ "X-API-KEY": "a1", "x-Token-Id": "b2", "Client-Secret": "c3", "x-oauth": "d4", "X-Password": "e5", "X-Credential": "f6" }, {}, ["c3", "a1", "f6", "e5", "b2", "d4"]],
+    [{ "X-API-KEY": "a1", "x-Token-Id": "b2", "Client-Secret": "c3", "x-oauth": "d4", "X-Password": "e5", "X-Credential": "f6", "X-Passwd": "g7", "X-Passphrase": "h8" }, {}, ["c3", "a1", "f6", "h8", "g7", "e5", "b2", "d4"]],
     [{ "X-Api-Key": "in-the-file-${A}" }, { A: "7" }, ["7", "in-the-file-7"]],
-    [{ "X-Version": "in-the-file", "Accept": "text/plain", "X-Cookies": "a=b" }, {}, []]
+    [{ "X-Version": "in-the-file", "Accept": "text/plain", "X-Cookies": "a=b", "X-Bypass-Cache": "1", "X-Passthrough": "true" }, {}, []]
   ]
   for (const [headers, env, secrets] of cases) expect([headers, await of(headers, env)]).toEqual([headers, secrets])
 })
