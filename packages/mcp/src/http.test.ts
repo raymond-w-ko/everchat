@@ -7,7 +7,7 @@
 import { expect, test } from "bun:test"
 import { HOSTED } from "@everchat/core/functions"
 import { createMcpHandler, fromJsonSchema, McpServer, Server as Low, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server"
-import { Effect, Fiber, Logger } from "effect"
+import { Effect, Fiber, Logger, Scope } from "effect"
 import { CHAT, HOSTED_LIMITS, load, type Loaded, MARK, type Options, type Outside, TENANT, VERSION, withMeta } from "./client.ts"
 import { type Answers, HOSTED_ANSWERS, httpTransport } from "./http.ts"
 import { SHORT, TAKEN } from "./secrets.ts"
@@ -369,6 +369,44 @@ test("a secret that is a word of the protocol changes nothing of the protocol: a
   }
 })
 
+test("a secret spelled like a keyword of a schema refuses the definition where the server chose the key: the name of a property, a key in the data of a const, an enum or a structured result; where it is a keyword it does not, and what the shown schema leaves out goes nowhere", async () => {
+  const word = "maxLength"
+  const text = { type: "string" }
+  const of = (properties: Definition, extra: Definition = {}) => ({ inputSchema: { type: "object", properties, ...extra } })
+  const refused = {
+    property: of({ [word]: text }),
+    deep: of({ a: { type: "array", items: { anyOf: [text, { type: "object", properties: { [word]: text } }] } } }),
+    // A property named as a keyword holds a schema, and no names.
+    under: of({ properties: { type: "object", properties: { [word]: text } } }),
+    ref: of({ a: { $ref: "#/$defs/b" } }, { $defs: { b: { type: "object", properties: { [word]: text } } } }),
+    const: of({ a: { const: { [word]: 1 } } }),
+    enum: of({ a: { enum: [1, [{ b: { [word]: 1 } }]] } }),
+    dependent: of({ a: text }, { dependentRequired: { [word]: ["a"] } }),
+    schemas: of({ a: text }, { dependentSchemas: { [word]: { required: ["a"] } } }),
+    required: of({ a: text }, { required: [word] }),
+    output: { outputSchema: { type: "object", properties: { [word]: text } } },
+    pattern: of({}, { patternProperties: { [word]: text } })
+  }
+  const taken = {
+    keyword: of({ a: { ...text, [word]: 5 }, properties: { ...text, [word]: 6 } }, { dependentSchemas: { a: { properties: { b: { ...text, [word]: 7 } } } } }),
+    // None of these is in the form or in the shown schema.
+    dropped: of({ a: { ...text, default: { [word]: 1 }, examples: [{ [word]: 1 }] } }, { $defs: { [word]: text } })
+  }
+  const tools = Object.entries({ ...refused, ...taken }).map(([name, extra]) => tool(name, extra))
+  const server = serve({ tools: [...tools, tool("result", { outputSchema: { type: "object" } })], front: on("tools/call", (message) => result(message, { content: [], structuredContent: { [word]: 1 } })) })
+  try {
+    const { got } = await inside(server.url, { secrets: [word] }, async (got) => {
+      expect((await run(got.entries.find((one) => one.tool === "result")!)).error).toContain("its result is refused")
+    })
+    expect(got.refused.map((one) => one.tool)).toEqual(Object.keys(refused).sort())
+    expect(got.entries.map((one) => one.tool)).toEqual(["dropped", "keyword", "result"])
+    const dropped = got.entries[0]!
+    expect(JSON.stringify([dropped.declaration, dropped.form])).not.toContain(word)
+  } finally {
+    await server.stop()
+  }
+})
+
 // One request, one answer
 // -----------------------
 
@@ -633,6 +671,82 @@ test("a load past its time limit is cancelled at the server, at the discovery an
       await server.stop()
     }
   }))
+})
+
+test("a load that is interrupted closes its requests at the server at once, at the discovery and at the list, while its scope is open", async () => {
+  await Promise.all(["server/discover", "tools/list"].map(async (method) => {
+    const { state, front } = holding(method)
+    const server = serve({ front })
+    try {
+      await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+        const scope = yield* Effect.scope
+        const one = { name: "s", transport: () => httpTransport(server.url, HEADERS, ROOMY) }
+        const fiber = yield* Effect.forkChild(load([one], { beside: HOSTED, load: 20_000 }).pipe(Scope.provide(scope)))
+        yield* Effect.promise(() => until(() => state.held === 1))
+        const started = Date.now()
+        yield* Fiber.interrupt(fiber)
+        yield* Effect.promise(() => until(() => state.closed === 1))
+        expect(Date.now() - started).toBeLessThan(2_000)
+      })))
+    } finally {
+      await server.stop()
+    }
+  }))
+})
+
+test("a request whose signal is aborted already is not sent", async () => {
+  let asked = 0
+  const server = serve({
+    front: () => {
+      asked++
+      return undefined
+    }
+  })
+  const transport = httpTransport(server.url, HEADERS, ROOMY)
+  try {
+    await transport.start()
+    const message = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} } as const
+    await expect(transport.send(message, { requestSignal: AbortSignal.abort() })).rejects.toThrow("it was given up")
+    await Bun.sleep(100)
+    expect(asked).toBe(0)
+  } finally {
+    await transport.close()
+    await server.stop()
+  }
+})
+
+test("a success that can hold no reply, by its status or its type, with a body that never ends: its call fails at once, and it is closed at the server", async () => {
+  const cases: ReadonlyArray<readonly [status: number, type: string | undefined, sentence: string]> = [
+    [200, "text/html", "its answer does not fit the protocol"],
+    [200, undefined, "its answer does not fit the protocol"],
+    [202, "application/json", "its answer ended with no result"],
+    [202, "text/event-stream", "its answer ended with no result"]
+  ]
+  let next: ((message: Message) => Response) | undefined
+  const server = serve({ front: on("tools/call", (message) => next?.(message)) })
+  try {
+    await inside(server.url, {}, async (_, entry) => {
+      for (const [status, type, sentence] of cases) {
+        const state = { ended: false }
+        next = () =>
+          new Response(new ReadableStream({
+            start: (controller) => controller.enqueue(new TextEncoder().encode("x")),
+            cancel: () => {
+              state.ended = true
+            }
+          }), { status, headers: type === undefined ? {} : { "content-type": type } })
+        const started = Date.now()
+        expect([status, type, await run(entry)]).toEqual([status, type, { error: `s.go: the call failed (${sentence}).` }])
+        expect(Date.now() - started).toBeLessThan(2_000)
+        await until(() => state.ended)
+      }
+      // The type of JSON in another form is JSON.
+      next = (message) => new Response(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: complete("read") }), { headers: { "content-type": "Application/JSON ; charset=utf-8" } })
+      expect(await run(entry)).toEqual({ value: "read" })
+    })
+  } finally {
+    await server.stop()
+  }
 })
 
 test("a call's time limit is of the whole call: a server that answers each time with a state to send back ends at the limit", async () => {

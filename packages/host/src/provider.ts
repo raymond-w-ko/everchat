@@ -11,8 +11,8 @@
 // The config (`ProviderSchema`), a field more refused, as in all of it:
 //
 //   name       the namespace of its functions: a program calls
-//              `<name>.<function>`. An identifier, and no name that a
-//              built-in function or the sandbox has
+//              `<name>.<function>`. Letters, digits and `_`, no digit
+//              first, and no name that a built-in function or the sandbox has
 //   url        its address: `https:`, or `http:` for this machine only
 //              (`localhost`, 127.0.0.0/8, `::1`). No user, password or
 //              fragment: the key goes in a header
@@ -114,7 +114,9 @@ export interface Provider {
   readonly functions: ReadonlyArray<string>
 }
 
-const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+// The provider's name. No `$`, though an identifier may have it: a person
+// writes the name into a statement or a command (docs/deploy.md).
+const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 // A tool's name, as the protocol advises it.
 const TOOL = /^[A-Za-z0-9_.-]{1,128}$/
 
@@ -137,8 +139,8 @@ const wrongOf = (names: ReadonlyArray<string>) => refusals([...HOSTED, ...names.
 export const ProviderSchema = Schema.Struct({
   name: Schema.String.check(
     Schema.makeFilter((name) =>
-      !IDENTIFIER.test(name) || name.length >= FUNCTION_NAME_MAX - 1
-        ? `Expected a name that is an identifier (letters, digits, _ and $, not first a digit), of at most ${FUNCTION_NAME_MAX - 2} characters`
+      !NAME.test(name) || name.length >= FUNCTION_NAME_MAX - 1
+        ? `Expected a name of letters, digits and _, not first a digit, of at most ${FUNCTION_NAME_MAX - 2} characters`
         : wrongOf([name + ".x"])[0]?.reason
     )
   ),

@@ -109,6 +109,7 @@ export const httpTransport = (url: string, headers: Readonly<Record<string, stri
         // The client sends requests only: in this version a server hears of a
         // cancelled one by the close of its POST.
         if (closed || !("method" in message && "id" in message)) return reject(new HttpError("it cannot be sent"))
+        if (options?.requestSignal?.aborted) return reject(new HttpError("it was given up"))
         const call = message.method === "tools/call"
         // What came of the answer: its status, or why there is none, whether
         // it is a stream of events, and its reply.
@@ -151,7 +152,8 @@ export const httpTransport = (url: string, headers: Readonly<Record<string, stri
         // What the SDK gets of an answer: the status, the body of a success
         // under its bound, and the two headers that it needs (the type of the
         // body, and where a redirect goes: the SDK follows one within the
-        // server's origin only).
+        // server's origin only). A success that can hold no reply, by its status
+        // or its type, has no body: the SDK would read it to its end.
         const answered = async (to: string | URL, init?: RequestInit): Promise<Response> => {
           status = undefined
           const response = await fetch(to, init).catch((error: { readonly code?: unknown } | undefined) => {
@@ -162,8 +164,9 @@ export const httpTransport = (url: string, headers: Readonly<Record<string, stri
           const location = response.headers.get("location")
           const kept = { ...(type === null ? {} : { "content-type": type }), ...(location === null ? {} : { location }) }
           status = response.status
-          stream = status !== 202 && type !== null && /^\s*text\/event-stream\s*(;|$)/i.test(type)
-          if (response.ok && response.body !== null) return new Response(bounded(response.body), { status, headers: kept })
+          const kind = status === 202 ? undefined : type?.split(";", 1)[0]!.trim().toLowerCase()
+          stream = kind === "text/event-stream"
+          if (response.ok && response.body !== null && (stream || kind === "application/json")) return new Response(bounded(response.body), { status, headers: kept })
           // The body is not read. Its close may fail: the connection is over.
           void response.body?.cancel().catch(() => {})
           return new Response(null, { status, headers: kept })

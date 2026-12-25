@@ -65,13 +65,16 @@
 //
 // A value that a header takes from a variable is a secret of its server
 // (`secrets`), whatever its length: the client keeps it out of what the server
-// answers (secrets.ts of `@everchat/mcp`). So are the parts of such a value
-// where a header has parts: in a `cookie`, the value of each cookie; in an
-// `authorization` or a `proxy-authorization`, what follows the scheme, and the
-// value of each parameter. A text that the file itself holds is a secret by the
-// same rules in a header whose name says so (`SECRET_HEADER`: `cookie`, or one
-// with `key`, `token`, `secret` or `auth` in it, in any letter case), and none in
-// any other header. Neither is a variable of the `url`.
+// answers (secrets.ts of `@everchat/mcp`). So is each part of it, in every
+// header: what is between white space, `;`, `,`, `=` and quotes, and a text in
+// double quotes whole. No part: the scheme before a credential (`Bearer`), and
+// the name of a parameter or of a cookie. A part of fewer than `PART_MIN`
+// characters counts only as a cookie's or an authorization's value: anywhere
+// else it may be a word of any answer, and it would refuse each one.
+// A text that the file itself holds is a secret by the same rules in a header
+// whose name says so (`SECRET_HEADER`: `cookie`, or one with `key`, `token`,
+// `secret`, `auth`, `pass` or `cred` in it, in any letter case), and none in any
+// other header. Neither is a variable of the `url`.
 //
 // A fault stops the start: a file that cannot be read, a link to no file,
 // that is not JSON or not one object, a field of a wrong type or out of its
@@ -128,8 +131,9 @@ export interface HttpServer extends Common {
   readonly kind: "http"
   readonly url: string
   readonly headers: Readonly<Record<string, string>>
-  // What the headers took from the environment, with its parts: no text of
-  // the server may carry one further.
+  // What the headers took from the environment, and the values of the headers
+  // that are secret by their names, each with its parts: no text of the server
+  // may carry one further.
   readonly secrets: ReadonlyArray<string>
 }
 
@@ -293,29 +297,63 @@ const replace = (
   return { text: replaced, wrong, used }
 }
 
-// The headers whose whole value is a secret, also when the file holds it.
-const SECRET_HEADER = /^cookie$|key|token|secret|auth/i
+// The least characters of a part of any header: `SHORT` of the client's
+// secrets.ts, under which a secret is not taken out but refuses the answer. It
+// is written here, since a launch with no server loads no module of the client.
+const PART_MIN = 8
 
-// The secrets in `value`, which the header `name` took from a variable, or
-// which is the whole of a `SECRET_HEADER`: the value, and its parts (the head comment). A value of an `authorization` that
-// is one token (the RFC 9110's token68, which may end with `=`) has no
-// parameters.
-const secretsIn = (name: string, value: string): ReadonlyArray<string> => {
-  const unquoted = (text: string) => /^".*"$/s.test(text) ? text.slice(1, -1).replace(/\\(.)/gs, "$1") : text
-  const parts = [value]
-  switch (name.toLowerCase()) {
-    case "cookie":
-      for (const one of value.split(";")) parts.push(unquoted(one.slice(one.indexOf("=") + 1).trim()))
-      break
-    case "authorization":
-    case "proxy-authorization": {
-      const rest = value.trim().replace(/^[^\s=,"]+\s+/, "")
-      parts.push(rest, unquoted(rest))
-      if (/^[A-Za-z0-9\-._~+/]+=*$/.test(rest)) break
-      for (const [, one] of rest.matchAll(/=\s*("(?:[^"\\]|\\.)*"|[^\s,"]+)/g)) parts.push(unquoted(one!))
-    }
+// The headers whose whole value is a secret, also when the file holds it.
+const SECRET_HEADER = /^cookie$|key|token|secret|auth|pass|cred/i
+
+// The headers that hold an authorization, the forwarded ones too: the first
+// word of a value is its scheme, whatever it is.
+const AUTHORIZATION = /authorization$/i
+
+// The schemes of an authorization, where another header holds one.
+const SCHEME = /^(?:apikey|aws4-hmac-sha256|basic|bearer|digest|dpop|gnap|hawk|hoba|mutual|negotiate|ntlm|oauth|privatetoken|scram-sha-(?:1|256)|signature|token|vapid)$/i
+
+const unquoted = (text: string) => /^".*"$/s.test(text) ? text.slice(1, -1).replace(/\\(.)/gs, "$1") : text
+
+// The parts of `value`, of any header (the head comment): each text in double
+// quotes, and each piece that stays when it is cut, but a scheme and a name. A
+// name stands before a `=` with a value; a piece before a last `=` is one of
+// base64, unless it is a cookie with no value (`a=;`).
+const partsOf = (value: string, authorization: boolean): ReadonlyArray<string> => {
+  const parts = [...value.matchAll(/"(?:[^"\\]|\\.)*"/gs)].map(([one]) => unquoted(one))
+  let before = ""
+  for (const { 0: whole, 1: piece, 2: after, index } of value.matchAll(/([^\s;,="']+)([\s;,="']*)/g)) {
+    const last = index + whole.length === value.length
+    const inValue = /[="']$/.test(before)
+    const isName = last
+      ? /^\s*=\s*$/.test(after!) && value.includes(";")
+      : /^(?:=$|=["']|\s+=|=\s*;)/.test(after!)
+    const isScheme = !last && /^\s+$/.test(after!) && (SCHEME.test(piece!) || (authorization && index === 0))
+    if (inValue || !(isName || isScheme)) parts.push(piece!)
+    before = after!
   }
-  return parts.map((one) => one.trim()).filter((one) => one !== "")
+  return parts
+}
+
+// The values of a cookie or of an authorization, each a secret whatever its
+// length: of each cookie; what follows the scheme, and of each parameter. One
+// token (the RFC 9110's token68, which may end with `=`) has no parameters.
+const valuesOf = (value: string, authorization: boolean): ReadonlyArray<string> => {
+  if (!authorization) return value.split(";").map((one) => unquoted(one.slice(one.indexOf("=") + 1).trim()))
+  const rest = value.replace(/^[^\s=,"]+\s+/, "")
+  const parameters = /^[A-Za-z0-9\-._~+/]+=*$/.test(rest) ? [] : [...rest.matchAll(/=\s*("(?:[^"\\]|\\.)*"|[^\s,"]+)/g)]
+  return [rest, unquoted(rest), ...parameters.map(([, one]) => unquoted(one!))]
+}
+
+// The secrets in `text`, which the header `name` took from a variable, or which
+// is the whole of a `SECRET_HEADER`: all of it, and its parts.
+const secretsIn = (name: string, text: string): ReadonlyArray<string> => {
+  const value = text.trim()
+  const authorization = AUTHORIZATION.test(name)
+  return [
+    value,
+    ...(authorization || /^cookie$/i.test(name) ? valuesOf(value, authorization) : []),
+    ...partsOf(value, authorization).filter((one) => one.length >= PART_MIN)
+  ].map((one) => one.trim()).filter((one) => one !== "")
 }
 
 type Decoded = typeof SettingsSchema.Type

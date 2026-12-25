@@ -123,3 +123,13 @@ gives the fact, what to do, and the file or command that shows it.
    fails with 2026 ("unable to get local issuer certificate"), where 10.11's
    passes. The tests' helper gives it `--skip-ssl`, over its socket
    (`packages/mariadb/tests/server.ts`).
+15. Bun prints the line `Decompression error: ZlibError` on the standard
+   error by itself when the body of a `fetch` says `content-encoding: gzip`
+   and is none, also when the program catches the error of the read (measured,
+   Bun 1.5.0). It is no diagnostic of EverChat's, and the program cannot
+   catch it: the call that got the body fails with its own sentence. So a test
+   or a host's log may have this line. To see it:
+
+   ```sh
+   bun -e 'const s = Bun.serve({ port: 0, fetch: () => new Response("this is no gzip", { headers: { "content-encoding": "gzip" } }) }); await (await fetch(s.url)).text().catch(() => {}); s.stop(true)'
+   ```

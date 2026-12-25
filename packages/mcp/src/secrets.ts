@@ -12,7 +12,10 @@
 //   refused whole.
 // - In a value of JSON, each text is such a text. A secret in a key of an
 //   object, or in a number, a boolean or null, refuses the value: to change
-//   it there would make another value of it.
+//   it there would make another value of it. In a schema, a keyword is the
+//   protocol's word and no secret, but only where it stands as a keyword: the
+//   name of a property, and each key inside data (`const`), is the server's
+//   (`Words`).
 //
 // A secret is found as it was given. So these are not found: one in another
 // encoding (base64, percent escapes, JSON inside a text when the secret has
@@ -29,16 +32,30 @@ export const TAKEN = "[secret]"
 // What stands for a text that is refused, where one must stand.
 export const HELD = "[a text that holds a secret, not shown]"
 
+// The keywords of a schema. `names`: those whose value is an object with a
+// key for each name that the server chose, and a schema (or a list of names)
+// at each. `data`: those whose value is data, with no keyword in it at any
+// depth. Every other keyword has schemas in it, or no object.
+export interface Words {
+  readonly keywords: ReadonlySet<string>
+  readonly names: ReadonlySet<string>
+  readonly data: ReadonlySet<string>
+}
+
 export interface Secrets {
   // The text with the secrets taken out, or undefined when it is refused.
   readonly text: (text: string) => string | undefined
   // The same in each text of an object or a list of JSON, in its place; false
-  // when it is refused, and it may then be changed in part. A key of `words`
-  // does not count: it is a word of the protocol, and not the server's.
-  readonly clean: (value: object, words?: ReadonlySet<string>) => boolean
-  // Whether a value of JSON holds a secret anywhere, but in a key of `words`.
-  readonly holds: (value: unknown, words: ReadonlySet<string>) => boolean
+  // when it is refused, and it may then be changed in part. With `words` it is
+  // a schema (or a list of them), whose keywords do not count; else it is data.
+  readonly clean: (value: object, words?: Words) => boolean
+  // Whether a value of JSON holds a secret anywhere, by the same rules.
+  readonly holds: (value: unknown, words?: Words) => boolean
 }
+
+// What an object is: a schema, whose keys are keywords; an object with a key
+// for each name; or data.
+type At = "schema" | "names" | "data"
 
 export const secretsOf = (given: ReadonlyArray<string>): Secrets => {
   // The longest first: a secret goes whole before one that is a part of it.
@@ -59,14 +76,17 @@ export const secretsOf = (given: ReadonlyArray<string>): Secrets => {
   // Each value of `root` that is no object and no list, with its place. No
   // recursion: a value may be nested as deep as the answer's bytes let it.
   // It stops when `visit` says so, and gives whether it did.
-  const walk = (root: object, words: ReadonlySet<string>, visit: (at: Record<string, unknown>, key: string, value: unknown) => boolean): boolean => {
-    const left: Array<object> = [root]
-    for (let at = left.pop(); at !== undefined; at = left.pop()) {
+  const walk = (root: object, words: Words | undefined, visit: (at: Record<string, unknown>, key: string, value: unknown) => boolean): boolean => {
+    const left: Array<readonly [object, At]> = [[root, words === undefined ? "data" : "schema"]]
+    for (let next = left.pop(); next !== undefined; next = left.pop()) {
+      const [at, is] = next
       const list = Array.isArray(at)
       for (const key of Object.keys(at)) {
-        if (!list && !words.has(key) && inText(key)) return true
+        if (!list && !(is === "schema" && words?.keywords.has(key)) && inText(key)) return true
         const value = (at as Record<string, unknown>)[key]
-        if (typeof value === "object" && value !== null) left.push(value)
+        // A list is what the place is where it stands.
+        const below = list || is === "data" ? is : is === "names" ? "schema" : words?.names.has(key) ? "names" : words?.data.has(key) ? "data" : "schema"
+        if (typeof value === "object" && value !== null) left.push([value, below])
         else if (visit(at as Record<string, unknown>, key, value)) return true
       }
     }
@@ -75,7 +95,7 @@ export const secretsOf = (given: ReadonlyArray<string>): Secrets => {
 
   return {
     text,
-    clean: (root, words = NONE) =>
+    clean: (root, words) =>
       all.length === 0 || !walk(root, words, (at, key, value) => {
         if (typeof value !== "string") return inOther(value)
         const left = text(value)
@@ -87,5 +107,3 @@ export const secretsOf = (given: ReadonlyArray<string>): Secrets => {
       all.length > 0 && walk([value], words, (_at, _key, one) => typeof one === "string" ? inText(one) : inOther(one))
   }
 }
-
-const NONE: ReadonlySet<string> = new Set()

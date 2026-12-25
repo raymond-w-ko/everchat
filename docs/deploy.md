@@ -617,12 +617,12 @@ error.
 As an administrator, with the `name` of your config in place of `guide`:
 
 ```sh
-mariadb acme_dev -e "
+mariadb -t acme_dev <<'SQL'
 select from_unixtime(c.created / 1000) as time, hex(chat.uuid) as chat, c.fn, left(c.output, 200) as fault
 from everchat_call c join everchat_chat chat on chat.id = c.chat
-where c.status = 'failed' and c.fn like 'guide.%'
-order by c.created desc, c.chat desc limit 20
-"
+where c.status = 'failed' and substring_index(c.fn, '.', 1) = 'guide'
+order by c.created desc, c.chat desc limit 20;
+SQL
 ```
 
 It reads the whole table, so with many chats run it on a copy or a replica. `chat` is the

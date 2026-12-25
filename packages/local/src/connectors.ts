@@ -28,8 +28,9 @@
 //   `url`, and its `headers` on each request. No sign-in flow. It bounds the
 //   bytes that it reads (`LOCAL_ANSWERS`), gives no text of an HTTP error,
 //   and closes each request once it has its answer.
-// - Its `secrets` (config.ts: what its headers took from the environment) go
-//   to the client, which keeps them out of what the server answers.
+// - Its `secrets` (config.ts: what its headers took from the environment, and
+//   the headers that are secret by their names, with their parts) go to the
+//   client, which keeps them out of what the server answers.
 //
 // The end: the client closes each transport when the load's scope closes,
 // and at once for a server whose load failed (packages/mcp/src/client.ts);

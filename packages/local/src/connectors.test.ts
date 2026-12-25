@@ -16,8 +16,9 @@ import os from "node:os"
 import path from "node:path"
 import { HOSTED } from "@everchat/core/functions"
 import { load, type Loaded } from "@everchat/mcp"
+import * as BunServices from "@effect/platform-bun/BunServices"
 import { Effect, Exit, Logger, Scope } from "effect"
-import type { HttpServer, Server as Configured, StdioServer } from "./config.ts"
+import { FILE, type HttpServer, read, type Server as Configured, type StdioServer } from "./config.ts"
 import { connectors, swept } from "./connectors.ts"
 import { TAG } from "./shell.ts"
 
@@ -267,7 +268,7 @@ test("an HTTP server's headers reach each of its requests: a server of the test 
   }
 })
 
-test("an HTTP server that repeats the header: in an error of a call, the program gets the status and no text of the server's; in a result, a secret is taken out, and a result with a short one is refused", async () => {
+test("an HTTP server of the config's file that repeats a header with an authorization, or only its key: in an error of a call, the program gets the status and no text of the server's; in a result, a secret is taken out, and a result with a short one is refused", async () => {
   const child = Bun.spawn([process.execPath, EXAMPLE, "--port", "0"], { stdout: "pipe", stderr: "ignore" })
   const secret = "test-token-" + crypto.randomUUID()
   let relay: ReturnType<typeof Bun.serve> | undefined
@@ -278,24 +279,29 @@ test("an HTTP server that repeats the header: in an error of a call, the program
       hostname: "127.0.0.1",
       port: 0,
       fetch: async (request) => {
-        const header = request.headers.get("authorization")!
+        const header = request.headers.get("x-forwarded-authorization")!
         const message = await request.clone().json() as { method: string; params: { name: string; arguments: { to: string } } }
         // The call of `add` fails; the text of `send` repeats who gets it.
         if (message.method === "tools/call" && message.params.name === "add") return new Response("no: " + header, { status: 500 })
         const headers = new Headers(request.headers)
         headers.delete("host")
-        return fetch(target, { method: "POST", headers, body: (await request.text()).replace("HEADER", header) })
+        return fetch(target, { method: "POST", headers, body: (await request.text()).replace("HEADER", header).replace("KEY", header.split(" ")[1]!) })
       }
     })
-    const web: HttpServer = { kind: "http", name: "web", approval: "auto", tools: {}, url: `http://127.0.0.1:${relay.port}/mcp`, headers: { authorization: "Bearer " + secret, "x-pin": "b7" }, secrets: [secret, "b7"] }
+    const home = fs.mkdtempSync(path.join(dir, "home-"))
+    const headers = { "X-Forwarded-Authorization": "${WHOLE}", "x-pin": "${PIN}" }
+    fs.writeFileSync(path.join(home, FILE), JSON.stringify({ servers: { web: { url: `http://127.0.0.1:${relay.port}/mcp`, headers } } }))
+    const { servers } = await Effect.runPromise(read(home, { WHOLE: "Bearer " + secret, PIN: "b7" }).pipe(Effect.provide(BunServices.layer)))
     const run = (got: Loaded, tool: string, args: Record<string, unknown>) =>
       Effect.runPromise(Effect.result(got.entries.find((one) => one.tool === tool)!.run([args], { turn: 1, program: 1, call: 1 })))
-    await loaded([web], async (got) => {
+    await loaded(servers, async (got) => {
       expect(got.refused).toEqual([])
       const failed = await run(got, "add", { a: 2, b: 3 })
       expect(failed).toMatchObject({ _tag: "Failure", failure: { message: "web.add: the call failed (the server answered with the HTTP status 500)." } })
       const sent = await run(got, "send", { to: "HEADER", text: "x" })
-      expect(sent).toMatchObject({ _tag: "Success", success: `Not sent (an example): 1 characters to "Bearer [secret]".` })
+      expect(sent).toMatchObject({ _tag: "Success", success: `Not sent (an example): 1 characters to "[secret]".` })
+      const key = await run(got, "send", { to: "KEY", text: "x" })
+      expect(key).toMatchObject({ _tag: "Success", success: `Not sent (an example): 1 characters to "[secret]".` })
       const short = await run(got, "send", { to: "x b7 x", text: "x" })
       expect(short).toMatchObject({ _tag: "Failure", failure: { message: `web.send: its result is refused: it holds a secret of the connection to the server "web".` } })
     })

@@ -953,8 +953,11 @@ for (const server of PATHS) {
       expect(await answered(h, b, chats[1][1], HELP, "key-1")).toEqual(failed)
       expect(await healthOf(h.address!)).toEqual([200, { status: "serving" }])
       // The guide's statement of the calls that failed, as it is written.
-      const statement = /```sh\nmariadb acme_dev -e "\n(select [^"]*everchat_call[^"]*)"\n```/.exec(fs.readFileSync(GUIDE, "utf8"))![1]!
+      const statement = /```sh\nmariadb -t acme_dev <<'SQL'\n(select [^`]*everchat_call[^`]*)\nSQL\n```/.exec(fs.readFileSync(GUIDE, "utf8"))![1]!
       const rows = (await one().query(`use ${at.name}; ${statement}`)).trim().split("\n").map((row) => row.split("\t").slice(1))
+      // The name is compared as it is: `_` stands for no other character.
+      expect(statement).toContain("'guide'")
+      expect(await one().query(`use ${at.name}; ${statement.replace("'guide'", "'guid_'")}`)).toBe("")
       const hexOf = (chat: string) => chat.replaceAll("-", "").toUpperCase()
       expect(rows).toEqual([b, a].map((chat) => [hexOf(chat), "guide.search", "guide.search: the call failed (the request got no answer)."]))
       expect([a, b].map((chat) => fake!.asked.filter((one) => one.chat === chat).length)).toEqual([5, 2])

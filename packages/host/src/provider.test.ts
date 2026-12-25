@@ -56,7 +56,7 @@ test("the provider's part of the config: as it is written, or none; each fault b
   expect(Effect.runSync(decodeHosted({ ...CONFIG, provider: PROVIDER })).provider).toEqual(PROVIDER)
   expect("provider" in Effect.runSync(decodeHosted(CONFIG))).toBe(false)
   const refused = (what: string) => "the config is refused: provider" + what
-  const name = "Expected a name that is an identifier (letters, digits, _ and $, not first a digit), of at most 62 characters"
+  const name = "Expected a name of letters, digits and _, not first a digit, of at most 62 characters"
   const url = "Expected an https: address (http: only for localhost, 127.0.0.1 or ::1), with no user, password or fragment"
   for (
     const [change, fault] of [
@@ -64,6 +64,8 @@ test("the provider's part of the config: as it is written, or none; each fault b
       [{ url: undefined }, ".url: Expected string"],
       [{ name: "my-guide" }, ".name: " + name],
       [{ name: "a.b" }, ".name: " + name],
+      [{ name: "gu$ide" }, ".name: " + name],
+      [{ name: "1guide" }, ".name: " + name],
       [{ name: "g".repeat(63) }, ".name: " + name],
       // A name that a built-in function or the sandbox has.
       [{ name: "zoom" }, `.name: Its namespace "zoom" is the name of another function.`],

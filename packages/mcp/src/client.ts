@@ -167,7 +167,7 @@ import { globalOf } from "@everchat/core/head"
 import { type CallToolResult, Client, type JsonSchemaValidator, type jsonSchemaValidator, ProtocolError, SdkError, SdkErrorCode, type Transport, UnsupportedProtocolVersionError } from "@modelcontextprotocol/client"
 import { Effect, type Scope } from "effect"
 import { HttpError } from "./http.ts"
-import { HELD, type Secrets, secretsOf } from "./secrets.ts"
+import { HELD, type Secrets, secretsOf, type Words } from "./secrets.ts"
 
 // The version of the protocol that the client pins.
 export const VERSION = "2026-07-28"
@@ -543,9 +543,16 @@ const KEPT: ReadonlyArray<readonly [string, Kind]> = [
   ["else", "schema"]
 ]
 
-// The keys of a shown schema that are the protocol's own words, not the
-// server's: those of KEPT, and the annotations (`annotate`).
-const WORDS: ReadonlySet<string> = new Set([...KEPT.map(([keyword]) => keyword), "description", "default", "format", "pattern", "uniqueItems", "deprecated"])
+// The keywords of a form and of a shown schema, the protocol's own words
+// where they stand as keywords (secrets.ts): those of KEPT, and the
+// annotations (`annotate`). Neither has any other keyword, `$defs` and
+// `examples` among them: what is under those goes nowhere.
+const keptOf = (...kinds: ReadonlyArray<Kind>) => KEPT.filter(([, kind]) => kinds.includes(kind)).map(([keyword]) => keyword)
+const WORDS: Words = {
+  keywords: new Set([...KEPT.map(([keyword]) => keyword), "description", "default", "format", "pattern", "uniqueItems", "deprecated"]),
+  names: new Set(keptOf("schemas", "lists")),
+  data: new Set([...keptOf("data"), "default"])
+}
 
 // The keywords that are left out though a schema asserts them, and the
 // places where leaving one out could refuse a value that the schema takes.
@@ -1162,8 +1169,8 @@ const TAKES_ALL: jsonSchemaValidator = {
 // checks of its definitions, under one limit (G5). Its client closes when
 // the caller's scope does: `register` hands its close to the load's one
 // end, which runs the closes of all the servers at one time. When its load
-// fails, its close starts at once and the load does not wait for it: the
-// refusal is given as soon as the failure is known (a program on stdio may
+// fails or is interrupted, its close starts at once and the load does not
+// wait for it: the refusal is given as soon as the failure is known (a program on stdio may
 // take the SDK's steps, up to 4 s, to end). The scope's end waits for that
 // same close, under the same bound; it never begins a second one.
 const listed = (server: Server, limit: number, most: number, limits: Limits, register: (close: Effect.Effect<void>) => void): Effect.Effect<Listed> =>
@@ -1205,6 +1212,8 @@ const listed = (server: Server, limit: number, most: number, limits: Limits, reg
     }).pipe(
       Effect.flatMap((definitions) => checked(server, client, definitions, most, limits)),
       Effect.timeoutOrElse({ duration: limit, orElse: () => Effect.fail(new Failed(`It did not load in ${limit} ms.`)) }),
+      // The SDK ends no request of the version's discovery by itself.
+      Effect.onInterrupt(() => Effect.sync(() => void begin())),
       Effect.result
     )
     if (got._tag === "Failure") {
@@ -1492,7 +1501,7 @@ const checked = (
         const description = secrets.text(one.description ?? "")
         const schemas = [forms.input, forms.output].filter((one) => one !== undefined)
         if (
-          description === undefined || secrets.holds(name, WORDS) ||
+          description === undefined || secrets.holds(name) ||
           schemas.some(({ form, shown }) => secrets.holds(form, WORDS) || !secrets.clean([shown], WORDS))
         ) {
           refuse("It holds a secret of the connection where it cannot be taken out.")

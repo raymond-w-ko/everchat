@@ -282,7 +282,7 @@ test("${VAR} is replaced in each of the four places, one time, and no other form
   expect(web?.kind === "http" && { url: web.url, headers: { ...web.headers } }).toEqual({ url: "https://h.example/mcp", headers: { Authorization: "Bearer k-${A}" } })
 })
 
-test("the secrets of a server over HTTP: each value that a header takes from a variable, whatever its length, with the parts of a cookie and of an authorization; the same for a text of the file in a header whose name says that it is a secret, and not in another; no empty value, and no variable of the address", async () => {
+test("the secrets of a server over HTTP: each value that a header takes from a variable, whatever its length, with its parts, by one rule for every header; a short part only of a cookie and of an authorization; the same for a text of the file in a header whose name says that it is a secret, and not in another; no empty value, and no variable of the address", async () => {
   const of = async (headers: Record<string, string>, env: Record<string, string>) => {
     const [web] = (await settings(write({ servers: { web: { url: "https://h.example/${IN_URL}", headers } } }), { IN_URL: "in-the-url", ...env })).servers
     return web?.kind === "http" ? web.secrets : undefined
@@ -290,8 +290,20 @@ test("the secrets of a server over HTTP: each value that a header takes from a v
   const cases: ReadonlyArray<readonly [headers: Record<string, string>, env: Record<string, string>, secrets: ReadonlyArray<string>]> = [
     [{ "X-Key": "${A}", "X-Two": "a ${A}, ${B}", "X-None": "a-text-of-the-file" }, { A: "7", B: " a longer one " }, ["7", "a longer one"]],
     [{ "X-Key": "${A}" }, { A: "" }, []],
-    // A header with no parts of its own.
+    // The parts of any header: short ones are none.
     [{ "X-Key": "${A}" }, { A: "a=1; b=2" }, ["a=1; b=2"]],
+    [{ "X-Forwarded-Authorization": "${T}" }, { T: "Bearer the-key-1" }, ["Bearer the-key-1", "the-key-1"]],
+    [{ "X-Forwarded-Authorization": "${T}" }, { T: "Bearer k1" }, ["Bearer k1", "k1"]],
+    [{ "X-Upstream": "${T}" }, { T: "Negotiate the-key-1==" }, ["Negotiate the-key-1==", "the-key-1"]],
+    [{ "X-Upstream": "${T}" }, { T: "Bearer the-key-1, Token the-key-2" }, ["Bearer the-key-1, Token the-key-2", "the-key-1", "the-key-2"]],
+    [
+      { "X-Upstream": "${T}" },
+      { T: "username=one-of-many; password = \"two of many\",signature='three-of-many' four-of-many;session_id=five-of=many-more; csrf_token=" },
+      ["username=one-of-many; password = \"two of many\",signature='three-of-many' four-of-many;session_id=five-of=many-more; csrf_token=", "two of many", "one-of-many", "three-of-many", "four-of-many", "many-more"]
+    ],
+    // Two words that are no scheme and no name: each is a part.
+    [{ "X-Phrase": "${T}" }, { T: "correcthorse batterystaple" }, ["correcthorse batterystaple", "correcthorse", "batterystaple"]],
+    [{ cookie: "${ALL}" }, { ALL: "session_id=; theme_name=dark" }, ["session_id=; theme_name=dark", "dark"]],
     [{ cookie: "theme=dark; s=${S}" }, { S: "s-41" }, ["s-41", "theme=dark; s=s-41", "dark"]],
     [{ Cookie: "${ALL}" }, { ALL: "s=abc=; id=\"q 7\"; flag" }, ["s=abc=; id=\"q 7\"; flag", "abc=", "q 7", "flag"]],
     [{ Authorization: "Bearer ${T}" }, { T: "a.b-c==" }, ["a.b-c==", "Bearer a.b-c=="]],
@@ -306,7 +318,7 @@ test("the secrets of a server over HTTP: each value that a header takes from a v
     // A text of the file, in a header that is a secret by its name.
     [{ Authorization: "Bearer in-the-file" }, {}, ["Bearer in-the-file", "in-the-file"]],
     [{ COOKIE: "s=in-the-file" }, {}, ["s=in-the-file", "in-the-file"]],
-    [{ "X-API-KEY": "a1", "x-Token-Id": "b2", "Client-Secret": "c3", "x-oauth": "d4" }, {}, ["c3", "a1", "b2", "d4"]],
+    [{ "X-API-KEY": "a1", "x-Token-Id": "b2", "Client-Secret": "c3", "x-oauth": "d4", "X-Password": "e5", "X-Credential": "f6" }, {}, ["c3", "a1", "f6", "e5", "b2", "d4"]],
     [{ "X-Api-Key": "in-the-file-${A}" }, { A: "7" }, ["7", "in-the-file-7"]],
     [{ "X-Version": "in-the-file", "Accept": "text/plain", "X-Cookies": "a=b" }, {}, []]
   ]

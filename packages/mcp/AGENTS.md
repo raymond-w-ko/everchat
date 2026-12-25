@@ -245,7 +245,11 @@ own. The local connectors use it, and a host uses it for its provider.
   version 2026-07-28 that is also how a server hears that a request is
   cancelled. So a server that never closes a stream holds none of the 256
   requests that Bun sends at one time for a process. An answer that ends with no
-  result fails at once, and nothing asks for a stream again.
+  result fails at once, also one that can hold none (the status 202, or a body
+  that is neither JSON nor a stream of events), which is not read; and nothing
+  asks for a stream again. A request whose signal is aborted already is not sent.
+  A load that fails or is interrupted closes its connection at once, before its
+  scope closes, since the SDK gives the discovery of the version no signal.
 
 - **The bytes of an answer are bounded while they are read** (`Answers`):
   past the bound nothing more is read, the server's stream is closed, and
@@ -279,11 +283,13 @@ The tests, `http.test.ts`, run real servers on 127.0.0.1.
 head comment). The caller says what is secret (`Server.secrets`); nothing is
 guessed here from a length or from a header's name. A host gives its provider's
 key, which has 32 characters at least. The local program gives each value that a
-header of the config takes from a variable, whatever its length, with the
-parts of a cookie and of an `authorization`; and by the same rules a value that
-the file itself holds, in a `cookie` and in a header with `key`, `token`,
-`secret` or `auth` in its name, in any letter case
-(`packages/local/src/config.ts`).
+header of the config takes from a variable, whatever its length, with its
+parts; and by the same rules a value that the file itself holds, in a `cookie`
+and in a header with `key`, `token`, `secret`, `auth`, `pass` or `cred` in its
+name, in any letter case. The parts do not depend on the header: what stays when
+the value is cut at white space, `;`, `,`, `=` and quotes, but no scheme and no
+name of a parameter or of a cookie. A part of fewer than 8 characters is a secret
+only as a cookie's or an authorization's value (`packages/local/src/config.ts`).
 
 - **In a text, a secret is taken out**, and `TAKEN`, "[secret]", stands in its
   place: in the text of a result, in each text of a structured result, in the
@@ -298,7 +304,14 @@ the file itself holds, in a `cookie` and in a header with `key`, `token`,
 - **The protocol is read as the server sent it.** Nothing is taken out before
   the client has read the message, so a secret that is a word of the protocol
   hides no mark of an approval (`MARK`) and renames no key. A keyword of a schema
-  is the protocol's, and does not count as a secret.
+  is the protocol's, and does not count as a secret, but only where it stands as a
+  keyword (`Words`). A name that the server chose (a property, a name of
+  `dependentSchemas` or `dependentRequired`) and each key inside a `const` or an
+  `enum` is data, and a secret there refuses the definition, also one that is
+  spelled like a keyword. The check is of the form and of the shown schema, which
+  are all that goes on: what they leave out (`$defs` that nothing refers to,
+  `examples`, an object in `default`) is not looked at, and a schema with
+  `patternProperties` is refused as it is.
 
 The limits that stay. A secret is found only as it was given, so these are not
 found: one in another encoding (base64, percent escapes, or JSON inside a text
