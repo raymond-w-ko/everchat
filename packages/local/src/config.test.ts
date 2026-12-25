@@ -70,7 +70,7 @@ test("each field: the picks, the limit, and a server of each form with its appro
   expect(got.compactor).toBe("gpt-file-compactor")
   expect(got.limit).toBe(12_345)
   expect(got.servers.map((one) => ({ ...one, ...("env" in one ? { env: { ...one.env } } : { headers: { ...one.headers } }), tools: { ...one.tools } }))).toEqual([
-    { kind: "http", name: "docs", approval: "auto", tools: {}, url: "https://docs.example/mcp", headers: { Accept: "text/event-stream" } },
+    { kind: "http", name: "docs", approval: "auto", tools: {}, url: "https://docs.example/mcp", headers: { Accept: "text/event-stream" }, secrets: [] },
     { kind: "stdio", name: "git", approval: "ask", tools: { push: "deny", log: "auto" }, command: "git-server", args: ["--root", "/w"], env: { LEVEL: "2" }, cwd: "/w" }
   ])
   // The bounds of the limit are in.
@@ -193,7 +193,7 @@ test("a fault: an unset variable, with the field and the variable's name; a vari
     "servers.web.url: the variable HOST is not set"
   ])
   const got = await settings(at, { TOKEN: "", OTHER: "o", HOST: "h.example" })
-  expect(got.servers).toEqual([stdio("git", { command: "c", args: ["--token=", "o"] }), { kind: "http", name: "web", approval: "auto", tools: {}, url: "https://h.example/mcp", headers: {} }])
+  expect(got.servers).toEqual([stdio("git", { command: "c", args: ["--token=", "o"] }), { kind: "http", name: "web", approval: "auto", tools: {}, url: "https://h.example/mcp", headers: {}, secrets: [] }])
 })
 
 test("a fault: a variable that the environment only inherits, such as ${toString}, is not set", async () => {
@@ -280,6 +280,31 @@ test("${VAR} is replaced in each of the four places, one time, and no other form
     cwd: "${A}"
   })
   expect(web?.kind === "http" && { url: web.url, headers: { ...web.headers } }).toEqual({ url: "https://h.example/mcp", headers: { Authorization: "Bearer k-${A}" } })
+})
+
+test("the secrets of a server over HTTP: each value that a header takes from a variable, whatever its length, with the parts of a cookie and of an authorization; no text of the file, no empty value, and no variable of the address", async () => {
+  const of = async (headers: Record<string, string>, env: Record<string, string>) => {
+    const [web] = (await settings(write({ servers: { web: { url: "https://h.example/${IN_URL}", headers } } }), { IN_URL: "in-the-url", ...env })).servers
+    return web?.kind === "http" ? web.secrets : undefined
+  }
+  const cases: ReadonlyArray<readonly [headers: Record<string, string>, env: Record<string, string>, secrets: ReadonlyArray<string>]> = [
+    [{ "X-Key": "${A}", "X-Two": "a ${A}, ${B}", "X-None": "a-text-of-the-file" }, { A: "7", B: " a longer one " }, ["7", "a longer one"]],
+    [{ "X-Key": "${A}" }, { A: "" }, []],
+    // A header with no parts of its own.
+    [{ "X-Key": "${A}" }, { A: "a=1; b=2" }, ["a=1; b=2"]],
+    [{ cookie: "theme=dark; s=${S}" }, { S: "s-41" }, ["s-41"]],
+    [{ Cookie: "${ALL}" }, { ALL: "s=abc=; id=\"q 7\"; flag" }, ["s=abc=; id=\"q 7\"; flag", "abc=", "q 7", "flag"]],
+    [{ Authorization: "Bearer ${T}" }, { T: "a.b-c==" }, ["a.b-c=="]],
+    [{ authorization: "${T}" }, { T: "Bearer a.b-c==" }, ["Bearer a.b-c==", "a.b-c=="]],
+    [{ "Proxy-Authorization": "${T}" }, { T: "Token k1" }, ["Token k1", "k1"]],
+    [
+      { AUTHORIZATION: "${T}" },
+      { T: "Digest user=\"a \\\"b\\\", c\", id = 7,mac=x/y=" },
+      ["Digest user=\"a \\\"b\\\", c\", id = 7,mac=x/y=", "user=\"a \\\"b\\\", c\", id = 7,mac=x/y=", "a \"b\", c", "7", "x/y="]
+    ],
+    [{ authorization: "Digest key=${T}" }, { T: "\"k-1\"" }, ["\"k-1\"", "k-1"]]
+  ]
+  for (const [headers, env, secrets] of cases) expect([headers, await of(headers, env)]).toEqual([headers, secrets])
 })
 
 test("a fault: an address that is not http: or https:, after the replacement", async () => {

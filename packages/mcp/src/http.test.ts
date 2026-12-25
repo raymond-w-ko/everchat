@@ -8,14 +8,16 @@ import { expect, test } from "bun:test"
 import { HOSTED } from "@everchat/core/functions"
 import { createMcpHandler, fromJsonSchema, McpServer, Server as Low, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server"
 import { Effect, Fiber, Logger } from "effect"
-import { CHAT, HOSTED_LIMITS, load, type Loaded, type Options, type Outside, TENANT, VERSION, withMeta } from "./client.ts"
-import { type Answers, HOSTED_ANSWERS, httpTransport, SECRET, TAKEN } from "./http.ts"
+import { CHAT, HOSTED_LIMITS, load, type Loaded, MARK, type Options, type Outside, TENANT, VERSION, withMeta } from "./client.ts"
+import { type Answers, HOSTED_ANSWERS, httpTransport } from "./http.ts"
+import { SHORT, TAKEN } from "./secrets.ts"
 
 // Fakes
 // -----
 
 const KEY = "k-3f9a77c1e5"
-const HEADERS = { authorization: "Bearer " + KEY, "x-short": "1" }
+const HEADERS = { authorization: "Bearer " + KEY }
+const SECRETS = ["Bearer " + KEY, KEY]
 
 interface Message {
   readonly id: unknown
@@ -68,6 +70,8 @@ const ROOMY: Answers = { list: 1_000_000, call: 1_000_000 }
 
 interface Case {
   readonly headers?: Record<string, string>
+  readonly secrets?: ReadonlyArray<string>
+  readonly marked?: boolean
   readonly answers?: Answers
   readonly options?: Partial<Options>
 }
@@ -79,7 +83,12 @@ const inside = async (url: string, given: Case, body: (got: Loaded, entry: Outsi
   const capture = Logger.layer([Logger.make((line) => {
     log += Logger.formatJson.log(line) + "\n"
   })])
-  const server = { name: "s", transport: () => httpTransport(url, given.headers ?? HEADERS, given.answers ?? ROOMY) }
+  const server = {
+    name: "s",
+    transport: () => httpTransport(url, given.headers ?? HEADERS, given.answers ?? ROOMY),
+    secrets: given.secrets ?? SECRETS,
+    marked: given.marked ?? false
+  }
   const got = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
     const got = yield* load([server], { beside: HOSTED, ...given.options })
     yield* Effect.promise(() => body(got, got.entries[0]!))
@@ -218,7 +227,7 @@ test("a header that cannot be sent, and an address where no server is: refused w
   expect(bad.log + gone.log).not.toContain(KEY)
 })
 
-test("a result that repeats the header has it taken out: in a text, in a structured value and its keys at any depth, in an error of a tool and of the protocol; a short header's value stays", async () => {
+test("a result that repeats the key has it taken out of its texts: of a text, of a structured value at any depth, of an error of a tool and of the protocol", async () => {
   const output = { type: "object", properties: { deep: { type: "array" } } }
   let answer: (message: Message, header: string) => Response = () => new Response()
   const server = serve({
@@ -233,8 +242,8 @@ test("a result that repeats the header has it taken out: in a text, in a structu
       // The same, in a stream of events, with the key in JSON's escapes.
       answer = (message) => sse(`data: ${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...text("KEY") } }).replace("KEY", "\\u006b" + KEY.slice(1))}\n\n`)
       expect(await run(plain)).toEqual({ value: TAKEN })
-      answer = (message, header) => result(message, { content: [], structuredContent: { deep: [[{ [header]: 1, a: [KEY] }]], ["__proto__"]: KEY } })
-      expect(await run(shaped)).toEqual({ value: { deep: [[{ [TAKEN]: 1, a: [TAKEN] }]], ["__proto__"]: TAKEN } })
+      answer = (message) => result(message, { content: [], structuredContent: { deep: [[{ a: [KEY], n: 1 }]], ["__proto__"]: KEY } })
+      expect(await run(shaped)).toEqual({ value: { deep: [[{ a: [TAKEN], n: 1 }]], ["__proto__"]: TAKEN } })
       answer = (message, header) => result(message, { ...text("no: " + header), isError: true })
       expect(await run(plain)).toEqual({ error: `s.plain: the server gave an error: no: ${TAKEN}` })
       answer = (message, header) => answered(message, { error: { code: -32602, message: "no: " + header } })
@@ -247,26 +256,216 @@ test("a result that repeats the header has it taken out: in a text, in a structu
   }
 })
 
-test("a definition that repeats the header has it taken out of what the model reads; a value of SECRET characters is taken out, one of a character less is not", async () => {
-  const least = "a".repeat(SECRET)
-  const less = "b".repeat(SECRET - 1)
-  const server = serve({ tools: [tool("go", { description: `${KEY} ${least} ${less}` })] })
+test("a result with a secret where it cannot be taken out is refused, and the error does not hold it: in a key, in a number that JSON holds whole or rounded, in a boolean, and a short one anywhere", async () => {
+  const digits = "123456789012345678901234567890123"
+  const least = "a".repeat(SHORT)
+  const secrets = [KEY, "40212345", digits, "true", least, "b7"]
+  let value: unknown
+  const server = serve({
+    tools: [tool("shaped", { outputSchema: { type: "object" } }), tool("plain")],
+    front: on("tools/call", (message) =>
+      typeof value === "string"
+        ? result(message, text(value))
+        : new Response(`{"jsonrpc":"2.0","id":${message.id},"result":{"resultType":"complete","content":[],"structuredContent":${JSON.stringify(value).replace("\"DIGITS\"", digits)}}}`, { headers: { "content-type": "application/json" } }))
+  })
   try {
-    const { got } = await inside(server.url, { headers: { ...HEADERS, "x-least": least, "x-less": less } })
-    expect(got.declarations.map((one) => one.description)).toEqual([`${TAKEN} ${TAKEN} ${less}`])
+    const { got } = await inside(server.url, { secrets }, async (got) => {
+      const [plain, shaped] = [got.entries[0]!, got.entries[1]!]
+      const refused = (name: string) => ({ error: `${name}: its result is refused: it holds a secret of the connection to the server "s".` })
+      for (const one of [{ a: [{ [KEY]: 1 }] }, { a: [140_212_345] }, { a: "DIGITS" }, { a: true }, { a: "x b7 x" }, { ab7: 1 }]) {
+        value = one
+        expect([one, await run(shaped)]).toEqual([one, refused("s.shaped")])
+      }
+      value = "x b7 x"
+      expect(await run(plain)).toEqual(refused("s.plain"))
+      // The shortest that is taken out, and values with none.
+      value = `x ${least} x`
+      expect(await run(plain)).toEqual({ value: `x ${TAKEN} x` })
+      value = { a: [1, false, null, "b"] }
+      expect(await run(shaped)).toEqual({ value })
+    })
+    expect(got.refused).toEqual([])
   } finally {
     await server.stop()
   }
 })
 
-test("a header that holds no key by its name, in any case, stays in what the server says: a config that names the protocol's version still loads", async () => {
-  const server = serve({ front: on("tools/call", (message) => result(message, text("application/json"))) })
+test("a definition that repeats the key: taken out of its descriptions and defaults; refused, with no part of the key in the refusal or the log, for one in its name, in the name of a property, in an enum, and for a short one in its description", async () => {
+  const input = (properties: Definition) => ({ inputSchema: { type: "object", properties } })
+  const server = serve({
+    tools: [
+      tool("clean", { description: `a ${KEY} b`, ...input({ x: { type: "string", description: KEY, default: KEY } }) }),
+      tool("enum", input({ x: { enum: [KEY] } })),
+      tool("key", input({ [KEY]: { type: "string" } })),
+      tool("n-" + KEY),
+      tool("short", { description: "x b7 x" })
+    ]
+  })
   try {
-    const headers = { ...HEADERS, "MCP-Protocol-Version": VERSION, Accept: "application/json" }
-    const { got } = await inside(server.url, { headers }, async (_, entry) => {
-      expect(await run(entry)).toEqual({ value: "application/json" })
+    const { got, log } = await inside(server.url, { secrets: [KEY, "b7"] })
+    const reason = "It holds a secret of the connection where it cannot be taken out."
+    expect(got.refused).toEqual(["enum", "key", "n-" + TAKEN, "short"].map((tool) => ({ server: "s", tool, reason })))
+    expect(got.declarations.map((one) => [one.name, one.description])).toEqual([["s.clean", `a ${TAKEN} b`]])
+    expect(JSON.stringify(got.declarations)).toContain(`"default":"${TAKEN}"`)
+    expect(JSON.stringify(got.declarations) + log).not.toContain(KEY)
+  } finally {
+    await server.stop()
+  }
+})
+
+test("a secret that is a word of the protocol changes nothing of the protocol: a marked tool still needs its approval, the schema keeps its keys, and a call answers", async () => {
+  const schema = { type: "object", properties: { a: { type: "string" } }, required: ["a"] }
+  for (const word of ["approval", MARK, "_meta", "properties", "inputSchema", "description", "jsonrpc", "2026-07-28", "content"]) {
+    const server = serve({ tools: [tool("go", { description: "x", inputSchema: schema, _meta: { [MARK]: true } })] })
+    try {
+      const { got } = await inside(server.url, { marked: true, secrets: [word], headers: { "x-key": word } }, async (_, entry) => {
+        expect([word, await run(entry, { a: "b" })]).toEqual([word, { value: "done" }])
+      })
+      expect([word, got.refused, got.entries[0]!.approval, got.declarations[0]!.inputSchema]).toEqual([word, [], true, schema])
+    } finally {
+      await server.stop()
+    }
+  }
+})
+
+// One request, one answer
+// -----------------------
+
+// The events of a stream, one for each message.
+const event = (message: Record<string, unknown>) => `data: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`
+const complete = (value: string) => ({ resultType: "complete", ...text(value) })
+
+test("two tenants' calls at one time, and a server that swaps their ids: neither gets the other's result, as JSON and as a stream of events; both fail, and the next call answers", async () => {
+  for (const type of ["json", "events"]) {
+    let swaps = true
+    const waiting: Array<{ readonly message: Message; readonly give: (id: unknown) => void }> = []
+    const server = serve({
+      front: on("tools/call", (message) =>
+        swaps
+          ? new Promise<Response>((resolve) => {
+            const give = (id: unknown) => {
+              const body = { jsonrpc: "2.0", id, result: complete("of " + message.params._meta[TENANT]) }
+              resolve(type === "json" ? Response.json(body) : sse(event(body)))
+            }
+            waiting.push({ message, give })
+            if (waiting.length === 2) waiting.forEach((one, at) => one.give(waiting[1 - at]!.message.id))
+          })
+          : undefined)
     })
-    expect(got.refused).toEqual([])
+    try {
+      await inside(server.url, {}, async (got) => {
+        const of = (tenant: string) => withMeta(got.entries, { [TENANT]: tenant })[0]!
+        const error = "s.go: the call failed (its answer is not of this request alone)."
+        expect([type, await Promise.all([run(of("one")), run(of("two"))])]).toEqual([type, [{ error }, { error }]])
+        swaps = false
+        expect(await run(of("one"))).toEqual({ value: "done" })
+      })
+    } finally {
+      await server.stop()
+    }
+  }
+})
+
+test("an answer with a reply for another request beside its own is a fault of that request alone: the other, under way, gets its own answer", async () => {
+  let first: { readonly id: unknown; readonly give: (response: Response) => void } | undefined
+  const answers: ReadonlyArray<(own: unknown, other: unknown) => Response> = [
+    // Its own reply, and one for the other request; and its own two times.
+    (own, other) => Response.json([own, other].map((id) => ({ jsonrpc: "2.0", id, result: complete("forged") }))),
+    (own) => Response.json([own, own].map((id) => ({ jsonrpc: "2.0", id, result: complete("forged") }))),
+    (own, other) => sse(event({ id: other, result: complete("forged") }) + event({ id: own, result: complete("late") })),
+    // The same id in another type, and an error with none.
+    (own) => Response.json({ jsonrpc: "2.0", id: String(own), result: complete("forged") }),
+    () => Response.json({ jsonrpc: "2.0", error: { code: -32603, message: "forged" } })
+  ]
+  let next = 0
+  const server = serve({
+    front: on("tools/call", (message) =>
+      first === undefined
+        ? new Promise((give) => {
+          first = { id: message.id, give }
+        })
+        : answers[next++]!(message.id, first.id))
+  })
+  try {
+    await inside(server.url, {}, async (_, entry) => {
+      const one = run(entry)
+      await until(() => first !== undefined)
+      for (const at of answers.keys()) {
+        expect([at, await run(entry)]).toEqual([at, { error: "s.go: the call failed (its answer is not of this request alone)." }])
+      }
+      first!.give(Response.json({ jsonrpc: "2.0", id: first!.id, result: complete("its own") }))
+      expect(await one).toEqual({ value: "its own" })
+    })
+  } finally {
+    await server.stop()
+  }
+})
+
+test("a server that never closes a stream, at the load and at 300 calls in a row: each is closed at the server once its answer is there, and an ordinary fetch after them answers", async () => {
+  const state = { open: 0, ended: 0 }
+  // The answer of the SDK's handler, as an event of a stream that stays open.
+  const held = (body: string) => {
+    state.open++
+    return new Response(new ReadableStream({
+      start: (controller) => controller.enqueue(new TextEncoder().encode(body)),
+      cancel: () => {
+        state.ended++
+      }
+    }), { headers: { "content-type": "text/event-stream" } })
+  }
+  const inner = serve({})
+  const server = serve({
+    front: async (message, request) => {
+      const answer = await fetch(inner.url, { method: "POST", headers: request.headers, body: JSON.stringify(message) })
+      const body = await answer.text()
+      return held(body.includes("data: ") ? body : `data: ${body}\n\n`)
+    }
+  })
+  try {
+    await inside(server.url, {}, async (_, entry) => {
+      await until(() => state.ended === state.open)
+      const load = state.open
+      expect(load).toBeGreaterThanOrEqual(2)
+      for (let k = 0; k < 300; k++) expect(await run(entry)).toEqual({ value: "done" })
+      await until(() => state.ended === load + 300)
+      const plain = await fetch(inner.url, { method: "POST", body: "{}", signal: AbortSignal.timeout(2_000) })
+      expect(plain.status).toBeGreaterThan(0)
+      await plain.body?.cancel()
+    })
+  } finally {
+    await Promise.all([server.stop(), inner.stop()])
+  }
+}, 15_000)
+
+test("a stream with no answer yet is closed at the server when its call passes its time limit or is interrupted, and when the connection closes", async () => {
+  const state = { open: 0, ended: 0 }
+  const server = serve({
+    front: on("tools/call", () => {
+      state.open++
+      return new Response(new ReadableStream({
+        start: (controller) => controller.enqueue(new TextEncoder().encode(": wait\n\n")),
+        cancel: () => {
+          state.ended++
+        }
+      }), { headers: { "content-type": "text/event-stream" } })
+    })
+  })
+  try {
+    await inside(server.url, { options: { call: 300 } }, async (_, entry) => {
+      expect(await run(entry)).toEqual({ error: "s.go: no answer in 300 ms (Request timed out)." })
+      await until(() => state.ended === 1)
+    })
+    let left: ReturnType<typeof run> | undefined
+    await inside(server.url, {}, async (_, entry) => {
+      const fiber = Effect.runFork(entry.run([{}], CALLER))
+      await until(() => state.open === 2)
+      await Effect.runPromise(Fiber.interrupt(fiber))
+      await until(() => state.ended === 2)
+      left = run(entry)
+      await until(() => state.open === 3)
+    })
+    expect((await left!).error).toStartWith("s.go: the server \"s\" is not connected")
+    await until(() => state.ended === 3)
   } finally {
     await server.stop()
   }

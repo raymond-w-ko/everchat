@@ -9,9 +9,12 @@ declare class URL {
 }
 
 declare class Headers {
-  constructor(init?: Headers | Readonly<Record<string, string>>)
   get(name: string): string | null
-  delete(name: string): void
+}
+
+// Beside what the core's declarations have of it.
+interface AbortSignal {
+  addEventListener(type: "abort", listener: () => void, options: { readonly once: boolean }): void
 }
 
 interface ReadableStreamDefaultReader<A> {

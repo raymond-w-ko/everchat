@@ -177,7 +177,7 @@ const add = (got: Loaded, a: number, b: number) =>
 test("the servers come sorted by name, with their settings", () => {
   const given = connectors([
     stdio("zeta", EXAMPLE, { approval: "ask" }),
-    { kind: "http", name: "alpha", approval: "auto", tools: { send: "deny" }, url: "http://127.0.0.1:1/mcp", headers: {} }
+    { kind: "http", name: "alpha", approval: "auto", tools: { send: "deny" }, url: "http://127.0.0.1:1/mcp", headers: {}, secrets: [] }
   ], dir, RUN)
   expect(given.map((one) => [one.name, one.approval, one.tools])).toEqual([["alpha", "auto", { send: "deny" }], ["zeta", "ask", {}]])
 })
@@ -205,7 +205,7 @@ test("the example over HTTP (--port 0, its address from its first line): the sam
     reader.releaseLock()
     const url = text.split("\n")[0]!
     expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
-    const web: HttpServer = { kind: "http", name: "web", approval: "auto", tools: {}, url, headers: { "x-everchat-test": "1" } }
+    const web: HttpServer = { kind: "http", name: "web", approval: "auto", tools: {}, url, headers: { "x-everchat-test": "1" }, secrets: [] }
     const got = await loaded([web], async (got) => {
       expect(await add(got, 2, 3)).toEqual({ sum: 5 })
     })
@@ -249,7 +249,8 @@ test("an HTTP server's headers reach each of its requests: a server of the test 
       approval: "auto",
       tools: {},
       url: `http://127.0.0.1:${relay.port}/mcp`,
-      headers: { "x-everchat-test": "a value", authorization: "Bearer test-token" }
+      headers: { "x-everchat-test": "a value", authorization: "Bearer test-token" },
+      secrets: []
     }
     const got = await loaded([web], async (got) => {
       expect(await add(got, 2, 3)).toEqual({ sum: 5 })
@@ -266,7 +267,7 @@ test("an HTTP server's headers reach each of its requests: a server of the test 
   }
 })
 
-test("an HTTP server that repeats the header: in an error of a call, the program gets the status and no text of the server's; in a result, the value is taken out", async () => {
+test("an HTTP server that repeats the header: in an error of a call, the program gets the status and no text of the server's; in a result, a secret is taken out, and a result with a short one is refused", async () => {
   const child = Bun.spawn([process.execPath, EXAMPLE, "--port", "0"], { stdout: "pipe", stderr: "ignore" })
   const secret = "test-token-" + crypto.randomUUID()
   let relay: ReturnType<typeof Bun.serve> | undefined
@@ -286,7 +287,7 @@ test("an HTTP server that repeats the header: in an error of a call, the program
         return fetch(target, { method: "POST", headers, body: (await request.text()).replace("HEADER", header) })
       }
     })
-    const web: HttpServer = { kind: "http", name: "web", approval: "auto", tools: {}, url: `http://127.0.0.1:${relay.port}/mcp`, headers: { authorization: "Bearer " + secret } }
+    const web: HttpServer = { kind: "http", name: "web", approval: "auto", tools: {}, url: `http://127.0.0.1:${relay.port}/mcp`, headers: { authorization: "Bearer " + secret, "x-pin": "b7" }, secrets: [secret, "b7"] }
     const run = (got: Loaded, tool: string, args: Record<string, unknown>) =>
       Effect.runPromise(Effect.result(got.entries.find((one) => one.tool === tool)!.run([args], { turn: 1, program: 1, call: 1 })))
     await loaded([web], async (got) => {
@@ -294,7 +295,9 @@ test("an HTTP server that repeats the header: in an error of a call, the program
       const failed = await run(got, "add", { a: 2, b: 3 })
       expect(failed).toMatchObject({ _tag: "Failure", failure: { message: "web.add: the call failed (the server answered with the HTTP status 500)." } })
       const sent = await run(got, "send", { to: "HEADER", text: "x" })
-      expect(sent).toMatchObject({ _tag: "Success", success: `Not sent (an example): 1 characters to "[a header's value, taken out]".` })
+      expect(sent).toMatchObject({ _tag: "Success", success: `Not sent (an example): 1 characters to "Bearer [secret]".` })
+      const short = await run(got, "send", { to: "x b7 x", text: "x" })
+      expect(short).toMatchObject({ _tag: "Failure", failure: { message: `web.send: its result is refused: it holds a secret of the connection to the server "web".` } })
     })
   } finally {
     await relay?.stop(true)

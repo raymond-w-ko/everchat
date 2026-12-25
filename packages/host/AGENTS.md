@@ -177,7 +177,7 @@ of it reaches only its own tests; and `local` reaches neither `host` nor
   `Credentials`; with a `login` in the config they are not needed, and not
   used), `EVERCHAT_HOST_SECRET` (the
   secret of tokens, hex, 32 bytes at least), `EVERCHAT_PROVIDER_KEY` (the
-  provider's key, 8 characters at least; needed with a `provider` in the
+  provider's key, 32 characters at least; needed with a `provider` in the
   config, and not used with none), and `EVERCHAT_GATEWAY_URL` and
   `EVERCHAT_GATEWAY_KEY` (the inference gateway, both needed: a deployment
   has no person's home, so the entry does not read the terminal's file of
@@ -247,8 +247,10 @@ alone, and no module of the client is loaded.
   as a fault of the config (the core's `refusals` over `HOSTED` and the
   config's names); the load checks the names again.
 - `url` is `https:`, or `http:` for `localhost`, 127.0.0.0/8 and `::1`. The key
-  goes as the bearer token, from the environment. It is taken out of what the
-  provider answers; a key in the address would not be.
+  goes as the bearer token, from the environment. It has 32 characters
+  at least, and it is taken out of what the provider answers, or the answer is
+  refused (`packages/mcp/AGENTS.md`, "The secrets"); a key in the address would
+  not be.
 - **One list for all chats**, asked for with no name of a chat, with
   `HOSTED_LIMITS` and `HOSTED_ANSWERS`: 5 s for a load, 30 s for a call, 1 MiB
   for an answer. So the head is the same in all chats while the definitions stay

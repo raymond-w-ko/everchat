@@ -303,9 +303,13 @@ How to test them:
   question.
 - An HTTP server that fails, or that repeats a header: the program and the
   log get the status and EverChat's own words, never the text of the HTTP
-  error; and a header's value of 8 characters or more is taken out of each
-  result, error and definition. So put a key in `headers`, not in the
-  `url`: in the address it is not looked for. EverChat reads at most 128 MiB
+  error. And each value that a header takes from a variable is a secret,
+  whatever its length, with the parts of a cookie and of an `authorization`: it
+  is taken out of each result, error and definition, and one that holds it where
+  that cannot be done, or that holds a secret of fewer than 8 characters, is
+  refused (`packages/mcp/AGENTS.md`, "The secrets"). So write a key as
+  `${NAME}` in `headers`, and write what is no secret as itself. A key in the
+  file's own text or in the `url` is not looked for. EverChat reads at most 128 MiB
   of one answer (`LOCAL_ANSWERS`).
 - A function whose name, `<server>.<tool>`, has more than 64 characters is
   refused, with a warning in the log that gives the name.

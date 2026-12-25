@@ -158,6 +158,7 @@ import * as net from "node:net"
 import * as os from "node:os"
 import { RULES_MAX } from "@everchat/core/head"
 import { Chats, type Pick } from "@everchat/core/store"
+import { KEY_VARIABLE, PASSWORD_VARIABLE, PROVIDER_VARIABLE, SECRET_VARIABLE, URL_VARIABLE, USER_VARIABLE } from "@everchat/core/variables"
 import { connectFault } from "@everchat/mariadb/client"
 import { type Config as StoreConfig, Credentials, CredentialsFailed, decodeConfig, fieldPath } from "@everchat/mariadb/config"
 import { Lease, LeaseLost, TIMING } from "@everchat/mariadb/lease"
@@ -182,21 +183,18 @@ export const END_MAX = 10_000
 // The line on the standard error while another process holds the lease.
 export const WAITING = "everchat host: another process holds the lease: this one waits for it, and answers only GET /health before"
 
-// The variables of the environment that it reads, and deletes.
+// The variables of the environment that it reads, and deletes: the config's
+// path, and the secrets (variables.ts of the core).
 export const CONFIG_VARIABLE = "EVERCHAT_HOST_CONFIG"
-export const USER_VARIABLE = "EVERCHAT_MARIADB_USER"
-export const PASSWORD_VARIABLE = "EVERCHAT_MARIADB_PASSWORD"
-export const SECRET_VARIABLE = "EVERCHAT_HOST_SECRET"
-export const URL_VARIABLE = "EVERCHAT_GATEWAY_URL"
-export const KEY_VARIABLE = "EVERCHAT_GATEWAY_KEY"
-export const PROVIDER_VARIABLE = "EVERCHAT_PROVIDER_KEY"
+export { KEY_VARIABLE, PASSWORD_VARIABLE, PROVIDER_VARIABLE, SECRET_VARIABLE, URL_VARIABLE, USER_VARIABLE }
 
 // The least bytes of the secret.
 export const SECRET_MIN = 32
 
-// The least characters of the provider's key: a shorter one is not taken out
-// of what the provider answers (`SECRET` of `@everchat/mcp/http`).
-export const PROVIDER_KEY_MIN = 8
+// The least characters of the provider's key, a random text such as that of
+// `openssl rand -hex 32`. So long a text is no part of an ordinary answer:
+// taking it out of what the provider answers changes nothing else.
+export const PROVIDER_KEY_MIN = 32
 
 // The most origins.
 export const ORIGINS_MAX = 64

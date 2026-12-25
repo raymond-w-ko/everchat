@@ -27,7 +27,9 @@
 // - The client's own transport (`@everchat/mcp/http`), with the server's
 //   `url`, and its `headers` on each request. No sign-in flow. It bounds the
 //   bytes that it reads (`LOCAL_ANSWERS`), gives no text of an HTTP error,
-//   and takes a header's value out of what the server answers.
+//   and closes each request once it has its answer.
+// - Its `secrets` (config.ts: what its headers took from the environment) go
+//   to the client, which keeps them out of what the server answers.
 //
 // The end: the client closes each transport when the load's scope closes,
 // and at once for a server whose load failed (packages/mcp/src/client.ts);
@@ -69,6 +71,7 @@ export const connectors = (configured: ReadonlyArray<Configured>, work: string, 
     name: server.name,
     approval: server.approval,
     tools: server.tools,
+    ...(server.kind === "http" ? { secrets: server.secrets } : {}),
     transport: () =>
       server.kind === "stdio"
         ? new StdioClientTransport({

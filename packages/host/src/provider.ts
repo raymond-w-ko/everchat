@@ -189,7 +189,8 @@ export const providerFunctions = (provider: Provider, key: Redacted.Redacted<str
       transport: () => httpTransport(provider.url, { authorization: "Bearer " + Redacted.value(key) }, HOSTED_ANSWERS),
       approval: "deny",
       tools: Object.fromEntries(provider.functions.map((tool) => [tool, "auto" as const])),
-      marked: true
+      marked: true,
+      secrets: [Redacted.value(key)]
     }
     const warn = (line: string) => diagnostic(Effect.logWarning(line))
     // The time that passed, in ms: no change of the machine's clock moves it.

@@ -13,13 +13,14 @@ import { TestClock } from "effect/testing"
 import { FUNCTION_NAME_MAX, HOSTED } from "@everchat/core/functions"
 import { head } from "@everchat/core/head"
 import { CHAT, HOSTED_LIMITS, MARK, TENANT } from "@everchat/mcp"
-import { SECRET } from "@everchat/mcp/http"
+import { SECRETS } from "@everchat/core/variables"
 import type { ChatName, Provided } from "@everchat/stack"
 import { type Definition, provide, tool } from "../tests/provider.ts"
-import { decodeHosted, PROVIDER_KEY_MIN, PROVIDER_VARIABLE, providerKeyFromEnv } from "./main.ts"
+import * as entry from "./main.ts"
+import { decodeHosted, PROVIDER_VARIABLE, providerKeyFromEnv } from "./main.ts"
 import { CALLS, FRESH, FUNCTIONS_MAX, isProviderUrl, type Provider, providerFunctions, RETRY } from "./provider.ts"
 
-const KEY = "k-3f9a77c1e5"
+const KEY = "k-3f9a77c1e5-4b2d-8c6e-1f7a5b3d9e20"
 const PROVIDER: Provider = { name: "guide", url: "https://tools.acme.test/mcp", functions: ["search", "read"] }
 const CONFIG = {
   store: { server: { socket: "/run/s.sock" }, schema: "acme_dev", stage: "acme_dev", pool: 4 },
@@ -90,19 +91,23 @@ test("the provider's address: https of any host, http of this machine only", () 
   expect(bad.filter(isProviderUrl)).toEqual([])
 })
 
-test("the provider's key: read once and deleted, also with no provider in the config, which uses none; with a provider, a key that is not there, is short or has a space is refused with no value", () => {
+test("the provider's key: read once and deleted, also with no provider in the config, which uses none; with a provider, a key that is not there, has fewer than 32 characters or has a space is refused with no value", () => {
   const env: Record<string, string | undefined> = { [PROVIDER_VARIABLE]: KEY, OTHER: "kept" }
   expect(Redacted.value(Effect.runSync(providerKeyFromEnv(PROVIDER, env))!)).toBe(KEY)
   expect(env).toEqual({ OTHER: "kept" })
   const unused: Record<string, string | undefined> = { [PROVIDER_VARIABLE]: KEY }
   expect([Effect.runSync(providerKeyFromEnv(undefined, unused)), unused]).toEqual([undefined, {}])
-  for (const wrong of [undefined, "", "short-1", "a key with spaces", "a-key-\n-of-lines", "schlüssel-1"]) {
+  for (const wrong of [undefined, "", "short-1", "k".repeat(31), "a key with spaces ".repeat(3), "a-key-\n-of-lines".repeat(3), "schlüssel-1".repeat(3)]) {
     const env: Record<string, string | undefined> = wrong === undefined ? {} : { [PROVIDER_VARIABLE]: wrong }
-    expect(outcome(providerKeyFromEnv(PROVIDER, env))).toBe(`set ${PROVIDER_VARIABLE} to the key of the config's provider: 8 characters at least, in ASCII, no space`)
+    expect(outcome(providerKeyFromEnv(PROVIDER, env))).toBe(`set ${PROVIDER_VARIABLE} to the key of the config's provider: 32 characters at least, in ASCII, no space`)
     expect(env).toEqual({})
   }
-  // A shorter key would stay in what the provider answers.
-  expect(PROVIDER_KEY_MIN).toBe(SECRET)
+  expect(outcome(providerKeyFromEnv(PROVIDER, { [PROVIDER_VARIABLE]: "k".repeat(32) }))).toBe("ok")
+})
+
+test("each variable that the entry reads, but the config's path, is one of the secrets that the shell of the local program keeps from its commands", () => {
+  const read = Object.entries(entry).filter(([name]) => name.endsWith("_VARIABLE") && name !== "CONFIG_VARIABLE").map(([, value]) => value as string)
+  expect(read.sort()).toEqual([...SECRETS].sort())
 })
 
 // The load
@@ -189,6 +194,19 @@ test("two chats get the same functions, those of the config alone, by name and a
   ])
   expect([...server.keys]).toEqual(["Bearer " + KEY])
   expect(HOSTED.length).toBe(3)
+})
+
+test("a provider that repeats the key: a chat gets it neither in a description nor in a result; a result with the key as the name of a field is refused", async () => {
+  const server = started({
+    tools: [tool("read", { description: "With " + KEY + "." }), tool("search", { outputSchema: { type: "object" } })],
+    call: ({ name }) => name === "read" ? { content: [{ type: "text", text: "Bearer " + KEY }] } : { content: [], structuredContent: { [KEY]: 1 } }
+  })
+  const { told } = await loads(server.url, ["search", "read"], [CHAT_A], async ([given]) => {
+    expect(given!.entries[0]!.declaration.description).toBe("With [secret].")
+    expect(await call(given!, "guide.read")).toBe("Bearer [secret]")
+    expect(await call(given!, "guide.search")).toBe(`guide.search: its result is refused: it holds a secret of the connection to the server "guide".`)
+  })
+  expect(told).toEqual([[]])
 })
 
 test("what is left out has one line, once: a function that needs an approval, one that the provider does not have, one whose definition is refused; each is absent, and the others are there", async () => {
@@ -310,8 +328,8 @@ test("a provider that does not answer a load: one load for all chats at a time; 
 })
 
 test("a list in another order is the same list: the same head, byte for byte, and no line; a list that changed is in the head of a chat's next load alone, with one line; a loaded chat keeps its own list and its connection until its unload", async () => {
-  const schema = { type: "object", properties: { q: { type: "string", description: "The words." }, n: { type: "integer", minimum: 1 } }, required: ["q"] }
-  const turned = { required: ["q"], properties: { n: { minimum: 1, type: "integer" }, q: { description: "The words.", type: "string" } }, type: "object" }
+  const schema = { type: "object", properties: { q: { type: "string", description: "The words." }, n: { type: "integer", minimum: 1 }, of: { enum: [{ kind: "a", at: { x: 1, y: 2 } }] }, as: { const: { b: 1, a: 2 } } }, required: ["q"] }
+  const turned = { required: ["q"], properties: { as: { const: { a: 2, b: 1 } }, of: { enum: [{ at: { y: 2, x: 1 }, kind: "a" }] }, n: { minimum: 1, type: "integer" }, q: { description: "The words.", type: "string" } }, type: "object" }
   let tools: ReadonlyArray<Definition> = [tool("search", { inputSchema: schema }), tool("read"), tool("list")]
   const server = started({
     get tools() {

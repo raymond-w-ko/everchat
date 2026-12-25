@@ -10,7 +10,7 @@ import { CHAT, HOSTED_LIMITS, load, TENANT, withMeta } from "@everchat/mcp"
 import { HOSTED_ANSWERS, httpTransport } from "@everchat/mcp/http"
 
 const EXAMPLE = path.join(import.meta.dir, "providerexample.ts")
-const KEY = "a-key-of-the-tests"
+const KEY = "a-key-of-the-tests-9b3e6f1d7c40a285"
 const CALLER = { turn: 1, program: 1, call: 2 }
 
 const start = (key: string | undefined, args: ReadonlyArray<string>) =>
@@ -89,7 +89,7 @@ test("the example provider: a request with no key or a wrong one gets 401; one o
 })
 
 test("the example provider does not start with no key, a short one, or arguments that it does not know", async () => {
-  for (const [key, args] of [[undefined, []], ["short", []], [KEY, ["--port"]], [KEY, ["--port", "65536"]], [KEY, ["4683"]]] as const) {
+  for (const [key, args] of [[undefined, []], ["k".repeat(31), []], [KEY, ["--port"]], [KEY, ["--port", "65536"]], [KEY, ["4683"]]] as const) {
     const proc = start(key, args)
     expect([await proc.exited, await new Response(proc.stdout).text(), await new Response(proc.stderr).text()]).toEqual([2, "", expect.stringMatching(/^usage: [^\n]*\n$/)])
   }

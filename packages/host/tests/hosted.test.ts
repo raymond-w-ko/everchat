@@ -287,7 +287,7 @@ const reply = (said: string) => [
 // `held(said).release()`.
 const REFUSED = "the refused message"
 const GATEWAY_KEY = "test-key"
-const PROVIDER_KEY = "the-key-of-the-provider"
+const PROVIDER_KEY = "the-key-of-the-provider-5d1c8e7f2a"
 const HELD = ["the held message", "the deleted chat's message", "the deleted tenant's message", "the rotation's message", "the restart's message", "the outage's message", "the deploy's message", "the crash's message"]
 const vendor = () => {
   const holds = new Map(HELD.map((said) => [`the answer to ${said}`, { arrived: Promise.withResolvers<void>(), released: Promise.withResolvers<void>(), came: false }]))

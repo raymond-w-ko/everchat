@@ -68,10 +68,10 @@ transport. No check of `just check` holds this rule: the reviews do (see
 
 **The load** (`load(servers, options)`): from a list of servers
 (`Server`: a name, a function that makes the SDK's transport, the settings
-`approval` and `tools`, and `marked`) to `Loaded`: `declarations` and
-`entries` (`Outside`: the core's `Entry` with the server, the tool's own
-name and its `_meta`) in one order, and every refusal (`Refused`: the server, the tool,
-a sentence). It never fails, and no server can stop it:
+`approval` and `tools`, `marked`, and `secrets`, see "The secrets") to
+`Loaded`: `declarations` and `entries` (`Outside`: the core's `Entry` with
+the server, the tool's own name and its `_meta`) in one order, and every
+refusal (`Refused`: the server, the tool, a sentence). It never fails, and no server can stop it:
 
 - each server loads under one time limit for its connection, every page
   of its list of tools and the checks of its definitions (`load`, 10,000
@@ -234,6 +234,19 @@ is not, beyond that.
 with fixed headers and no sign-in flow, behind a transport of EverChat's
 own. The local connectors use it, and a host uses it for its provider.
 
+- **One request, one answer, then closed.** Each request has an SDK's
+  transport of its own, so a reply can only be that of the POST that it came
+  back on. Its id must be the request's, in JSON and in a stream of events:
+  a reply for another request, or a second one in an answer of JSON, fails that
+  request alone ("its answer is not of this request alone") and reaches no
+  other. A stream ends at its first reply, and nothing after it is read. With
+  the reply, or with any other end (a fault, a time limit, an interruption, a
+  load that is given up, the connection's close), the POST is closed: in the
+  version 2026-07-28 that is also how a server hears that a request is
+  cancelled. So a server that never closes a stream holds none of the 256
+  requests that Bun sends at one time for a process. An answer that ends with no
+  result fails at once, and nothing asks for a stream again.
+
 - **The bytes of an answer are bounded while they are read** (`Answers`):
   past the bound nothing more is read, the server's stream is closed, and
   the request fails with the bound in its sentence. `call` is the bound of
@@ -250,23 +263,41 @@ own. The local connectors use it, and a host uses it for its provider.
   headers of such an answer are not read, also when the body is an error of
   the protocol. The error of a tool (`isError`) and an error of the protocol
   that come with the status 200 are no HTTP errors: their texts reach the
-  program, with the rule below.
-- **A header's value is taken out of what the server says**: of each text
-  and key of each message (a result, an error, a definition), before the
-  client sees it. In its place stands `TAKEN`, "[a header's value, taken
-  out]". It looks for each header's value of at least `SECRET` (8)
-  characters, and for the part after its scheme (`Bearer <key>`), but not
-  for the headers of `PLAIN`, which hold no key (`accept`, `content-type`,
-  `mcp-protocol-version`, `user-agent` and their like). Limits
-  that you meet: a value in another encoding, or cut in two, is not found;
-  another header's value that is no key (a date, a name) is taken out too; and a
-  key in the address is not looked for, so put a key in a header.
-- **A request ends with its answer.** An answer that ends with no result
-  fails at once, and nothing asks for a stream again. A request that is cut
-  (a time limit, an interruption, a load that is given up) closes its POST:
-  in the version 2026-07-28 that is how a server hears that it is cancelled.
+  program, with the secrets taken out ("The secrets", below).
 
 The tests, `http.test.ts`, run real servers on 127.0.0.1.
+
+## The secrets
+
+`secrets.ts` says the rule, and `client.ts` applies it ("The secrets" of its
+head comment). The caller says what is secret (`Server.secrets`); nothing is
+guessed from a length or from a header's name. A host gives its provider's key,
+which has 32 characters at least; the local program gives each value that a
+header of the config takes from a variable, whatever its length, with the
+parts of a cookie and of an `authorization` (`packages/local/src/config.ts`).
+
+- **In a text, a secret is taken out**, and `TAKEN`, "[secret]", stands in its
+  place: in the text of a result, in each text of a structured result, in the
+  text of an error, and in the descriptions and the defaults of a definition.
+- **Where it cannot be taken out, the definition or the result is refused**, by
+  a sentence that does not hold it: in a key of an object, in a number, a
+  boolean or null, and in what a check of a schema uses (a name, a member of an
+  `enum`). A secret of fewer than `SHORT` (8) characters is taken out nowhere: a
+  text that holds one is refused. So a connector whose header takes a value such
+  as `1` from a variable has nearly every result refused: write such a value in
+  the config's text, and take only the key from a variable.
+- **The protocol is read as the server sent it.** Nothing is taken out before
+  the client has read the message, so a secret that is a word of the protocol
+  hides no mark of an approval (`MARK`) and renames no key. A keyword of a schema
+  is the protocol's, and does not count as a secret.
+
+The limits that stay. A secret is found only as it was given, so these are not
+found: one in another encoding (base64, percent escapes, or JSON inside a text
+when the secret has a quote or a backslash), one that is cut in two or in
+another letter case, and one that is a number of more than 17 digits inside a
+longer number. And these are not secrets of the local program: a value that the
+config's file holds itself, and a key in the `url`. `Outside.meta` is the
+definition's `_meta` as the server sent it: show it to no model.
 
 ## The form of a schema
 

@@ -19,6 +19,8 @@
 //
 //   EVERCHAT_PROVIDER_KEY=<a key> just provider-example [--port <n>]
 //
+// The key has 32 characters or more: `openssl rand -hex 32` makes one.
+//
 // It listens on 127.0.0.1 only, on port 4683 with no `--port` (0: any free
 // port), and serves until a SIGTERM or a SIGINT (Ctrl+C). Its first line on the
 // standard output is its address. Then it writes one line for each call: the
@@ -36,7 +38,7 @@ import { createMcpHandler, fromJsonSchema, McpServer, type ServerContext } from 
 import { createHash, timingSafeEqual } from "node:crypto"
 
 const KEY = "EVERCHAT_PROVIDER_KEY"
-const USAGE = `usage: ${KEY}=<8 characters or more> bun tools/providerexample.ts [--port <n>]  (0: any free port)`
+const USAGE = `usage: ${KEY}=<32 characters or more> bun tools/providerexample.ts [--port <n>]  (0: any free port)`
 const HOST = "127.0.0.1"
 const PORT = 4683
 
@@ -147,7 +149,7 @@ const serve = (key: string, port: number) => {
 const main = (args: ReadonlyArray<string>) => {
   const key = process.env[KEY] ?? ""
   const given = args.length === 0 ? String(PORT) : args.length === 2 && args[0] === "--port" ? args[1]! : ""
-  if (key.length < 8 || !/^\d{1,5}$/.test(given) || Number(given) > 65_535) {
+  if (key.length < 32 || !/^\d{1,5}$/.test(given) || Number(given) > 65_535) {
     console.error(USAGE)
     process.exit(2)
   }

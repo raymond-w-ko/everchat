@@ -198,7 +198,7 @@ deletes it from its environment:
 | `EVERCHAT_MARIADB_USER`, `EVERCHAT_MARIADB_PASSWORD` | the store's user. Not needed with `login` |
 | `EVERCHAT_HOST_SECRET` | the secret that signs the tokens, in hexadecimal digits, 32 bytes at least (`openssl rand -hex 32`). The backend has the same one |
 | `EVERCHAT_GATEWAY_URL`, `EVERCHAT_GATEWAY_KEY` | the address for the models, and its key |
-| `EVERCHAT_PROVIDER_KEY` | the key of the `provider`, 8 characters at least ([section 9](#9-functions-of-your-own)). Not needed with none |
+| `EVERCHAT_PROVIDER_KEY` | the key of the `provider`, 32 characters at least (`openssl rand -hex 32`; [section 9](#9-functions-of-your-own)). Not needed with none |
 
 All but the user's name are secrets, the address for the models too: keep them
 where your system keeps secrets. To try the host on one machine, write them with
@@ -470,11 +470,13 @@ few made-up texts. Start it next to a host on one machine, and copy it for your 
   tool of the service, and cannot call it. So a new tool there does nothing until
   you name it here and start the host again. Begin with functions that only read.
 
-The key is a secret that you make, such as `openssl rand -hex 32`. The host reads it
-from `EVERCHAT_PROVIDER_KEY` and sends it as the bearer token of each request; the
-service refuses a request without it. Put no key in `url`: the host takes the key out
-of what the service answers, but only the one from the variable. On ECS it is one more
-entry of `secrets` ([section 7](#7-on-amazon-ecs)):
+The key is a secret that you make: 32 characters at least, in ASCII, with no space.
+`openssl rand -hex 32` makes one. The host reads it from `EVERCHAT_PROVIDER_KEY` and
+sends it as the bearer token of each request; the service refuses a request without it.
+Put no key in `url`: the host takes the key out of what the service answers, but only
+the one from the variable. A result that holds the key where it cannot be taken out,
+such as in the name of a field, is refused. On ECS it is one more entry of `secrets`
+([section 7](#7-on-amazon-ecs)):
 
 ```json
 { "name": "EVERCHAT_PROVIDER_KEY", "valueFrom": "<ARN>" }

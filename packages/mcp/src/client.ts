@@ -146,6 +146,18 @@
 //   a `Shortened` is never a failure. A list of faults stops once it is
 //   past `max` characters, and its closing part gives the count of all.
 // - Nothing here writes the store: the call's row is calls.ts's.
+//
+// The secrets (`Server.secrets`)
+// ------------------------------
+//
+// What the caller sends a server and nobody else may read (secrets.ts). It
+// is taken out here, at each place where a text of the server's goes on, and
+// not on the way in: so the protocol's own keys and marks (`MARK`) are read
+// as the server sent them. The places: a definition's name, description and
+// schemas, the text or the structured content of a result, the text of an
+// error, and the name of a tool in a refusal. Where it cannot be taken out (in
+// a key, a number, a name, a member of an `enum`; or a short one), the
+// definition or the result is refused, with a sentence that does not hold it.
 
 import { compile, lit, map, obj, opt, str, unknown, type Validator } from "@earendil-works/pi-schema"
 import { type Caller, type Declaration, type Entry, FUNCTION_NAME_MAX, FunctionError, type JsonSchema, refusals, Shortened } from "@everchat/core/functions"
@@ -155,6 +167,7 @@ import { globalOf } from "@everchat/core/head"
 import { type CallToolResult, Client, type JsonSchemaValidator, type jsonSchemaValidator, ProtocolError, SdkError, SdkErrorCode, type Transport, UnsupportedProtocolVersionError } from "@modelcontextprotocol/client"
 import { Effect, type Scope } from "effect"
 import { HttpError } from "./http.ts"
+import { HELD, type Secrets, secretsOf } from "./secrets.ts"
 
 // The version of the protocol that the client pins.
 export const VERSION = "2026-07-28"
@@ -171,13 +184,16 @@ export type Setting = "auto" | "ask" | "deny"
 // each of its tools, `tools` the setting of one tool by its own name, which
 // wins; with neither, a tool is `auto`. `marked`: the server's definitions
 // may mark a tool that needs approval (`MARK`); a hosted provider sets it,
-// the local connectors do not.
+// the local connectors do not. `secrets`: what the caller sends the server
+// and nobody else may read, such as its key (secrets.ts); with none, nothing
+// is looked for.
 export interface Server {
   readonly name: string
   readonly transport: () => Transport
   readonly approval?: Setting
   readonly tools?: Readonly<Record<string, Setting>>
   readonly marked?: boolean
+  readonly secrets?: ReadonlyArray<string>
 }
 
 // The key of a definition's `_meta` that marks a tool that needs a
@@ -196,7 +212,8 @@ export type Meta = Readonly<Record<string, unknown>>
 // own name, the `_meta` object of its definition (or undefined), and the
 // forms of its schemas that its checks use ("The form of a schema").
 // `carrying` gives the entry's `run` with values for each call's `_meta`
-// (`withMeta`); `run` itself sends none.
+// (`withMeta`); `run` itself sends none. `meta` is as the server sent it: a
+// secret in it stays, so it goes to no model and no log.
 export interface Outside extends Entry {
   readonly server: string
   readonly tool: string
@@ -525,6 +542,10 @@ const KEPT: ReadonlyArray<readonly [string, Kind]> = [
   ["then", "schema"],
   ["else", "schema"]
 ]
+
+// The keys of a shown schema that are the protocol's own words, not the
+// server's: those of KEPT, and the annotations (`annotate`).
+const WORDS: ReadonlySet<string> = new Set([...KEPT.map(([keyword]) => keyword), "description", "default", "format", "pattern", "uniqueItems", "deprecated"])
 
 // The keywords that are left out though a schema asserts them, and the
 // places where leaving one out could refuse a value that the schema takes.
@@ -1266,8 +1287,8 @@ const said = (cause: unknown): string => {
 // Why a call failed, as a sentence with the SDK's or the server's text.
 // `gone`: the client has no transport now (the SDK's own error for a call
 // on a closed connection is a plain `Error`).
-const failure = (name: string, server: string, limits: Limits, cause: unknown, gone: boolean): FunctionError => {
-  const text = quoted(said(cause), limits)
+const failure = (name: string, server: string, limits: Limits, secrets: Secrets, cause: unknown, gone: boolean): FunctionError => {
+  const text = quoted(secrets.text(said(cause)) ?? HELD, limits)
   if (gone) return new FunctionError({ message: `${name}: the server "${server}" is not connected (${text}).` })
   if (cause instanceof SdkError) {
     if (cause.code === SdkErrorCode.RequestTimeout) return new FunctionError({ message: `${name}: no answer in ${limits.call} ms (${text}).` })
@@ -1338,6 +1359,19 @@ export const resultOf = (
     return text.length > limits.max ? new Shortened(text, givenOf(call, text, limits.max)) : value
   })
 
+// What a program may get of a result, with the secrets taken out: its text,
+// or its structured content when the definition has an output schema.
+// Undefined when it holds a secret that cannot be taken out: it is refused.
+const without = (result: CallToolResult, shaped: boolean, secrets: Secrets): CallToolResult | undefined => {
+  if (shaped && result.isError !== true) {
+    if (result.structuredContent === undefined) return result
+    const at = [result.structuredContent]
+    return secrets.clean(at) ? { ...result, structuredContent: at[0] } : undefined
+  }
+  const text = secrets.text(textOf(result))
+  return text === undefined ? undefined : { ...result, content: [{ type: "text", text }] }
+}
+
 // The `run` of an entry, for the values of its calls' `_meta` (none when
 // undefined): the check of the arguments, the call, the check of the
 // result, each against its form.
@@ -1347,7 +1381,8 @@ const runOf = (
   tool: string,
   declaration: Declaration,
   forms: Forms,
-  limits: Limits
+  limits: Limits,
+  secrets: Secrets
 ) => {
   const name = declaration.name
   return (meta: Meta | undefined) => (args: ReadonlyArray<unknown>, caller: Caller): Effect.Effect<unknown, FunctionError> =>
@@ -1373,16 +1408,20 @@ const runOf = (
             signal,
             toolDefinition: { name: tool, inputSchema: { type: "object" } }
           }),
-        catch: (cause) => failure(name, server, limits, cause, client.transport === undefined)
+        catch: (cause) => failure(name, server, limits, secrets, cause, client.transport === undefined)
       }).pipe(
         // The SDK's limit is of one request, and it may send a call again:
         // this one is of the whole call. The sentence is the same.
         Effect.timeoutOrElse({
           duration: limits.call,
-          orElse: () => Effect.fail(failure(name, server, limits, new SdkError(SdkErrorCode.RequestTimeout, "Request timed out"), false))
+          orElse: () => Effect.fail(failure(name, server, limits, secrets, new SdkError(SdkErrorCode.RequestTimeout, "Request timed out"), false))
         })
       )
-      return yield* resultOf(name, server, forms.output, result, caller.call, limits)
+      const clean = without(result, forms.output !== undefined, secrets)
+      if (clean === undefined) {
+        return yield* new FunctionError({ message: `${name}: its result is refused: it holds a secret of the connection to the server "${server}".` })
+      }
+      return yield* resultOf(name, server, forms.output, clean, caller.call, limits)
     })
 }
 
@@ -1413,6 +1452,7 @@ const checked = (
   Effect.gen(function*() {
     const refused: Array<Refused> = []
     const candidates: Array<Candidate> = []
+    const secrets = secretsOf(server.secrets ?? [])
     let given: Array<{ readonly definition: unknown; readonly name: string }>
     const times = new Map<string, number>()
     try {
@@ -1430,7 +1470,7 @@ const checked = (
     }
     for (const { definition, name } of given.slice(0, most)) {
       yield* Effect.yieldNow
-      const tool = shown(name)
+      const tool = shown(secrets.text(name) ?? HELD)
       const refuse = (reason: string) => refused.push({ server: server.name, ...(tool === undefined ? {} : { tool }), reason })
       try {
         const setting = settingOf(server, name)
@@ -1441,10 +1481,23 @@ const checked = (
         }
         const forms = fault(definition)
         if (typeof forms === "string") {
-          refuse(forms)
+          refuse(secrets.text(forms) ?? HELD)
           continue
         }
         const one = definition as Definition
+        // The secrets, in all that the declaration takes. In the form they
+        // refuse the tool: a check against a value that was changed would be
+        // another check. So in the shown schemas only the annotations are
+        // left to clean.
+        const description = secrets.text(one.description ?? "")
+        const schemas = [forms.input, forms.output].filter((one) => one !== undefined)
+        if (
+          description === undefined || secrets.holds(name, WORDS) ||
+          schemas.some(({ form, shown }) => secrets.holds(form, WORDS) || !secrets.clean([shown], WORDS))
+        ) {
+          refuse("It holds a secret of the connection where it cannot be taken out.")
+          continue
+        }
         // `ask`, or a marked server's mark of the tool: a yes before each
         // call. `_meta` is an object here, or undefined (`fault`).
         const approval = setting === "ask" ||
@@ -1452,7 +1505,7 @@ const checked = (
         // The shown schemas (H1): nothing reads the server's schemas again.
         const declaration: Declaration = {
           name: server.name + "." + toCodemodeIdentifier(name),
-          description: one.description ?? "",
+          description,
           inputSchema: forms.input.shown as JsonSchema,
           ...(forms.output === undefined ? {} : { outputSchema: forms.output.shown as JsonSchema })
         }
@@ -1460,7 +1513,7 @@ const checked = (
           refuse(`Its function's name "${shown(declaration.name)}" has ${declaration.name.length} characters, and at most ${NAME_MAX} fit.`)
           continue
         }
-        const run = runOf(client, server.name, name, declaration, forms, limits)
+        const run = runOf(client, server.name, name, declaration, forms, limits, secrets)
         // The declaration is rendered here, in the step, within H4.
         const own = refusals([declaration])
         const size = renderDeclarations({ globals: [{ ...globalOf(declaration), execute: () => undefined }] }).length

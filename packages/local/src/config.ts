@@ -63,6 +63,14 @@
 // when the file is read, and nothing that EverChat starts gets it, so its
 // `${...}` is a fault, set or not, and is not replaced.
 //
+// A value that a header takes from a variable is a secret of its server
+// (`secrets`), whatever its length: the client keeps it out of what the server
+// answers (secrets.ts of `@everchat/mcp`). So are the parts of such a value
+// where a header has parts: in a `cookie`, the value of each cookie; in an
+// `authorization` or a `proxy-authorization`, what follows the scheme, and the
+// value of each parameter. A text that the file itself holds is none, and
+// neither is a variable of the `url`.
+//
 // A fault stops the start: a file that cannot be read, a link to no file,
 // that is not JSON or not one object, a field of a wrong type or out of its
 // bounds (an empty `command` too), an unknown field, an unset variable or the
@@ -118,6 +126,9 @@ export interface HttpServer extends Common {
   readonly kind: "http"
   readonly url: string
   readonly headers: Readonly<Record<string, string>>
+  // What the headers took from the environment, with its parts: no text of
+  // the server may carry one further.
+  readonly secrets: ReadonlyArray<string>
 }
 
 export type Server = StdioServer | HttpServer
@@ -257,9 +268,14 @@ const format = SchemaIssue.makeFormatterStandardSchemaV1({
 const line = (path: ReadonlyArray<PropertyKey>, what: string) => (path.length === 0 ? what : pathOf(path) + ": " + what)
 
 // Each text with its variables replaced, or the faults of its variables:
-// each unset one, and the gateway's key, which is never replaced.
-const replace = (text: string, env: Readonly<Record<string, string | undefined>>): { readonly text: string; readonly wrong: ReadonlyArray<string> } => {
+// each unset one, and the gateway's key, which is never replaced. `used`: the
+// values that were put in.
+const replace = (
+  text: string,
+  env: Readonly<Record<string, string | undefined>>
+): { readonly text: string; readonly wrong: ReadonlyArray<string>; readonly used: ReadonlyArray<string> } => {
   const wrong: Array<string> = []
+  const used: Array<string> = []
   const replaced = text.replace(VARIABLE, (whole, name: string) => {
     const value = name === KEY_VARIABLE ? undefined : Object.hasOwn(env, name) ? env[name] : undefined
     if (value === undefined) {
@@ -269,9 +285,32 @@ const replace = (text: string, env: Readonly<Record<string, string | undefined>>
       if (!wrong.includes(what)) wrong.push(what)
       return whole
     }
+    used.push(value)
     return value
   })
-  return { text: replaced, wrong }
+  return { text: replaced, wrong, used }
+}
+
+// The secrets in `value`, which the header `name` took from a variable: the
+// value, and its parts (the head comment). A value of an `authorization` that
+// is one token (the RFC 9110's token68, which may end with `=`) has no
+// parameters.
+const secretsIn = (name: string, value: string): ReadonlyArray<string> => {
+  const unquoted = (text: string) => /^".*"$/s.test(text) ? text.slice(1, -1).replace(/\\(.)/gs, "$1") : text
+  const parts = [value]
+  switch (name.toLowerCase()) {
+    case "cookie":
+      for (const one of value.split(";")) parts.push(unquoted(one.slice(one.indexOf("=") + 1).trim()))
+      break
+    case "authorization":
+    case "proxy-authorization": {
+      const rest = value.trim().replace(/^[^\s=,"]+\s+/, "")
+      parts.push(rest, unquoted(rest))
+      if (/^[A-Za-z0-9\-._~+/]+=*$/.test(rest)) break
+      for (const [, one] of rest.matchAll(/=\s*("(?:[^"\\]|\\.)*"|[^\s,"]+)/g)) parts.push(unquoted(one!))
+    }
+  }
+  return parts.map((one) => one.trim()).filter((one) => one !== "")
 }
 
 type Decoded = typeof SettingsSchema.Type
@@ -280,15 +319,16 @@ type DecodedServer = typeof ServerSchema.Type
 // The servers with their texts replaced, sorted by name, or the faults.
 const servers = (decoded: Decoded["servers"], env: Readonly<Record<string, string | undefined>>): { readonly servers: ReadonlyArray<Server>; readonly faults: ReadonlyArray<string> } => {
   const faults: Array<string> = []
-  const text = (path: ReadonlyArray<PropertyKey>, value: string) => {
-    const { text: replaced, wrong } = replace(value, env)
+  const text = (path: ReadonlyArray<PropertyKey>, value: string, use: (used: string) => void = () => {}) => {
+    const { text: replaced, wrong, used } = replace(value, env)
     for (const what of wrong) faults.push(line(path, what))
+    used.forEach(use)
     return replaced
   }
   // A null prototype, so that a key such as `__proto__` is a key.
-  const texts = (path: ReadonlyArray<PropertyKey>, values: Readonly<Record<string, string>> | undefined) => {
+  const texts = (path: ReadonlyArray<PropertyKey>, values: Readonly<Record<string, string>> | undefined, use: (key: string, used: string) => void = () => {}) => {
     const out: Record<string, string> = Object.create(null)
-    for (const [key, value] of Object.entries(values ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) out[key] = text([...path, key], value)
+    for (const [key, value] of Object.entries(values ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) out[key] = text([...path, key], value, (used) => use(key, used))
     return out
   }
   const one = (name: string, server: DecodedServer): Server => {
@@ -299,7 +339,9 @@ const servers = (decoded: Decoded["servers"], env: Readonly<Record<string, strin
       const url = text([...at, "url"], server.url)
       // An address with an unset variable is not looked at: its fault is said.
       if (faults.length === before && !isHttp(url)) faults.push(line([...at, "url"], "Expected an http: or https: address"))
-      return { kind: "http", ...common, url, headers: texts([...at, "headers"], server.headers) }
+      const secrets = new Set<string>()
+      const headers = texts([...at, "headers"], server.headers, (key, used) => secretsIn(key, used).forEach((one) => secrets.add(one)))
+      return { kind: "http", ...common, url, headers, secrets: [...secrets] }
     }
     return {
       kind: "stdio",
