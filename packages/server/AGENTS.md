@@ -106,8 +106,9 @@ Bun hold more than `body` of a frame.
 - The server's own answers are not the host's requests: Effect's Bun server
   answers `CONNECT` with `501` before the host's handler, and Bun a head
   that it cannot parse (a method name that it does not know, lowercase too:
-  the connection closes with no answer; a tab or a space in the target:
-  `505`; `*` or a target that starts with a backslash: `400`). No place, no
+  Bun 1.4, the container image's, closes the connection with no answer, and
+  Bun 1.5 answers `501`; a tab or a space in the target: `505`; `*` or a
+  target that starts with a backslash: `400`). No place, no
   check and no line of the gate's log, at any load. "Every other method" of
   the routes is every method that the server gives the handler.
 

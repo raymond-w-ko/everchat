@@ -835,8 +835,8 @@ D). Each number is a limit of section 8.
    **The server's own answers are not requests of the host** (lead, ec-5tdje, 2). Effect's
    Bun server answers `CONNECT` with `501` before the host's handler; Bun answers a tab or
    a space in the target with `505`, `*` or a target that starts with a backslash with
-   `400`, and ends the connection with no answer for a method's name that it cannot parse
-   (`FOO`, `get`). Bun answers an HTTP/1.1 request with no `Host` with `400` too, on
+   `400`; for a method's name that it cannot parse (`FOO`, `get`), Bun 1.4 ends the
+   connection with no answer, and Bun 1.5 answers `501`. Bun answers an HTTP/1.1 request with no `Host` with `400` too, on
    every route and on no route, before the host's handler: so with the local command's
    `authority` such a request gets the server's `400`, not the gate's `403` (section 7;
    the probe of

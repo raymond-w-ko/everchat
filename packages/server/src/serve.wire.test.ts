@@ -521,7 +521,7 @@ test("`CONNECT` is the server's own: authority-form and origin-form on each rout
 }, 15_000)
 
 // (d)
-test("a head that Bun cannot parse is Bun's own, on a route's path too: a method name that it does not know (`FOO`, `get`, `PRI`) closes the connection with no answer; a tab or a space in the target gets `505`; `*` and a target that starts with a backslash get `400`; no line of the gate's log and no read", async () => {
+test("a head that Bun cannot parse is Bun's own, on a route's path too: a method name that it does not know (`FOO`, `get`, `PRI`) closes the connection with no answer (Bun 1.4) or gets `501` (Bun 1.5); a tab or a space in the target gets `505`; `*` and a target that starts with a backslash get `400`; no line of the gate's log and no read", async () => {
   const s = await served()
   try {
     const good = await s.token(TENANT_A, [s.a1])
@@ -529,8 +529,9 @@ test("a head that Bun cannot parse is Bun's own, on a route's path too: a method
     const from = lines.length
     for (const method of ["FOO", "get", "PRI"]) {
       const got = await exchange(s.port, method, `/v1/chats/${a}`, { authorization: "Bearer " + good })
-      expect([method, got.status]).toEqual([method, null])
-      // The server's close, seen within 1 s of the write (ec-5tdje: 0 to 1 ms).
+      // Bun 1.4 closes with no answer, Bun 1.5 answers. Both are right here.
+      expect([method, got.status === null || got.status === 501 ? "Bun's own" : got.status]).toEqual([method, "Bun's own"])
+      // The answer or the server's close, seen within 1 s of the write (ec-5tdje: 0 to 1 ms).
       expect([method, got.ms < 1_000]).toEqual([method, true])
     }
     for (const [target, status] of [[`/v1/chats/\t${a}`, 505], [`/v1/chats/ ${a}`, 505], ["*", 400], [`\\v1/chats/${a}`, 400]] as const) {
