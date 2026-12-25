@@ -227,6 +227,47 @@ test("a header that cannot be sent, and an address where no server is: refused w
   expect(bad.log + gone.log).not.toContain(KEY)
 })
 
+// The codes are Bun's, as 1.4.5 and 1.5.0 give them; a real certificate of a
+// private authority, and one of another name: packages/host/tests/hosted.test.ts.
+test("a request with no answer says why, for a name that cannot be found and each fault of the certificate, at a load and at a call; any other fault is no answer; no text of Bun's error", async () => {
+  const untrusted = "the server's certificate is of no authority that this process trusts"
+  const real = globalThis.fetch
+  const server = serve({})
+  try {
+    for (
+      const [code, why] of [
+        ["ENOTFOUND", "the name of the server's host cannot be found"],
+        ["EAI_AGAIN", "the name of the server's host cannot be found"],
+        ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", untrusted],
+        ["SELF_SIGNED_CERT_IN_CHAIN", untrusted],
+        ["DEPTH_ZERO_SELF_SIGNED_CERT", untrusted],
+        ["ERR_TLS_CERT_ALTNAME_INVALID", "the server's certificate names another host"],
+        ["CERT_HAS_EXPIRED", "the server's certificate has expired"],
+        ["CERT_NOT_YET_VALID", "the server's certificate is not valid yet"],
+        ["ECONNREFUSED", "the request got no answer"],
+        [undefined, "the request got no answer"]
+      ] as const
+    ) {
+      const failing = Object.assign(async () => {
+        throw Object.assign(new TypeError("Bun's text, with " + KEY), { code })
+      }, { preconnect: real.preconnect })
+      globalThis.fetch = failing
+      const { got, log } = await inside(server.url, {})
+      expect(got.refused).toEqual([{ server: "s", reason: `It did not connect: ${why}.` }])
+      expect(log).not.toContain("Bun's text")
+      globalThis.fetch = real
+      await inside(server.url, {}, async (_got, entry) => {
+        globalThis.fetch = failing
+        expect(await run(entry)).toEqual({ error: `s.go: the call failed (${why}).` })
+        globalThis.fetch = real
+      })
+    }
+  } finally {
+    globalThis.fetch = real
+    await server.stop()
+  }
+})
+
 test("a result that repeats the key has it taken out of its texts: of a text, of a structured value at any depth, of an error of a tool and of the protocol", async () => {
   const output = { type: "object", properties: { deep: { type: "array" } } }
   let answer: (message: Message, header: string) => Response = () => new Response()

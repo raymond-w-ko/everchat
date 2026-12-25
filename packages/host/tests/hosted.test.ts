@@ -139,8 +139,12 @@
 //   never comes to the provider.
 // - The example killed under a host that serves, and started again at its
 //   port: meanwhile each message gets its one reply, the fault in the program's
-//   result, also in a chat of another tenant that loads then; after, the same
+//   result and in the rows that the guide's statement gives, also in a chat of
+//   another tenant that loads then; after, the same
 //   chats call it with no restart.
+// - A provider with a certificate of a private authority: refused by a line
+//   that says so, and called once `NODE_EXTRA_CA_CERTS` names the authority's
+//   file; a certificate that names another host is refused by its own line.
 // - A call of a provider in flight when its host ends, by SIGTERM and by
 //   SIGKILL: the provider hears the end of the request; the next host goes on
 //   with the turn and does not send the call again; the model reads that the
@@ -207,6 +211,7 @@ const HELD_ENTRY = path.join(import.meta.dir, "held.ts")
 const QUICK_ENTRY = path.join(import.meta.dir, "quick.ts")
 // The repository's example of a provider.
 const EXAMPLE = path.join(import.meta.dir, "../../../tools/providerexample.ts")
+const GUIDE = path.join(import.meta.dir, "../../../docs/deploy.md")
 const ROTATED_ENTRY = path.join(import.meta.dir, "rotated.ts")
 
 // The administrator's files, and the tables whose rows are of a chat.
@@ -541,8 +546,8 @@ for (const server of PATHS) {
       Effect.runPromise(Effect.orDie(makeToken(Redacted.make(SECRET), { tenant, chats: [...chats], exp: Math.floor(Date.now() / 1000) + 600 })))
 
     // The entry `entry` as a process on the place, with `config`, a file's
-    // path or the text of its variable: its standard output and its standard error as they come (`reading`).
-    const launch = (at: Place, config: string | { readonly json: string }, entry: string) => {
+    // path or the text of its variable, and the variables `env` more: its standard output and its standard error as they come (`reading`).
+    const launch = (at: Place, config: string | { readonly json: string }, entry: string, env: Record<string, string> = {}) => {
       // The kernel kills the host when this process dies, by SIGKILL too,
       // as `@everchat/mariadb/testing` does for a server (`setpriv`): no
       // host outlives its test.
@@ -561,6 +566,7 @@ for (const server of PATHS) {
           EVERCHAT_MARIADB_USER: USER,
           EVERCHAT_MARIADB_PASSWORD: PASSWORD,
           EVERCHAT_HOST_SECRET: SECRET_HEX,
+          ...env,
           ...(typeof config === "string" ? {} : { EVERCHAT_HOST_CONFIG: config.json })
         }
       })
@@ -577,8 +583,8 @@ for (const server of PATHS) {
     // none; `told(line)`, its standard error once it holds `line`. In the
     // host, `err` is all of its standard error, at the stream's end, and
     // `exited` its code.
-    const begin = (at: Place, config: string | { readonly json: string } = at.config, entry = ENTRY) => {
-      const { proc, out, err } = launch(at, config, entry)
+    const begin = (at: Place, config: string | { readonly json: string } = at.config, entry = ENTRY, env: Record<string, string> = {}) => {
+      const { proc, out, err } = launch(at, config, entry, env)
       // The first line of the standard output, or all of it at its end:
       // the entry prints one line there, or none.
       const ready = out.seen("\n").then((first) => {
@@ -587,7 +593,7 @@ for (const server of PATHS) {
       })
       return { proc, told: err.seen, ready }
     }
-    const host = (at: Place, config: string | { readonly json: string } = at.config, entry = ENTRY) => begin(at, config, entry).ready
+    const host = (at: Place, config: string | { readonly json: string } = at.config, entry = ENTRY, env: Record<string, string> = {}) => begin(at, config, entry, env).ready
     type Host = Awaited<ReturnType<typeof host>>
 
     // The end of a host that did not start: its code and what it printed.
@@ -946,6 +952,11 @@ for (const server of PATHS) {
       expect(await answered(h, a, chats[0][1], HELP, "key-2", 6)).toEqual(failed)
       expect(await answered(h, b, chats[1][1], HELP, "key-1")).toEqual(failed)
       expect(await healthOf(h.address!)).toEqual([200, { status: "serving" }])
+      // The guide's statement of the calls that failed, as it is written.
+      const statement = /```sh\nmariadb acme_dev -e "\n(select [^"]*everchat_call[^"]*)"\n```/.exec(fs.readFileSync(GUIDE, "utf8"))![1]!
+      const rows = (await one().query(`use ${at.name}; ${statement}`)).trim().split("\n").map((row) => row.split("\t").slice(1))
+      const hexOf = (chat: string) => chat.replaceAll("-", "").toUpperCase()
+      expect(rows).toEqual([b, a].map((chat) => [hexOf(chat), "guide.search", "guide.search: the call failed (the request got no answer)."]))
       expect([a, b].map((chat) => fake!.asked.filter((one) => one.chat === chat).length)).toEqual([5, 2])
 
       const back = await example(port)
@@ -957,6 +968,35 @@ for (const server of PATHS) {
       expect((await back.all).trimEnd().split("\n").slice(1)).toEqual(
         ([[tenantA, a], [tenantB, b]] as const).flatMap(([tenant, chat]) => ["search", "read"].map((name) => `function=${name} tenant=${tenant} chat=${chat}`))
       )
+    }, SLOW)
+
+    test("a provider over TLS with a certificate of a private authority: the host's line says that it is not trusted; with the authority's file in NODE_EXTRA_CA_CERTS the chat calls it; a certificate for another host is refused by its own line", async () => {
+      const own = authority("the authority of the provider")
+      const at = await place()
+      const file = path.join(at.root, "tools-ca.pem")
+      fs.writeFileSync(file, own.ca)
+      const env = { NODE_EXTRA_CA_CERTS: file }
+      const tenant = crypto.randomUUID()
+      const chats = await chatsOf(at, tenant, 3)
+      const auth = await token(tenant, chats)
+      const asked = async (tls: { cert: string; key: string }, chat: string, env: Record<string, string>) => {
+        const provider = provide({ tools: [tool("search"), tool("read")], tls })
+        open.push(provider.stop)
+        const config = changed(at, "provider-tls", (config) => {
+          config.provider = { name: "guide", url: provider.url, functions: ["search", "read"] }
+        })
+        const h = await host(at, config, ENTRY, env)
+        const log = await answered(h, chat, auth, PROVIDED, "key-1")
+        expect(await stop(h, "SIGTERM")).toBe(130)
+        return { calls: provider.calls.length, echo: log[2]![1], err: await h.err }
+      }
+      const good = own.server("localhost")
+      const none = `the provider \\"guide\\" gave no function: It did not connect: the server's certificate `
+      const untrusted = await asked(good, chats[0]!, {})
+      expect([untrusted.calls, untrusted.err]).toEqual([0, expect.stringContaining(none + "is of no authority that this process trusts.")])
+      expect(await asked(good, chats[1]!, env)).toEqual({ calls: 2, echo: "done; done", err: "" })
+      const other = await asked(own.server("elsewhere.test"), chats[2]!, env)
+      expect([other.calls, other.err]).toEqual([0, expect.stringContaining(none + "names another host.")])
     }, SLOW)
 
     for (const signal of ["SIGTERM", "SIGKILL"] as const) {

@@ -231,6 +231,13 @@ test("what is left out has one line, once: a function that needs an approval, on
   expect(got.told).toEqual([lines, [], [changed + `new: "search"`], [changed + `gone: "search" (The provider does not have it.)`]])
 })
 
+test("what needs an approval says it by the mark of EverChat alone: MCP's own notes of a tool are not read, so a function that says it destroys is in the list when the config names it", async () => {
+  const annotations = { destructiveHint: true, readOnlyHint: false }
+  const server = started({ tools: [tool("drop", { annotations }), tool("wipe", { annotations, _meta: { [MARK]: true } })] })
+  const got = await loads(server.url, ["drop", "wipe"], [CHAT_A])
+  expect([got.names, got.absent]).toEqual([[["guide.drop"]], [["guide.wipe"]]])
+})
+
 test("a provider that refuses the key, or that is not there: the load gives no function and one line, with the status at most and no key; every function of the config is absent", async () => {
   const server = started({ tools: [tool("search")], front: (request) => new Response(request.headers.get("authorization"), { status: 401 }) })
   const refused = await loads(server.url, ["search", "read"], [CHAT_A, CHAT_B])

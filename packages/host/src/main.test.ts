@@ -17,7 +17,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { Credentials, NAME_MAX } from "@everchat/mariadb/config"
 import { TABLES } from "@everchat/mariadb/tables"
-import { DEFAULTS, HOSTED_LIMITS, NAME_MAX as FUNCTION_MAX, VERSION } from "@everchat/mcp"
+import { DEFAULTS, HOSTED_LIMITS, MARK, NAME_MAX as FUNCTION_MAX, VERSION } from "@everchat/mcp"
 import { HOSTED_ANSWERS } from "@everchat/mcp/http"
 import {
   addressOf,
@@ -279,6 +279,39 @@ test("the guide of a deployment, functions of your own: its example of the provi
     [HOSTED_ANSWERS.call / mib],
     [CALLS.chat, CALLS.tenant, CALLS.process]
   ])
+  // Its trials in a container: on the machine's own network for a provider at
+  // 127.0.0.1, and with the file of an authority that is mounted.
+  const runs = [...section.matchAll(/```sh\n(docker run [\s\S]*?)```/g)].map((block) => block[1]!)
+  expect(runs.map((one) => [one.includes("--network host"), one.includes("--publish")])).toEqual([[true, false], [false, true]])
+  expect(runs[1]).toContain(`:${/NODE_EXTRA_CA_CERTS=(\S+)/.exec(runs[1]!)![1]}:ro"`)
+  expect(section).toContain(`"${MARK}": true`)
+  expect(new Set(["guide", "my-guide"].map((name) => outcome(decodeHosted({ ...whole, provider: { ...whole.provider, name } })) === "ok"))).toEqual(new Set([true, false]))
+})
+
+test("the guide of a deployment: BUN_CONFIG_MAX_HTTP_REQUESTS sets how many requests Bun sends at one time, 256 with none", async () => {
+  expect(fs.readFileSync(path.join(import.meta.dir, "../../../docs/deploy.md"), "utf8")).toMatch(/at most 256 HTTP requests[\s\S]*`BUN_CONFIG_MAX_HTTP_REQUESTS=\d+`/)
+  // A process that sends 300 requests, and a server that answers none.
+  const sent = async (env: Record<string, string>, want: number) => {
+    let count = 0
+    const all = Promise.withResolvers<void>()
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => {
+        if (++count === want) all.resolve()
+        return new Promise<Response>(() => {})
+      }
+    })
+    const proc = Bun.spawn([process.execPath, "-e", `for (let k = 0; k < 300; k++) fetch("http://127.0.0.1:${server.port}/").catch(() => {})`], { env: { PATH: process.env.PATH ?? "", ...env } })
+    await all.promise
+    // A moment for one more, where there would be one.
+    await Bun.sleep(200)
+    proc.kill("SIGKILL")
+    await proc.exited
+    await server.stop(true)
+    return count
+  }
+  expect(await Promise.all([sent({}, 256), sent({ BUN_CONFIG_MAX_HTTP_REQUESTS: "300" }, 300)])).toEqual([256, 300])
 })
 
 // The guide's own text of the step, run by a shell with an `openssl` and a

@@ -23,6 +23,8 @@ export const provide = (given: {
   readonly front?: (request: Request) => Response | undefined | Promise<Response | undefined>
   // The port, for one that comes back where it was.
   readonly port?: number
+  // The certificate and its key: then its address is `https://localhost`.
+  readonly tls?: { readonly cert: string; readonly key: string }
 }) => {
   const calls: Array<Call> = []
   const asked: Array<string> = []
@@ -36,6 +38,7 @@ export const provide = (given: {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: given.port ?? 0,
+    ...(given.tls === undefined ? {} : { tls: given.tls }),
     idleTimeout: 60,
     fetch: async (request) => {
       keys.add(request.headers.get("authorization"))
@@ -47,5 +50,5 @@ export const provide = (given: {
       return handler.fetch(request)
     }
   })
-  return { url: `http://127.0.0.1:${server.port}/mcp`, port: server.port!, calls, keys, asked, stop: () => Promise.all([handler.close(), server.stop(true)]) }
+  return { url: `${given.tls === undefined ? "http://127.0.0.1" : "https://localhost"}:${server.port}/mcp`, port: server.port!, calls, keys, asked, stop: () => Promise.all([handler.close(), server.stop(true)]) }
 }

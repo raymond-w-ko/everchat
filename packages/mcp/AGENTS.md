@@ -263,7 +263,13 @@ own. The local connectors use it, and a host uses it for its provider.
   headers of such an answer are not read, also when the body is an error of
   the protocol. The error of a tool (`isError`) and an error of the protocol
   that come with the status 200 are no HTTP errors: their texts reach the
-  program, with the secrets taken out ("The secrets", below).
+  program, with the secrets taken out ("The secrets", below). A request with
+  no answer says so, and where the fault is one of the address or of the
+  certificate, it says that (`FAULTS`, by the code of Bun's error): the host's
+  name cannot be found; the certificate is of no authority that the process
+  trusts, names another host, has expired, or is not valid yet. Bun trusts one
+  authority more by `NODE_EXTRA_CA_CERTS`, a file that it reads at the
+  process's start.
 
 The tests, `http.test.ts`, run real servers on 127.0.0.1.
 

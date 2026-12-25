@@ -261,6 +261,12 @@ seconds: an ECS service, a Deployment of Kubernetes, `docker run --restart
 always`, or systemd with `Restart=always` and `RestartSec=5`. An end by `SIGTERM`
 gives code 130, or 1 when it had to be cut short.
 
+**Requests at one time.** Bun sends at most 256 HTTP requests of a process at one time: the
+requests to the models, and the calls of [your own functions](#9-functions-of-your-own), 64
+at most. The next one waits until one ends. For a host where more than about 200 chats wait
+for a model at one time, set another number in its environment, such as
+`BUN_CONFIG_MAX_HTTP_REQUESTS=1024`.
+
 **When the database is away for a moment**, shorter than the lease's time, the
 host stays up. A server that is down gives each request `503` with `retry-after`,
 and clients try again. A server that is frozen, or a network that drops
@@ -446,11 +452,28 @@ a search in your help texts. The provider is an MCP server over HTTP. With none,
 chat has the memory and the date.
 
 `tools/providerexample.ts` is a small one that works, with a search and a read over a
-few made-up texts. Start it next to a host on one machine, and copy it for your own:
+few made-up texts. Copy it for your own. To try it next to a host on one machine, put an
+`EVERCHAT_PROVIDER_KEY` into `secrets.env`, and start it:
 
 ```sh
-(set -a; . ./secrets.env; exec just provider-example)   # needs EVERCHAT_PROVIDER_KEY there
+(set -a; . ./secrets.env; exec just provider-example)   # http://127.0.0.1:4683/mcp
 ```
+
+Name that address as the `url` of the `provider` in the config. Then start the host from
+the clone, or in its container. In a container, `127.0.0.1` is the container itself, so
+with `--publish`, as in [section 5](#5-run-the-host), the host does not reach the example.
+Give it the machine's own network instead:
+
+```sh
+docker run --rm --read-only --network host \
+  --volume "$PWD/ca.pem:/etc/everchat/ca.pem:ro" \
+  --env EVERCHAT_HOST_CONFIG="$(cat config.json)" --env-file secrets.env \
+  acme/everchat-host:1
+```
+
+It then listens on the machine itself, at the config's `listen`: with `127.0.0.1` there,
+nobody else on your network reaches it. This is for Docker on Linux. Docker Desktop has
+to be told first to allow it, in its settings.
 
 ### The config and the key
 
@@ -464,7 +487,8 @@ few made-up texts. Start it next to a host on one machine, and copy it for your 
 }
 ```
 
-- `name` stands before each function: the model's program calls `guide.search`.
+- `name` stands before each function: the model's program calls `guide.search`. It has
+  letters, digits and `_` only, and no digit first: `my-guide` is refused.
 - `url` is an `https:` address, or `http:` for the same machine only.
 - `functions` names what a chat may use, 1 to 100. The model never sees any other
   tool of the service, and cannot call it. So a new tool there does nothing until
@@ -472,9 +496,9 @@ few made-up texts. Start it next to a host on one machine, and copy it for your 
 
 The key is a secret that you make: 32 characters at least, in ASCII, with no space.
 `openssl rand -hex 32` makes one. The host reads it from `EVERCHAT_PROVIDER_KEY` and
-sends it as the bearer token of each request; the service refuses a request without it.
-Put no key in `url`: the host takes the key out of what the service answers, but only
-the one from the variable. A result that holds the key where it cannot be taken out,
+sends it as the bearer token of each request, in the header `authorization` and nowhere
+else; the service refuses a request without it. Never put a key in `url`: the host takes
+the key out of what the service answers, but only the one from the variable. A result that holds the key where it cannot be taken out,
 such as in the name of a field, is refused. On ECS it is one more entry of `secrets`
 ([section 7](#7-on-amazon-ecs)):
 
@@ -484,6 +508,23 @@ such as in the name of a field, is refused. On ECS it is one more entry of `secr
 
 The host reads it once, at its start. For a new key, let the service take both the old
 and the new one until the host has started with the new one.
+
+**A certificate of your own authority.** The host checks the certificate of an `https:`
+address, and no setting turns that off. For an authority that is not public, name its file
+in the variable `NODE_EXTRA_CA_CERTS`. In a container the file comes from a volume or from
+an image of your own, as `tls.ca` does, and the user 1000 must be able to read it:
+
+```sh
+docker run --rm --read-only --publish 8080:8080 \
+  --volume "$PWD/ca.pem:/etc/everchat/ca.pem:ro" \
+  --volume "$PWD/tools-ca.pem:/etc/everchat/tools-ca.pem:ro" \
+  --env NODE_EXTRA_CA_CERTS=/etc/everchat/tools-ca.pem \
+  --env EVERCHAT_HOST_CONFIG="$(cat config.json)" --env-file secrets.env \
+  acme/everchat-host:1
+```
+
+The host then trusts this authority for the address of the models too, beside the public
+ones. For the database, `tls.ca` alone counts.
 
 ### The service
 
@@ -517,6 +558,12 @@ model's program gets that reason.
 > person's own things: that waits for a proof of the person, which EverChat does not
 > have yet.
 
+**What a chat may do, the config's list alone decides.** The host does not read MCP's own
+notes on a tool, such as `destructiveHint` and `readOnlyHint`: a function that deletes
+runs when `functions` names it. One key in the `_meta` of a tool's definition counts:
+`"io.everchat/approval": true` says that the function needs a person's yes. Nobody can
+give one in a hosted chat yet, so such a function is left out.
+
 What the service answers goes to the model as it is, and the model may follow an order
 that it reads there. So be careful with texts that your users wrote.
 
@@ -532,12 +579,16 @@ that it reads there. So be careful with texts that your users wrote.
 | the answer to a call | 1 MiB |
 | calls at one time | 4 of a chat, 16 of a tenant, 64 of the host. The others wait their turn |
 
-A structured result counts twice when the service sends the same as text beside it, as
-MCP advises. For a long text, use a function with no output schema.
+The 1 MiB counts the whole message: a structured result and the same as text beside it,
+which MCP advises, both count. For a long text, use a function with no output schema.
+
+**Answer fast.** The 64 calls are for all tenants together. Slow calls of four tenants can
+take them all, and then a call of a fifth one waits, and fails after its 30 seconds with
+`it got no turn`. Chats that call nothing are not held up.
 
 A function past one of the first three is left out. So is one that needs an approval,
-since nobody can give one in a hosted chat, and one that the service does not have. The
-host prints one line for each on its standard error.
+and one that the service does not have. The host prints one line for each on its standard
+error.
 
 ### When the service is down, slow or changed
 
@@ -547,13 +598,35 @@ host prints one line for each on its standard error.
   asks again after 30 seconds at the earliest. A host that has had no list since its
   start loads its chats without these functions. A chat gets them when it loads
   again, which is after 6 minutes with no work.
+- The host's line says why there is no list: the HTTP status, a name that cannot be found,
+  a certificate that is not trusted, names another host or has expired. `the request got
+  no answer` is all the rest, such as a service that is not there.
 - A call that fails is an error in the model's program, with what was wrong. The chat
   goes on, and the next call works once the service is back.
+- The host prints no line for a call that fails. Each one is a row of `everchat_call` with
+  the status `failed`, also when the service refused it with a reason. This gives the last
+  20, the newest first ([below](#the-calls-that-failed)).
 - When the host ends in the middle of a call, its request to the service is closed.
   The next host does not send the call again. It tells the model that the call may or
   may not have finished, and the model may then call again.
 - When the list changed, the host prints one line, and each chat has the new list from
   its next load.
+
+### The calls that failed
+
+As an administrator, with the `name` of your config in place of `guide`:
+
+```sh
+mariadb acme_dev -e "
+select from_unixtime(c.created / 1000) as time, hex(chat.uuid) as chat, c.fn, left(c.output, 200) as fault
+from everchat_call c join everchat_chat chat on chat.id = c.chat
+where c.status = 'failed' and c.fn like 'guide.%'
+order by c.created desc, c.chat desc limit 20
+"
+```
+
+It reads the whole table, so with many chats run it on a copy or a replica. `chat` is the
+chat's UUID without its dashes.
 
 ### Where the person is in your app
 

@@ -33,7 +33,9 @@
 //   file's, with the status at most: never the SDK's text, which holds the
 //   body of the answer, a part of a text that is no JSON, or a header. This
 //   holds for an error of the protocol that comes with such a status too. The
-//   SDK's reports to `onerror` are dropped for the same reason.
+//   SDK's reports to `onerror` are dropped for the same reason. A request
+//   that got no answer says why where a person can mend it (`FAULTS`): the
+//   host's name that is not found, and the server's certificate.
 //
 // An answer that ends with no reply fails its request at once: the SDK would
 // leave it open up to the client's time limit. Nothing asks for a stream
@@ -66,6 +68,23 @@ export class HttpError extends Error {
   }
 }
 
+// Why a request got no answer, by the code of Bun's error: the faults that are
+// of the address or of the certificate, and not of a server that is away.
+const UNTRUSTED = "the server's certificate is of no authority that this process trusts"
+const NO_NAME = "the name of the server's host cannot be found"
+const FAULTS: ReadonlyMap<unknown, string> = new Map([
+  ["ENOTFOUND", NO_NAME],
+  ["EAI_AGAIN", NO_NAME],
+  ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", UNTRUSTED],
+  ["UNABLE_TO_GET_ISSUER_CERT", UNTRUSTED],
+  ["UNABLE_TO_GET_ISSUER_CERT_LOCALLY", UNTRUSTED],
+  ["SELF_SIGNED_CERT_IN_CHAIN", UNTRUSTED],
+  ["DEPTH_ZERO_SELF_SIGNED_CERT", UNTRUSTED],
+  ["ERR_TLS_CERT_ALTNAME_INVALID", "the server's certificate names another host"],
+  ["CERT_HAS_EXPIRED", "the server's certificate has expired"],
+  ["CERT_NOT_YET_VALID", "the server's certificate is not valid yet"]
+])
+
 // The transport to the server at `url`, with `headers` on each request.
 export const httpTransport = (url: string, headers: Readonly<Record<string, string>>, answers: Answers): Transport => {
   const address = new URL(url)
@@ -91,9 +110,10 @@ export const httpTransport = (url: string, headers: Readonly<Record<string, stri
         // cancelled one by the close of its POST.
         if (closed || !("method" in message && "id" in message)) return reject(new HttpError("it cannot be sent"))
         const call = message.method === "tools/call"
-        // What came of the answer: its status, whether it is a stream of
-        // events, and its reply.
+        // What came of the answer: its status, or why there is none, whether
+        // it is a stream of events, and its reply.
         let status: number | undefined
+        let fault: string | undefined
         let stream = false
         let reply: JSONRPCMessage | undefined
 
@@ -134,7 +154,10 @@ export const httpTransport = (url: string, headers: Readonly<Record<string, stri
         // server's origin only).
         const answered = async (to: string | URL, init?: RequestInit): Promise<Response> => {
           status = undefined
-          const response = await fetch(to, init)
+          const response = await fetch(to, init).catch((error: { readonly code?: unknown } | undefined) => {
+            fault = FAULTS.get(error?.code)
+            throw error
+          })
           const type = response.headers.get("content-type")
           const location = response.headers.get("location")
           const kept = { ...(type === null ? {} : { "content-type": type }), ...(location === null ? {} : { location }) }
@@ -169,7 +192,7 @@ export const httpTransport = (url: string, headers: Readonly<Record<string, stri
           () =>
             end(
               status === undefined
-                ? new HttpError("the request got no answer")
+                ? new HttpError(fault ?? "the request got no answer")
                 : status >= 300
                 ? new HttpError(`the server answered with the HTTP status ${status}`, status)
                 : new HttpError("its answer does not fit the protocol")

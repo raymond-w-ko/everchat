@@ -78,7 +78,9 @@ every file, and says why the package is there ("Be modular").
   request more to the model); the example provider (`tools/providerexample.ts`)
   as a process, with two tenants: a search, a read of what it found, the answer;
   a read that the config does not name; its end and its start again under a host
-  that serves; a call of a provider in flight at a SIGTERM and at a SIGKILL (the
+  that serves, with the guide's statement of the calls that failed; a provider
+  with a certificate of a private authority, with and without
+  `NODE_EXTRA_CA_CERTS`; a call of a provider in flight at a SIGTERM and at a SIGKILL (the
   provider hears its end, and the next host does not send it again); the database away while the host serves (503
   busy on each route, the health 200, then the host goes on); the password
   of the store's user changed while the host serves, its connections ended
