@@ -271,10 +271,13 @@ The tests, `http.test.ts`, run real servers on 127.0.0.1.
 
 `secrets.ts` says the rule, and `client.ts` applies it ("The secrets" of its
 head comment). The caller says what is secret (`Server.secrets`); nothing is
-guessed from a length or from a header's name. A host gives its provider's key,
-which has 32 characters at least; the local program gives each value that a
+guessed here from a length or from a header's name. A host gives its provider's
+key, which has 32 characters at least. The local program gives each value that a
 header of the config takes from a variable, whatever its length, with the
-parts of a cookie and of an `authorization` (`packages/local/src/config.ts`).
+parts of a cookie and of an `authorization`; and by the same rules a value that
+the file itself holds, in a `cookie` and in a header with `key`, `token`,
+`secret` or `auth` in its name, in any letter case
+(`packages/local/src/config.ts`).
 
 - **In a text, a secret is taken out**, and `TAKEN`, "[secret]", stands in its
   place: in the text of a result, in each text of a structured result, in the
@@ -283,9 +286,9 @@ parts of a cookie and of an `authorization` (`packages/local/src/config.ts`).
   a sentence that does not hold it: in a key of an object, in a number, a
   boolean or null, and in what a check of a schema uses (a name, a member of an
   `enum`). A secret of fewer than `SHORT` (8) characters is taken out nowhere: a
-  text that holds one is refused. So a connector whose header takes a value such
-  as `1` from a variable has nearly every result refused: write such a value in
-  the config's text, and take only the key from a variable.
+  text that holds one is refused. So a connector with a secret such as `1` has
+  nearly every result refused. A short plain value belongs in the config's own
+  text, and in a header with another name than those above.
 - **The protocol is read as the server sent it.** Nothing is taken out before
   the client has read the message, so a secret that is a word of the protocol
   hides no mark of an approval (`MARK`) and renames no key. A keyword of a schema
@@ -296,7 +299,7 @@ found: one in another encoding (base64, percent escapes, or JSON inside a text
 when the secret has a quote or a backslash), one that is cut in two or in
 another letter case, and one that is a number of more than 17 digits inside a
 longer number. And these are not secrets of the local program: a value that the
-config's file holds itself, and a key in the `url`. `Outside.meta` is the
+config's file holds itself in a header with another name, and a key in the `url`. `Outside.meta` is the
 definition's `_meta` as the server sent it: show it to no model.
 
 ## The form of a schema

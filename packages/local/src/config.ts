@@ -68,8 +68,10 @@
 // answers (secrets.ts of `@everchat/mcp`). So are the parts of such a value
 // where a header has parts: in a `cookie`, the value of each cookie; in an
 // `authorization` or a `proxy-authorization`, what follows the scheme, and the
-// value of each parameter. A text that the file itself holds is none, and
-// neither is a variable of the `url`.
+// value of each parameter. A text that the file itself holds is a secret by the
+// same rules in a header whose name says so (`SECRET_HEADER`: `cookie`, or one
+// with `key`, `token`, `secret` or `auth` in it, in any letter case), and none in
+// any other header. Neither is a variable of the `url`.
 //
 // A fault stops the start: a file that cannot be read, a link to no file,
 // that is not JSON or not one object, a field of a wrong type or out of its
@@ -291,8 +293,11 @@ const replace = (
   return { text: replaced, wrong, used }
 }
 
-// The secrets in `value`, which the header `name` took from a variable: the
-// value, and its parts (the head comment). A value of an `authorization` that
+// The headers whose whole value is a secret, also when the file holds it.
+const SECRET_HEADER = /^cookie$|key|token|secret|auth/i
+
+// The secrets in `value`, which the header `name` took from a variable, or
+// which is the whole of a `SECRET_HEADER`: the value, and its parts (the head comment). A value of an `authorization` that
 // is one token (the RFC 9110's token68, which may end with `=`) has no
 // parameters.
 const secretsIn = (name: string, value: string): ReadonlyArray<string> => {
@@ -341,6 +346,7 @@ const servers = (decoded: Decoded["servers"], env: Readonly<Record<string, strin
       if (faults.length === before && !isHttp(url)) faults.push(line([...at, "url"], "Expected an http: or https: address"))
       const secrets = new Set<string>()
       const headers = texts([...at, "headers"], server.headers, (key, used) => secretsIn(key, used).forEach((one) => secrets.add(one)))
+      for (const [key, value] of Object.entries(headers)) if (SECRET_HEADER.test(key)) secretsIn(key, value).forEach((one) => secrets.add(one))
       return { kind: "http", ...common, url, headers, secrets: [...secrets] }
     }
     return {
