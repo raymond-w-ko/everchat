@@ -28,6 +28,16 @@ describe("schemaToType", () => {
 		assert.strictEqual(schemaToType(false), "never");
 	});
 
+	it("renders an object in const and enum the same in any order of its keys", () => {
+		const one = { b: [{ d: 1, c: null }], a: "x", 2: 1 };
+		const two = { a: "x", 2: 1, b: [{ c: null, d: 1 }] };
+		const text = '{"2":1,"a":"x","b":[{"c":null,"d":1}]}';
+		for (const value of [one, two]) {
+			assert.strictEqual(schemaToType({ const: value }), text);
+			assert.strictEqual(schemaToType({ enum: [value, ["b", "a"]] }), `${text} | ["b","a"]`);
+		}
+	});
+
 	it("renders objects on one line with sorted properties", () => {
 		assert.strictEqual(
 			schemaToType({

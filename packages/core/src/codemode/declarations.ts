@@ -180,6 +180,15 @@ export function resolveSchemaRef(ref: string, root: unknown): CodemodeJsonSchema
 		: undefined;
 }
 
+/** A value of `const` or `enum` as its literal type. The keys of its objects are in one order, as properties are: the same value is the same text. */
+function toLiteral(value: unknown): string {
+	const sorted = (_key: string, value: unknown) =>
+		typeof value === "object" && value !== null && !Array.isArray(value)
+			? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+			: value;
+	return JSON.stringify(value, sorted) ?? "unknown";
+}
+
 function toType(schema: CodemodeJsonSchema, context: SchemaContext): string {
 	if (schema === true) return "unknown";
 	if (schema === false) return "never";
@@ -198,8 +207,8 @@ function toType(schema: CodemodeJsonSchema, context: SchemaContext): string {
 		}
 	}
 
-	if ("const" in schema) return JSON.stringify(schema.const) ?? "unknown";
-	if (Array.isArray(schema.enum)) return union(schema.enum.map((value) => JSON.stringify(value) ?? "unknown"));
+	if ("const" in schema) return toLiteral(schema.const);
+	if (Array.isArray(schema.enum)) return union(schema.enum.map(toLiteral));
 
 	const variants = Array.isArray(schema.anyOf) ? schema.anyOf : Array.isArray(schema.oneOf) ? schema.oneOf : undefined;
 	if (variants) return union(variants.map((variant) => toType(variant as CodemodeJsonSchema, context)));

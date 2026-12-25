@@ -35,7 +35,9 @@ The files of this directory are code of the library `@earendil-works/pi-codemode
 - `types.ts` holds only the types of a tool, of a result, and `CodemodeDuring`: upstream's lines 3 to 109, an empty line, and its lines 200 to 204. Its import of `./wasm.ts` (line 1) is not here, and the rest of upstream's `types.ts` is in `packages/codemode/src/pi`.
 - `types.ts`: `name?: string | undefined` and `stack?: string | undefined` on `CodemodeError` (upstream's `name?: string` and `stack?: string`), for this project's `exactOptionalPropertyTypes`. The JavaScript is the same.
 - `declarations.ts`: `members[index]!` (upstream's `members[index]`), for this project's `noUncheckedIndexedAccess`. The JavaScript is the same.
-- `declarations.test.ts`: on `node:test` and `node:assert/strict` instead of `vitest`, as the core's tests are; its import lines name `./declarations.ts` instead of `../src/index.ts`. Each case keeps its name, its input and its expected value: `toBe` is `assert.strictEqual`, `toBeUndefined` is `assert.strictEqual(..., undefined)`, `toContain` is `assert.ok(....includes(...))`.
+- `declarations.ts`: `toLiteral` renders a value of `const` and of `enum` (upstream: `JSON.stringify(value) ?? "unknown"`). It gives the keys of an object in it sorted, at any depth, so that a list of functions whose server writes the keys in another order gives the same text, and the head of the requests stays the same. Every other value has upstream's text.
+- `declarations.test.ts`: the case "renders an object in const and enum the same in any order of its keys" is this project's.
+- `declarations.test.ts`: on `node:test` and `node:assert/strict` instead of `vitest`, as the core's tests are; its import lines name `./declarations.ts` instead of `../src/index.ts`. Each case of upstream keeps its name, its input and its expected value: `toBe` is `assert.strictEqual`, `toBeUndefined` is `assert.strictEqual(..., undefined)`, `toContain` is `assert.ok(....includes(...))`.
 - `identifier.ts`: no change.
 
 The engine's part of the library is in `packages/codemode/src/pi`.
